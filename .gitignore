@@ -2,6 +2,11 @@
 data/
 dist/
 
+# Local-only maintainer Steam Workshop publishing scripts
+上传到Steam创意工坊.bat
+tools/publish_steam_workshop.ps1
+tools/build_workshop_kit.py
+
 # C# build caches & local game reference cache
 ingame/.ref_cache/
 **/bin/

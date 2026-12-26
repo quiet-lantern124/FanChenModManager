@@ -657,8 +657,12 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
     # 5. `.bat` Safety, Release Zips Zero-Leak Privacy Audit, & Extracted `一键安装到游戏.bat` Zero-Donor E2E
     # ------------------------------------------------------------------
     def test_one_click_installer_bat_safety_and_release_zips_zero_leak_e2e(self) -> None:
-        # 5a. Windows .bat CRLF / No-BOM / ASCII header / pause safety audit on ALL THREE root batch launchers
-        for bat_name in ("一键安装到游戏.bat", "启动凡尘模组盒子.bat", "上传到Steam创意工坊.bat"):
+        # 5a. Windows .bat CRLF / No-BOM / ASCII header / pause safety audit on root batch launchers
+        bat_targets = ["一键安装到游戏.bat", "启动凡尘模组盒子.bat"]
+        local_pub_bat = PROJECT_ROOT / "上传到Steam创意工坊.bat"
+        if local_pub_bat.is_file():
+            bat_targets.append("上传到Steam创意工坊.bat")
+        for bat_name in bat_targets:
             bat_path = PROJECT_ROOT / bat_name
             self.assertTrue(bat_path.is_file(), f"Missing {bat_name}")
             raw = bat_path.read_bytes()
@@ -675,22 +679,23 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
         launcher_text = (PROJECT_ROOT / "启动凡尘模组盒子.bat").read_text(encoding="utf-8")
         self.assertIn("一键安装到游戏.bat", launcher_text)
 
-        # Real cmd.exe /c headless self-check on 上传到Steam创意工坊.bat -CheckOnly
-        proc_pub_chk = subprocess.run(
-            ["cmd.exe", "/d", "/c", str(PROJECT_ROOT / "上传到Steam创意工坊.bat"), "-CheckOnly"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(
-            proc_pub_chk.returncode,
-            0,
-            f"上传到Steam创意工坊.bat -CheckOnly failed:\nSTDOUT:{proc_pub_chk.stdout}\nSTDERR:{proc_pub_chk.stderr}",
-        )
-        self.assertIn("自检通过", proc_pub_chk.stdout)
+        # Real cmd.exe /c headless self-check on local-only 上传到Steam创意工坊.bat -CheckOnly (when present locally)
+        if local_pub_bat.is_file():
+            proc_pub_chk = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(local_pub_bat), "-CheckOnly"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                proc_pub_chk.returncode,
+                0,
+                f"上传到Steam创意工坊.bat -CheckOnly failed:\nSTDOUT:{proc_pub_chk.stdout}\nSTDERR:{proc_pub_chk.stderr}",
+            )
+            self.assertIn("自检通过", proc_pub_chk.stdout)
 
         # 5b. Independent Verifier Zero-Leak Privacy & Hygiene Audit on BOTH release .zip packages in dist/
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
