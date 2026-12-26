@@ -1,0 +1,333 @@
+{
+  "schema": "fanchen_mm_rules_v1",
+  "version": "2026.12.26.3",
+  "updated_at": "2026-12-26",
+  "game_app_id": "4209920",
+  "game_name": "不问凡尘 (World Apart)",
+  "description": "《不问凡尘》社区模组冲突检测、角色真名映射、共享契约白名单、热键与本地端口注册表规则库（纯 JSON 数据，无任何可执行脚本或二进制）。",
+  "recommended_bepinex": {
+    "version": "6.0.0-be.788+5b766a3",
+    "doorstop_version": "4.5.0",
+    "unity_version": "2022.3.43f1",
+    "unity_libs_zip": "2022.3.43.zip",
+    "dotnet_runtime": "6.0.7"
+  },
+  "shared_contracts": [
+    "LocalModManager.Abstractions.dll",
+    "A1Tts.Contracts.dll",
+    "BuWenFanChen.Contracts.dll"
+  ],
+  "shared_contract_patterns": [
+    "*.Contracts.dll",
+    "*.Abstractions.dll"
+  ],
+  "npc_names": {
+    "npc_100000": "苏倾盏",
+    "npc_100001": "柳秀娘",
+    "npc_100111": "纪澜之",
+    "npc_100121": "纪小蝶",
+    "npc_100211": "江楚弦",
+    "npc_100221": "章籽梦",
+    "npc_100521": "福嫂",
+    "npc_103112": "窦苞",
+    "npc_110032": "谢锦雪",
+    "npc_110062": "商挽",
+    "npc_110082": "青禾",
+    "npc_110201": "莲心",
+    "npc_110202": "邵韵秋",
+    "npc_110301": "陈沽酒",
+    "npc_110402": "柳婵",
+    "npc_110501": "叶知秋",
+    "npc_120305": "何栖棠",
+    "npc_120501": "卫琴芷",
+    "npc_150082": "顾听鹤",
+    "npc_150101": "念乔",
+    "npc_160052": "苏枣儿",
+    "npc_170051": "唐清漪",
+    "npc_190031": "沈夙",
+    "npc_190032": "薛如意",
+    "npc_190102": "李清月",
+    "npc_190401": "云嫣",
+    "npc_190802": "宓青苓",
+    "npc_191101": "苗烬",
+    "npc_191401": "赤遥",
+    "npc_191803": "灼无衍",
+    "npc_193401": "芊儿",
+    "npc_194401": "沈桐桐",
+    "npc_198202": "虞千铃",
+    "npc_202203": "沙栖云",
+    "npc_202301": "梁兑水",
+    "npc_203131": "麦穗",
+    "npc_255901": "云游修士"
+  },
+  "headless_executables": [
+    "audiocpp_server.exe",
+    "audiocpp_server-vulkan.exe",
+    "a1asr.runtime.exe",
+    "unitycrashhandler64.exe",
+    "unitycrashhandler32.exe"
+  ],
+  "known_mods": {
+    "A1IndexTTSMod": {
+      "display_name": "仙途有声更有情 (A1IndexTTSMod)",
+      "workshop_ids": ["3817030666"],
+      "plugin_dirs": ["A1IndexTTSMod"],
+      "dll_names": ["A1IndexTTSMod.dll"],
+      "cfg_files": ["org.a1indextts.mod.cfg", "a1indextts.mod.cfg"],
+      "aliases": ["A1IndexTTSMod", "A1IndexTTS", "仙途有声更有情"],
+      "ports": [8892, 8893],
+      "api_only_ports": [8892, 8893],
+      "web_consoles": [],
+      "gui_tools": [],
+      "headless_exes": [
+        "audiocpp_server.exe",
+        "audiocpp_server-vulkan.exe",
+        "A1Asr.Runtime.exe"
+      ],
+      "hotkeys": ["F8"],
+      "contracts": ["LocalModManager.Abstractions.dll", "A1Tts.Contracts.dll"],
+      "components": ["Program", "CosyVoice3", "BreezeQ8", "BreezeQ4", "ProgramPatch094"],
+      "summary": "本地语音合成与语音输入扩展（支持 CosyVoice3 / BreezeTTS2 推理与数字人口型驱动）。"
+    },
+    "BuWenFanChen": {
+      "display_name": "不问凡尘 · AI 角色记忆与人格增强 (BuWenFanChen)",
+      "workshop_ids": ["3821078180"],
+      "plugin_dirs": ["BuWenFanChen"],
+      "dll_names": ["BuWenFanChen.dll"],
+      "cfg_files": ["BuWenFanChen.cfg", "org.buwenfanchen.mod.cfg"],
+      "aliases": ["BuWenFanChen", "不问凡尘AI记忆", "AI角色记忆与人格增强"],
+      "ports": [8848],
+      "web_console_port": 8848,
+      "web_consoles": [
+        {
+          "label": "记忆控制台",
+          "port": 8848,
+          "url": "http://127.0.0.1:8848"
+        }
+      ],
+      "gui_tools": [
+        {
+          "label": "写卡小工具",
+          "rel_path": "写卡小工具/写卡小工具.exe"
+        },
+        {
+          "label": "兼容诊断工具",
+          "rel_path": "诊断.exe"
+        }
+      ],
+      "ui_asset_patterns": [
+        "console-bg.png",
+        "panel_bg*.png",
+        "bar_texture.png"
+      ],
+      "hotkeys": [],
+      "contracts": ["BuWenFanChen.Contracts.dll"],
+      "summary": "内置向量检索与本地记忆控制台 (:8848) 的角色长期记忆与人格增强扩展。"
+    },
+    "FanChenSuite": {
+      "display_name": "凡尘体验优化 (FanChenSuite / WorldApart QoL)",
+      "workshop_ids": ["3841847580"],
+      "plugin_dirs": ["FanChenSuite"],
+      "dll_names": ["FanChenSuite.dll"],
+      "cfg_files": ["FanChenSuite.cfg", "com.fanchen.suite.cfg"],
+      "aliases": ["FanChenSuite", "凡尘体验优化", "WorldApart QoL"],
+      "ports": [],
+      "hotkeys": ["F7"],
+      "contracts": [],
+      "summary": "六合一体验优化套件（同道上限、炼丹自动收球、低境界跳过、寄拍公平定价、道途重置、天赋图鉴），快捷键 F7。"
+    },
+    "WorldApartTrainer": {
+      "display_name": "不问凡尘 · 全能减负修改器 (WorldApartTrainer)",
+      "workshop_ids": ["3849124280"],
+      "plugin_dirs": ["WorldApartTrainer"],
+      "dll_names": ["WorldApartTrainer.dll"],
+      "cfg_files": ["WorldApartTrainer.cfg"],
+      "aliases": ["WorldApartTrainer", "全能减负修改器"],
+      "ports": [],
+      "hotkeys": ["F6"],
+      "contracts": [],
+      "summary": "游戏内悬浮减负修改器（属性/修为/突破/自动探索/跳过小游戏），快捷键 F6。"
+    },
+    "3837637669": {
+      "name": "言灵 · 重生怎能没系统",
+      "display_name": "言灵 · 重生怎能没系统",
+      "category": "功能扩展",
+      "workshop_ids": ["3837637669"],
+      "plugin_dirs": ["YanLing"],
+      "dll_names": ["YanLing.dll"],
+      "cfg_files": ["YanLing.cfg", "com.yanling.mod.cfg"],
+      "aliases": ["YanLing", "言灵", "言灵 · 重生怎能没系统"],
+      "ports": [],
+      "hotkeys": ["F8"],
+      "contracts": [],
+      "summary": "游戏内自然语言交互系统扩展（支持存档内对话触发与 F8 反馈导出）"
+    },
+    "A1GroupChat_Burn": {
+      "display_name": "不问凡尘场景群聊 · 燃烧版 (A1GroupChat)",
+      "workshop_ids": [],
+      "plugin_dirs": ["A1GroupChat", "A1GroupChatBurn", "A1GroupChat_Burn"],
+      "dll_names": ["A1GroupChat.Burn.dll", "A1GroupChatBurn.dll"],
+      "cfg_files": ["A1GroupChat.cfg"],
+      "aliases": ["A1GroupChat 燃烧版", "场景群聊 燃烧版", "场景群聊(燃烧版)", "A1GroupChat_Burn"],
+      "ports": [],
+      "hotkeys": [],
+      "contracts": [],
+      "summary": "场景多角色群聊扩展（高频互动燃烧版，与省流版互斥）。"
+    },
+    "A1GroupChat_Lite": {
+      "display_name": "不问凡尘场景群聊 · 省流版 (A1GroupChat)",
+      "workshop_ids": [],
+      "plugin_dirs": ["A1GroupChatLite", "A1GroupChat_Lite"],
+      "dll_names": ["A1GroupChat.Lite.dll", "A1GroupChatLite.dll"],
+      "cfg_files": ["A1GroupChat.cfg"],
+      "aliases": ["A1GroupChat 省流版", "场景群聊 省流版", "场景群聊(省流版)", "A1GroupChat_Lite"],
+      "ports": [],
+      "hotkeys": [],
+      "contracts": [],
+      "summary": "场景多角色群聊扩展（低消耗省流版，与燃烧版互斥）。"
+    },
+    "MiniGameQuickPlay": {
+      "display_name": "小游戏速玩及补遗",
+      "workshop_ids": [],
+      "plugin_dirs": ["MiniGameQuickPlay", "XiaoYouXiSuWan"],
+      "dll_names": ["MiniGameQuickPlay.dll"],
+      "cfg_files": ["MiniGameQuickPlay.cfg"],
+      "aliases": ["小游戏速玩", "小游戏速玩及补遗", "MiniGameQuickPlay"],
+      "ports": [],
+      "hotkeys": ["F7"],
+      "contracts": [],
+      "summary": "鉴妖、疏经导脉、留影石等小游戏速通扩展（默认快捷键 F7）。"
+    },
+    "XianTuFangHuaLu": {
+      "display_name": "仙途芳华录",
+      "workshop_ids": [],
+      "plugin_dirs": ["XianTuFangHuaLu"],
+      "dll_names": ["XianTuFangHuaLu.dll"],
+      "cfg_files": ["XianTuFangHuaLu.cfg"],
+      "aliases": ["仙途芳华录", "XianTuFangHuaLu"],
+      "ports": [],
+      "hotkeys": ["F8"],
+      "contracts": [],
+      "summary": "实时榜单与游戏内动态传闻联动扩展（默认快捷键 F8）。"
+    },
+    "BepInExConfigurationManager": {
+      "display_name": "BepInEx ConfigurationManager",
+      "workshop_ids": [],
+      "plugin_dirs": ["ConfigurationManager", "BepInEx.ConfigurationManager"],
+      "dll_names": ["ConfigurationManager.dll", "BepInEx.ConfigurationManager.dll"],
+      "cfg_files": [],
+      "aliases": ["ConfigurationManager", "BepInEx.ConfigurationManager"],
+      "ports": [],
+      "hotkeys": ["F1"],
+      "contracts": [],
+      "summary": "通用配置面板扩展（默认快捷键 F1）。"
+    },
+    "SinaiBepInExConfigManager": {
+      "display_name": "sinai-dev BepInExConfigManager",
+      "workshop_ids": [],
+      "plugin_dirs": ["BepInExConfigManager"],
+      "dll_names": ["BepInExConfigManager.IL2CPP.dll", "BepInExConfigManager.dll"],
+      "cfg_files": [],
+      "aliases": ["BepInExConfigManager", "sinai-dev"],
+      "ports": [],
+      "hotkeys": ["F5"],
+      "contracts": [],
+      "summary": "基于 UniverseLib 的配置面板（默认快捷键 F5）。"
+    }
+  },
+  "mutual_exclusions": [
+    {
+      "id": "a1groupchat_variant_conflict",
+      "title": "A1GroupChat 场景群聊版本互斥（燃烧版 vs 省流版）",
+      "severity": "error",
+      "members": [
+        {
+          "rule_id": "A1GroupChat_Burn",
+          "keywords": ["燃烧版", "a1groupchatburn", "a1groupchat_burn"]
+        },
+        {
+          "rule_id": "A1GroupChat_Lite",
+          "keywords": ["省流版", "a1groupchatlite", "a1groupchat_lite"]
+        }
+      ],
+      "description": "检测到同时启用了《场景群聊》的燃烧版与省流版，两者注册相同方法钩子与标识，会导致重复回复或启动报错。",
+      "remediation": "请仅保留「燃烧版」或「省流版」其中一个，禁用另一个后应用变更。"
+    },
+    {
+      "id": "fanchensuite_legacy_conflict",
+      "title": "凡尘体验优化 (FanChenSuite) 与早期独立子模块冲突",
+      "severity": "warning",
+      "members": [
+        {
+          "rule_id": "FanChenSuite",
+          "keywords": ["fanchensuite", "凡尘体验优化"]
+        },
+        {
+          "rule_id": "FanChenSuite_Legacy",
+          "keywords": ["炼丹自动收球", "同道上限独立版", "寄拍公平定价独立版"]
+        }
+      ],
+      "description": "凡尘体验优化已整合多个早期独立子模块，同时启用会造成同方法重复注入。",
+      "remediation": "建议停用旧版独立子模块，统一使用凡尘体验优化并在 F7 面板中按需开关功能。"
+    }
+  ],
+  "known_crashes": [
+    {
+      "id": "a1indextts_speech_input_crash",
+      "type": "bepinex_cfg_value",
+      "cfg_files": ["org.a1indextts.mod.cfg", "a1indextts.mod.cfg"],
+      "section": "SpeechInput",
+      "key": "Enabled",
+      "bad_values": ["true", "1", "yes"],
+      "fix_value": "false",
+      "fix_label": "一键关闭语音输入",
+      "trigger_mods": ["A1IndexTTSMod", "3817030666", "BuWenFanChen", "3821078180"],
+      "severity": "error",
+      "title": "高危启动崩溃配置：语音输入 [SpeechInput] 已开启",
+      "description": "检测到 org.a1indextts.mod.cfg 中 [SpeechInput] Enabled 为 true。部分音频驱动或与记忆增强扩展共存时开启麦克风语音输入会引发原生内存访问冲突导致启动闪退。",
+      "remediation": "点击「一键关闭语音输入」或在参数配置中将 [SpeechInput] Enabled 设为 false。"
+    },
+    {
+      "id": "fanchen_chuanyin_version_pin",
+      "type": "mod_keyword_warning",
+      "keywords": ["凡尘传音", "fanchenchuanyin"],
+      "severity": "warning",
+      "title": "版本硬绑定提醒：凡尘传音旧版易随依赖更新失效",
+      "description": "社区反馈旧版《凡尘传音》(如 0.3.15) 硬绑定主模块版本号，在依赖模组升级后可能加载失败。",
+      "remediation": "请确认已更新至适配当前主模块的最新版本，或在异常时先暂时停用该模块排查。"
+    }
+  ],
+  "port_registry": {
+    "18765": {
+      "owner": "FanChenModManager AI Gateway",
+      "label": "凡尘模组盒子本地 AI 统一网关"
+    },
+    "8848": {
+      "owner": "BuWenFanChen",
+      "label": "BuWenFanChen 记忆 Web 控制台"
+    },
+    "8892": {
+      "owner": "A1IndexTTSMod",
+      "label": "A1IndexTTSMod CosyVoice 语音推理接口"
+    },
+    "8893": {
+      "owner": "A1IndexTTSMod",
+      "label": "A1IndexTTSMod BreezeTTS2 语音推理接口"
+    }
+  },
+  "reserved_port_ranges": [
+    {
+      "start": 8790,
+      "end": 8809,
+      "owner": "Community Local Memory Agent",
+      "label": "社区本地记忆服务自动顺延端口段 (8790-8809)"
+    }
+  ],
+  "hotkey_registry": {
+    "F1": ["BepInEx.ConfigurationManager"],
+    "F5": ["sinai-dev/BepInExConfigManager"],
+    "F6": ["WorldApartTrainer (全能减负修改器)"],
+    "F7": ["FanChenSuite (凡尘体验优化)", "小游戏速玩及补遗"],
+    "F8": ["A1IndexTTSMod (语音输入)", "仙途芳华录", "言灵 · 重生怎能没系统 (反馈导出)"]
+  }
+}

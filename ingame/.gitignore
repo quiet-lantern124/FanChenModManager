@@ -1,0 +1,5 @@
+bin/
+obj/
+.vs/
+.ref_cache/
+*.user

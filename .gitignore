@@ -1,0 +1,25 @@
+# Runtime & user state (never commit personal paths, saves, or API settings)
+data/
+dist/
+
+# C# build caches & local game reference cache
+ingame/.ref_cache/
+**/bin/
+**/obj/
+*.user
+*.suo
+
+# Optional bundled BepInEx 6 baseline binary cache (packaged into dist/ zips by build_release.py)
+fanchen_mm/prebuilt/bepinex_baseline/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

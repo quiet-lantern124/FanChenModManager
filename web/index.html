@@ -1,0 +1,1083 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>凡尘模组盒子</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Sticky Frosted Command Topbar (68px) -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" width="34" height="34" fill="none">
+              <defs>
+                <linearGradient id="brand-grad" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#2563EB" />
+                  <stop offset="100%" stop-color="#4F46E5" />
+                </linearGradient>
+              </defs>
+              <rect width="36" height="36" rx="10" fill="url(#brand-grad)" />
+              <rect x="1" y="1" width="34" height="34" rx="9" stroke="#FFFFFF" stroke-opacity="0.22" />
+              <path d="M10.5 11.5H25.5M13.2 11.5V24.5M22.8 11.5V21.5C22.8 23.2 21.8 24.2 20 24.2H17.8M13.2 17.5H22.8" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+          <div class="brand-heading">
+            <h1 class="brand-title">凡尘模组盒子</h1>
+            <span class="brand-version" id="app-version">v2.0.0</span>
+          </div>
+        </div>
+
+        <!-- Header Quick Profile Switcher -->
+        <div class="profile-switcher" id="top-profile-switcher">
+          <button type="button" class="profile-switcher-btn" id="btn-top-profile" aria-haspopup="true" aria-expanded="false">
+            <svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M3 5.2A1.7 1.7 0 014.7 3.5h8.6A1.7 1.7 0 0115 5.2v7.6a1.7 1.7 0 01-1.7 1.7H4.7A1.7 1.7 0 013 12.8V5.2z" stroke="currentColor" stroke-width="1.5" />
+              <path d="M6 7.2h6M6 10.6h3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span class="profile-switcher-prefix">方案：</span>
+            <strong class="profile-switcher-name" id="top-profile-name">默认方案</strong>
+            <svg class="caret-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M4.5 6.25L8 9.75l3.5-3.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <div class="dropdown-menu profile-dropdown hidden" id="top-profile-dropdown">
+            <div class="dropdown-section-label">快速切换方案</div>
+            <div class="profile-dropdown-list" id="top-profile-list"></div>
+            <div class="dropdown-divider"></div>
+            <button type="button" class="dropdown-item dropdown-item-action" id="btn-top-new-profile">
+              <span class="dropdown-title">+ 新建方案</span>
+            </button>
+            <button type="button" class="dropdown-item dropdown-item-subtle" id="btn-top-manage-profiles">
+              <span class="dropdown-title">管理全部方案</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Center Environment Pills -->
+      <div class="topbar-status">
+        <button type="button" class="status-pill" id="status-game-btn" title="查看目录路径设置">
+          <span class="status-dot dot-neutral" id="dot-top-game"></span>
+          <span id="top-game-text">检测中</span>
+        </button>
+        <button type="button" class="status-pill" id="status-ingame-btn" title="查看游戏内面板设置">
+          <span class="status-dot dot-neutral" id="dot-top-ingame"></span>
+          <span id="top-ingame-text">游戏内面板</span>
+        </button>
+        <button type="button" class="status-pill" id="status-gw-btn" title="查看 AI 网关">
+          <span class="status-dot dot-neutral" id="dot-top-gw"></span>
+          <span id="top-gw-text">AI 网关</span>
+        </button>
+      </div>
+
+      <!-- Right Command Actions -->
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-deploy-clean" id="btn-top-deploy" title="同步模组与外观变更到游戏目录">
+          <span class="dirty-pulse-dot hidden" id="top-deploy-dot" aria-hidden="true"></span>
+          <svg id="top-deploy-icon" viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+            <path d="M5 10.5l3.3 3.3L15.2 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span id="top-deploy-label">已同步</span>
+        </button>
+
+        <div class="split-btn-group" id="launch-split-group">
+          <button type="button" class="btn btn-secondary btn-launch-main" id="btn-top-launch">
+            <svg class="icon-play" viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <path d="M6.2 4.6l9.4 5.4-9.4 5.4V4.6z" />
+            </svg>
+            <span>启动游戏</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-split-caret" id="btn-launch-menu" aria-label="选择启动方式" aria-expanded="false">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M4.5 6.25L8 9.75l3.5-3.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div class="dropdown-menu hidden" id="launch-dropdown">
+            <button type="button" class="dropdown-item" data-launch-mode="steam">
+              <span class="dropdown-title">Steam 启动</span>
+              <span class="dropdown-meta">steam://rungameid/4209920</span>
+            </button>
+            <button type="button" class="dropdown-item" data-launch-mode="direct">
+              <span class="dropdown-title">直接启动</span>
+              <span class="dropdown-meta">WorldApart.exe</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace Body -->
+    <div class="app-body">
+      <!-- 5-Section Sidebar (244px) -->
+      <aside class="sidebar">
+        <nav class="nav-list" aria-label="主导航">
+          <button type="button" class="nav-item active" data-tab="mods">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <path d="M3.2 6.4L10 2.8l6.8 3.6L10 10 3.2 6.4z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+              <path d="M3.2 10.4L10 14l6.8-3.6M3.2 14.2L10 17.8l6.8-3.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-label">模组</span>
+            <span class="nav-count" id="badge-mods">0/0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="workshop">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <path d="M3.4 7.4L5 3.6h10l1.6 3.8a2.4 2.4 0 01-2.2 3.3 2.3 2.3 0 01-2.1-1.3 2.3 2.3 0 01-4.6 0 2.3 2.3 0 01-2.1 1.3 2.4 2.4 0 01-2.2-3.3z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M4.6 10.6v5.2a1.2 1.2 0 001.2 1.2h8.4a1.2 1.2 0 001.2-1.2v-5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <span class="nav-label">创意工坊</span>
+            <span class="nav-count hidden" id="badge-workshop">0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="conflicts">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <path d="M10 2.6l6.2 2.4v4.7c0 4.1-2.6 7.4-6.2 8.7-3.6-1.3-6.2-4.6-6.2-8.7V5L10 2.6z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+              <path d="M7.6 10.2l1.7 1.7 3.4-3.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-label">调优与诊断</span>
+            <span class="nav-count hidden" id="badge-conflicts">0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="ai">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.1" stroke="currentColor" stroke-width="1.65" />
+              <path d="M10 2.6v2.1M10 15.3v2.1M2.6 10h2.1M15.3 10h2.1M4.8 4.8l1.5 1.5M13.7 13.7l1.5 1.5M15.2 4.8l-1.5 1.5M6.3 13.7l-1.5 1.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+            </svg>
+            <span class="nav-label">AI 网关</span>
+            <span class="status-dot dot-neutral" id="dot-ai-nav"></span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="backups">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <path d="M3.8 5.8A2 2 0 015.8 3.8h8.4a2 2 0 012 2v8.4a2 2 0 01-2 2H5.8a2 2 0 01-2-2V5.8z" stroke="currentColor" stroke-width="1.65" />
+              <path d="M6.8 3.8v4.4h6.4V3.8M7 13h6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-label">存档备份</span>
+            <span class="nav-count" id="badge-backups">0</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="advanced">
+            <svg class="nav-icon" viewBox="0 0 20 20" width="19" height="19" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.65" />
+              <path d="M10 3l1.1 1.6 2-.3.5 1.9 1.8.8-.4 1.9 1.3 1.4-1.3 1.4.4 1.9-1.8.8-.5 1.9-2-.3L10 17l-1.1-1.6-2 .3-.5-1.9-1.8-.8.4-1.9-1.3-1.4 1.3-1.4-.4-1.9 1.8-.8.5-1.9 2 .3L10 3z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            </svg>
+            <span class="nav-label">高级设置</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="drop-hint-card" id="sidebar-drop-trigger" role="button" tabindex="0" title="点击或拖拽 .zip 压缩包导入模组">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+              <path d="M10 13V4.5m0 0L6.8 7.7M10 4.5l3.2 3.2M4 13.8v1.4A1.3 1.3 0 005.3 16.5h9.4a1.3 1.3 0 001.3-1.3v-1.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>支持拖入 .zip 模组包</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Balanced 1320px Workspace Content -->
+      <main class="main-content" id="main-scroll">
+        <!-- ================================================================
+             SECTION 1: 模组 (MODS)
+             ================================================================ -->
+        <section class="tab-panel active" id="tab-mods">
+          <div class="panel-header">
+            <h2 class="panel-title">模组</h2>
+            <div class="panel-header-actions">
+              <input type="file" id="mod-zip-input" accept=".zip,application/zip" class="hidden" />
+              <button type="button" class="btn btn-primary-soft" id="btn-import-mod">
+                <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+                  <path d="M10 4.2v11.6M4.2 10h11.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                </svg>
+                <span>导入模组</span>
+              </button>
+              <button type="button" class="btn btn-secondary" id="btn-rescan-mods">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M16 10a6 6 0 10-1.6 4.1M16 4.5V9h-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Top 3-Card Hero Overview Strip -->
+          <div class="hero-stats-grid">
+            <button type="button" class="hero-stat-card" id="hero-card-enabled">
+              <div class="hero-icon-well well-indigo" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+                  <path d="M4 7.5L12 3.5l8 4-8 4-8-4z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+                  <path d="M4 12.2l8 4 8-4M4 16.8l8 4 8-4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+              <div class="hero-stat-body">
+                <span class="hero-stat-label">已启用</span>
+                <div class="hero-stat-val-row">
+                  <strong class="stat-value" id="hero-val-enabled">0</strong>
+                  <span class="hero-stat-sub" id="hero-sub-enabled">/ 0 个模组</span>
+                </div>
+              </div>
+            </button>
+
+            <button type="button" class="hero-stat-card" id="hero-card-overlaps">
+              <div class="hero-icon-well well-teal" id="hero-well-overlaps" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+                  <circle cx="9.2" cy="8.5" r="3.2" stroke="currentColor" stroke-width="1.9" />
+                  <path d="M3.8 18.8c0-2.8 2.4-5 5.4-5s5.4 2.2 5.4 5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+                  <circle cx="16.2" cy="9.4" r="2.5" stroke="currentColor" stroke-width="1.7" />
+                  <path d="M16.5 14.4c2.2.3 3.9 2 3.9 4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                </svg>
+              </div>
+              <div class="hero-stat-body">
+                <span class="hero-stat-label">角色覆盖</span>
+                <div class="hero-stat-val-row">
+                  <strong class="stat-value" id="hero-val-overlaps">0</strong>
+                  <span class="hero-stat-sub" id="hero-sub-overlaps">位重叠角色</span>
+                </div>
+              </div>
+            </button>
+
+            <button type="button" class="hero-stat-card" id="hero-card-issues">
+              <div class="hero-icon-well well-emerald" id="hero-well-issues" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+                  <path d="M12 3.2l7.4 2.9v5.6c0 4.9-3.1 8.8-7.4 10.3-4.3-1.5-7.4-5.4-7.4-10.3V6.1L12 3.2z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+                  <path d="M8.8 12.2l2.1 2.1 4.4-4.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+              <div class="hero-stat-body">
+                <span class="hero-stat-label">待处理问题</span>
+                <div class="hero-stat-val-row">
+                  <strong class="stat-value" id="hero-val-issues">0</strong>
+                  <span class="hero-stat-sub" id="hero-sub-issues">环境健康</span>
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <!-- Filter Tabs + Search Toolbar -->
+          <div class="toolbar-row">
+            <div class="filter-chips" id="mod-filters" role="tablist" aria-label="模组分类筛选">
+              <button type="button" class="chip active" data-filter="all">
+                <span>全部</span>
+                <span class="chip-count" id="count-all">0</span>
+              </button>
+              <button type="button" class="chip" data-filter="code">
+                <span>功能扩展</span>
+                <span class="chip-count" id="count-bepinex">0</span>
+              </button>
+              <button type="button" class="chip" data-filter="ugc">
+                <span>角色外观</span>
+                <span class="chip-count" id="count-ugc">0</span>
+              </button>
+              <button type="button" class="chip" data-filter="tool">
+                <span>辅助工具</span>
+                <span class="chip-count" id="count-tool">0</span>
+              </button>
+              <button type="button" class="chip chip-amber" data-filter="overlaps">
+                <span>角色覆盖</span>
+                <span class="chip-count" id="count-overlap">0</span>
+              </button>
+            </div>
+
+            <div class="search-box">
+              <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.6" stroke="currentColor" stroke-width="1.7" />
+                <path d="M13.5 13.5L17.2 17.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              </svg>
+              <input type="search" id="mod-search" placeholder="搜索模组名、功能或角色姓名..." />
+            </div>
+          </div>
+
+          <!-- Rich 2-Line Mod Cards List -->
+          <div class="mod-list" id="mod-list">
+            <div class="empty-state">正在扫描模组...</div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 1B: 创意工坊 (STEAM WORKSHOP STOREFRONT)
+             ================================================================ -->
+        <section class="tab-panel" id="tab-workshop">
+          <div class="panel-header">
+            <h2 class="panel-title">创意工坊</h2>
+            <div class="panel-header-actions">
+              <span class="badge badge-neutral hidden" id="ws-proxy-badge">在线连接</span>
+              <button type="button" class="btn btn-secondary" id="btn-ws-refresh">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M16 10a6 6 0 10-1.6 4.1M16 4.5V9h-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Workshop Filter, Sort & Search Controls Card -->
+          <div class="card ws-controls-card">
+            <div class="ws-controls-row">
+              <div class="filter-chips ws-chips-flat" id="ws-category-filters" role="tablist" aria-label="创意工坊分类">
+                <button type="button" class="chip active" data-ws-cat="all">全部</button>
+                <button type="button" class="chip" data-ws-cat="functional">功能扩展</button>
+                <button type="button" class="chip" data-ws-cat="appearance">角色外观</button>
+                <button type="button" class="chip" data-ws-cat="subscribed">仅看已订阅</button>
+              </div>
+
+              <div class="ws-search-group">
+                <div class="search-box ws-search-box">
+                  <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+                    <circle cx="9" cy="9" r="5.6" stroke="currentColor" stroke-width="1.7" />
+                    <path d="M13.5 13.5L17.2 17.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                  </svg>
+                  <input type="search" id="ws-search-input" placeholder="搜索工坊模组、角色或作者..." />
+                </div>
+                <button type="button" class="btn btn-primary" id="btn-ws-search">搜索</button>
+              </div>
+            </div>
+
+            <div class="ws-controls-subrow">
+              <div class="ws-sort-group" id="ws-sort-filters" role="tablist" aria-label="排序方式">
+                <span class="ws-sort-label">排序：</span>
+                <button type="button" class="ws-sort-pill active" data-ws-sort="trend">近期热门</button>
+                <button type="button" class="ws-sort-pill" data-ws-sort="toprated">好评星级</button>
+                <button type="button" class="ws-sort-pill" data-ws-sort="mostsubscribed">最多订阅</button>
+                <button type="button" class="ws-sort-pill" data-ws-sort="mostrecent">最新发布</button>
+              </div>
+
+              <div class="ws-total-summary" id="ws-total-summary">正在连接创意工坊...</div>
+            </div>
+          </div>
+
+          <!-- Workshop Cards Grid -->
+          <div class="ws-items-grid" id="ws-items-grid">
+            <div class="empty-state ws-grid-span">点击左侧「创意工坊」自动加载最新模组列表...</div>
+          </div>
+
+          <!-- Bottom Pagination Bar -->
+          <div class="ws-pagination-bar hidden" id="ws-pagination-bar">
+            <button type="button" class="btn btn-secondary" id="btn-ws-prev">上一页</button>
+            <span class="ws-page-indicator" id="ws-page-indicator">第 1 / 1 页</span>
+            <button type="button" class="btn btn-secondary" id="btn-ws-next">下一页</button>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 2: 调优与诊断 (TUNING & DIAGNOSTICS)
+             ================================================================ -->
+        <section class="tab-panel" id="tab-conflicts">
+          <div class="panel-header">
+            <h2 class="panel-title">调优与诊断</h2>
+            <div class="panel-header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-conflicts">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M16 10a6 6 0 10-1.6 4.1M16 4.5V9h-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>重新检测</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Upper Block: Real Actionable Issues (RimSort 1-Click Auto-Fix) -->
+          <div class="diag-section" id="diag-issues-section">
+            <div class="section-heading-row">
+              <div class="section-heading-left">
+                <h3 class="section-heading">待处理问题</h3>
+                <span class="badge badge-emerald" id="issues-count-badge">0</span>
+              </div>
+            </div>
+            <div id="conflicts-container">
+              <div class="empty-state">正在检测运行环境与模组配置...</div>
+            </div>
+          </div>
+
+          <!-- Lower Block: MO2 + Fluffy Visual Character Overlap Resolver -->
+          <div class="diag-section" id="diag-overlaps-section">
+            <div class="section-heading-row">
+              <div class="section-heading-left">
+                <h3 class="section-heading">角色外观裁决</h3>
+                <span class="badge badge-teal" id="overlaps-count-badge">0 位角色</span>
+              </div>
+              <span class="section-hint">排在上方优先级的整包默认优先；也可直接点选单角色生效立绘</span>
+            </div>
+
+            <!-- Pack Priority Reorder Strip -->
+            <div class="card ugc-priority-card" id="ugc-priority-card">
+              <div class="card-header">
+                <h4 class="card-title">外观包优先级顺序</h4>
+                <span class="badge badge-neutral" id="ugc-pack-count-badge">0 个已启用外观包</span>
+              </div>
+              <div class="ugc-priority-list" id="ugc-priority-list">
+                <div class="empty-state-compact">当前未启用多个角色外观包</div>
+              </div>
+            </div>
+
+            <!-- Per-Character Side-by-Side Portrait Comparison Cards -->
+            <div class="ugc-overlaps-grid" id="ugc-overlaps-list"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 3: AI 网关 (AI GATEWAY)
+             ================================================================ -->
+        <section class="tab-panel" id="tab-ai">
+          <div class="panel-header">
+            <h2 class="panel-title">AI 网关</h2>
+            <div class="panel-header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-ai">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M16 10a6 6 0 10-1.6 4.1M16 4.5V9h-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Gateway Hero Strip -->
+          <div class="card gateway-hero-card">
+            <div class="gateway-hero-row">
+              <div class="gateway-hero-left">
+                <label class="switch switch-lg" title="启停本地 AI 网关">
+                  <input type="checkbox" id="gw-toggle-switch" />
+                  <span class="switch-slider"></span>
+                </label>
+                <div class="gateway-hero-info">
+                  <div class="gateway-hero-title-row">
+                    <span class="gateway-hero-title">本地统一网关</span>
+                    <span class="badge badge-neutral" id="gw-status-badge">检测中</span>
+                    <span class="badge badge-neutral" id="gw-hero-proxy-badge">代理检测中</span>
+                  </div>
+                  <div class="gateway-address-row">
+                    <code class="address-code" id="gw-local-url">http://127.0.0.1:18765/v1</code>
+                    <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-gateway-url">复制地址</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gateway-hero-actions">
+                <button type="button" class="btn btn-secondary" id="btn-gw-test">连接测试</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Game AI Configuration Form -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">游戏 AI 配置</h3>
+              <span class="badge badge-neutral" id="settings-key-badge">检测中</span>
+            </div>
+
+            <div class="inline-alert inline-alert-warning hidden" id="url-whitespace-alert">
+              <span>检测到接口地址含首尾空格，点击「同步网关」即可自动修复。</span>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label for="ai-settings-model">对话模型</label>
+                <select id="ai-settings-model"></select>
+              </div>
+
+              <div class="form-field">
+                <label for="ai-settings-context">上下文长度</label>
+                <select id="ai-settings-context">
+                  <option value="32768">32K (32768)</option>
+                  <option value="65536">64K (65536)</option>
+                  <option value="128000">128K (128000)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field hidden" id="custom-model-wrap">
+              <label for="ai-settings-model-custom">自定义模型名称</label>
+              <input type="text" id="ai-settings-model-custom" placeholder="例如 gemini-4-neon 或 deepseek-chat" />
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label for="ai-settings-url">游戏接口地址</label>
+                <input type="text" id="ai-settings-url" placeholder="http://127.0.0.1:18765/v1" />
+              </div>
+
+              <div class="form-field">
+                <label for="ai-settings-apikey">API Key</label>
+                <input type="password" id="ai-settings-apikey" autocomplete="off" placeholder="留空则保持现有密钥不变" />
+              </div>
+            </div>
+
+            <div class="card-footer-row">
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-fix-sync-gateway">同步网关</button>
+                <button type="button" class="btn btn-secondary" id="btn-save-settings-json">保存配置</button>
+              </div>
+              <button type="button" class="btn btn-link" id="btn-goto-ai-advanced">端口与进阶参数 &rarr;</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Live Request Log Table -->
+          <div class="card card-collapsible" id="ai-logs-card">
+            <div class="collapsible-header">
+              <button type="button" class="collapsible-trigger" id="btn-toggle-ai-logs" aria-expanded="false">
+                <svg class="chevron-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M6 4l4 4-4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="card-title">实时请求日志</span>
+                <span class="badge badge-neutral" id="ai-logs-count">0</span>
+              </button>
+
+              <div class="card-header-right">
+                <label class="checkbox-label checkbox-compact">
+                  <input type="checkbox" id="chk-ai-logs-auto" checked />
+                  <span class="checkbox-custom"></span>
+                  <span>自动刷新</span>
+                </label>
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-ai-logs">刷新</button>
+                <button type="button" class="btn btn-sm btn-ghost-danger" id="btn-clear-ai-logs">清空</button>
+              </div>
+            </div>
+
+            <div class="collapsible-body hidden" id="ai-logs-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 96px;">时间</th>
+                      <th style="width: 190px;">模型</th>
+                      <th style="width: 190px;">路径</th>
+                      <th style="width: 84px;">状态</th>
+                      <th style="width: 90px;">耗时</th>
+                      <th>摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ai-logs-tbody">
+                    <tr>
+                      <td colspan="6" class="table-empty">暂无请求记录</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 4: 存档备份 (SAVE & SETTINGS VAULT)
+             ================================================================ -->
+        <section class="tab-panel" id="tab-backups">
+          <div class="panel-header">
+            <h2 class="panel-title">存档备份</h2>
+            <div class="panel-header-actions">
+              <button type="button" class="btn btn-secondary" id="btn-open-save-dir">打开存档目录</button>
+              <button type="button" class="btn btn-secondary" id="btn-refresh-backups">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M16 10a6 6 0 10-1.6 4.1M16 4.5V9h-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card backup-create-card">
+            <div class="backup-create-row">
+              <div class="form-field flex-1 mb-0">
+                <label for="backup-note-input">快照备注</label>
+                <input type="text" id="backup-note-input" maxlength="60" placeholder="可选，例如：启用大型记忆扩展前备份" />
+              </div>
+              <button type="button" class="btn btn-primary" id="btn-create-backup">新建备份</button>
+            </div>
+
+            <div class="backup-pref-row">
+              <label class="switch-row-label" for="chk-auto-backup-launch">
+                <span class="switch">
+                  <input type="checkbox" id="chk-auto-backup-launch" />
+                  <span class="switch-slider"></span>
+                </span>
+                <span class="switch-row-text">启动前自动备份（保留最近 10 份自动快照，手动快照永久保留）</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="backups-list" id="backups-list">
+            <div class="empty-state">正在读取备份记录...</div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SECTION 5: 高级设置 (ADVANCED SETTINGS)
+             ================================================================ -->
+        <section class="tab-panel" id="tab-advanced">
+          <div class="panel-header">
+            <h2 class="panel-title">高级设置</h2>
+          </div>
+
+          <!-- 4 Clean Sub-Tabs -->
+          <div class="subtab-bar" id="advanced-subtabs" role="tablist" aria-label="高级设置分类">
+            <button type="button" class="subtab-btn active" data-subtab="profiles">
+              <span>方案管理</span>
+              <span class="subtab-count" id="badge-profiles">0</span>
+            </button>
+            <button type="button" class="subtab-btn" data-subtab="env">环境与日志</button>
+            <button type="button" class="subtab-btn" data-subtab="ai-adv">AI 进阶参数</button>
+            <button type="button" class="subtab-btn" data-subtab="paths">路径与规则库</button>
+          </div>
+
+          <!-- Sub-tab 1: 方案管理 -->
+          <div class="subtab-panel active" id="subtab-profiles">
+            <div class="card">
+              <div class="profile-create-row">
+                <div class="form-field flex-1 mb-0">
+                  <label for="profile-name-input">保存当前模组启用状态与外观裁决为方案</label>
+                  <input type="text" id="profile-name-input" placeholder="输入方案名称，例如：剧情沉浸组合" maxlength="40" />
+                </div>
+                <button type="button" class="btn btn-primary" id="btn-save-profile">保存方案</button>
+              </div>
+            </div>
+
+            <div class="profiles-grid" id="profiles-list">
+              <div class="empty-state">正在加载方案...</div>
+            </div>
+          </div>
+
+          <!-- Sub-tab 2: 环境与日志 -->
+          <div class="subtab-panel" id="subtab-env">
+            <!-- Milestone 2: 游戏内标题页面板 -->
+            <div class="card ingame-bridge-card" id="ingame-bridge-card">
+              <div class="ingame-bridge-row">
+                <div class="ingame-bridge-left">
+                  <label class="switch switch-lg" title="启用或停用游戏内标题页面板">
+                    <input type="checkbox" id="ingame-ui-toggle" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                  <div class="ingame-bridge-info">
+                    <div class="ingame-bridge-title-row">
+                      <h3 class="card-title">游戏内面板</h3>
+                      <span class="badge badge-neutral" id="ingame-status-badge">检测中</span>
+                      <span class="badge badge-indigo" id="ingame-prebuilt-badge">双向同步</span>
+                    </div>
+                    <div class="ingame-bridge-sub" id="ingame-entry-text">
+                      标题页「模组盒子」按钮 · 快捷键 F9
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ingame-bridge-actions">
+                  <span class="ingame-cfg-hint" id="ingame-cfg-hint">首次进入游戏后可自定义快捷键</span>
+                  <button type="button" class="btn btn-sm btn-secondary hidden" id="btn-edit-ingame-cfg">
+                    快捷键与面板参数
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">BepInEx 与运行环境</h3>
+                <span class="badge badge-neutral" id="diag-interop-badge">检测中</span>
+              </div>
+
+              <div class="kv-grid">
+                <div class="kv-item">
+                  <span class="kv-label">游戏目录</span>
+                  <span class="kv-value" id="env-game-status">—</span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">Unity 引擎</span>
+                  <span class="kv-value mono" id="env-unity-version">—</span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">BepInEx 底座</span>
+                  <span class="kv-value" id="env-bepinex-status">—</span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">Doorstop 注入</span>
+                  <span class="kv-value" id="diag-doorstop-status">—</span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">Interop 缓存</span>
+                  <span class="kv-value" id="diag-interop-status">—</span>
+                </div>
+                <div class="kv-item">
+                  <span class="kv-label">GameAssembly 指纹</span>
+                  <code class="kv-code" id="diag-assembly-hash">—</code>
+                </div>
+              </div>
+
+              <div class="setting-toggle-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="chk-install-bepinex" checked />
+                  <span class="checkbox-custom"></span>
+                  <span>应用变更时自动补齐缺失的 BepInEx 底座</span>
+                </label>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-secondary" id="btn-clean-interop">清理缓存</button>
+                <button type="button" class="btn btn-danger-outline" id="btn-rescue-vanilla">还原原版</button>
+                <button type="button" class="btn btn-ghost" id="btn-env-rescan">重新扫描</button>
+              </div>
+            </div>
+
+            <!-- All .cfg Browser Card (including BepInEx.cfg) -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">全部配置文件 (.cfg)</h3>
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-cfg-browser">刷新</button>
+              </div>
+              <div class="cfg-browser-grid" id="all-cfg-list">
+                <div class="empty-state-compact">正在扫描配置文件...</div>
+              </div>
+            </div>
+
+            <!-- LogOutput.log Viewer -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">LogOutput.log</h3>
+                <div class="card-header-right">
+                  <span class="badge badge-neutral" id="log-plugin-count">已加载 0</span>
+                  <span class="badge badge-neutral" id="log-error-count">异常 0</span>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-bepinex-log">刷新日志</button>
+                </div>
+              </div>
+              <div class="log-terminal" id="bepinex-log-box">
+                <div class="log-placeholder">点击「刷新日志」读取最近运行记录</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab 3: AI 进阶参数 -->
+          <div class="subtab-panel" id="subtab-ai-adv">
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">网关端口与上游服务</h3>
+                <span class="badge badge-neutral" id="adv-gw-status-badge">检测中</span>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label for="gw-preset">上游预设</label>
+                  <select id="gw-preset">
+                    <option value="https://generativelanguage.googleapis.com/v1beta/openai">Google Gemini</option>
+                    <option value="https://api.deepseek.com/v1">DeepSeek</option>
+                    <option value="https://api.openai.com/v1">OpenAI</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="gw-port">本地监听端口</label>
+                  <input type="number" id="gw-port" value="18765" min="1024" max="65535" />
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label for="gw-upstream-url">上游 Base URL</label>
+                <input type="text" id="gw-upstream-url" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" />
+              </div>
+
+              <div class="proxy-inline-row">
+                <span class="kv-label">系统代理</span>
+                <span class="kv-value mono" id="gw-proxy-value">检测中</span>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-gw-restart">应用并重启</button>
+                <button type="button" class="btn btn-secondary" id="btn-gw-start">启动</button>
+                <button type="button" class="btn btn-ghost-danger" id="btn-gw-stop">停止</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">对话生成参数 (ainpc_custom.json)</h3>
+              </div>
+
+              <div class="form-grid-3">
+                <div class="form-field">
+                  <label for="ainpc-reasoning">思考深度 (reasoning_effort)</label>
+                  <select id="ainpc-reasoning">
+                    <option value="">默认</option>
+                    <option value="none">none</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label for="ainpc-max-tokens">最大输出 (max_tokens)</label>
+                  <input type="number" id="ainpc-max-tokens" min="0" max="65536" step="64" placeholder="留空不限制" />
+                </div>
+
+                <div class="form-field form-field-checkbox">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="ainpc-structured-output" />
+                    <span class="checkbox-custom"></span>
+                    <span>结构化输出</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-save-ainpc">保存参数</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">请求明细日志</h3>
+                <div class="card-header-right">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btn-adv-refresh-ai-logs">刷新</button>
+                  <button type="button" class="btn btn-sm btn-ghost-danger" id="btn-adv-clear-ai-logs">清空</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 96px;">时间</th>
+                      <th style="width: 190px;">模型</th>
+                      <th style="width: 190px;">路径</th>
+                      <th style="width: 84px;">状态</th>
+                      <th style="width: 90px;">耗时</th>
+                      <th>摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody id="adv-ai-logs-tbody">
+                    <tr>
+                      <td colspan="6" class="table-empty">暂无请求记录</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab 4: 路径与规则库 -->
+          <div class="subtab-panel" id="subtab-paths">
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">目录路径</h3>
+                <span class="badge badge-neutral" id="paths-mode-badge">自动检测</span>
+              </div>
+
+              <div class="form-field">
+                <label for="path-steam-root">Steam 根目录</label>
+                <input type="text" id="path-steam-root" placeholder="例如 C:\Program Files (x86)\Steam" />
+              </div>
+
+              <div class="form-field">
+                <label for="path-game-dir">游戏安装目录</label>
+                <div class="input-action-row">
+                  <input type="text" id="path-game-dir" placeholder="例如 C:\Program Files (x86)\Steam\steamapps\common\A1" />
+                  <button type="button" class="btn btn-secondary" id="btn-open-game-dir">打开目录</button>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label for="path-workshop-dir">创意工坊目录</label>
+                <div class="input-action-row">
+                  <input type="text" id="path-workshop-dir" placeholder="例如 C:\Program Files (x86)\Steam\steamapps\workshop\content\4209920" />
+                  <button type="button" class="btn btn-secondary" id="btn-open-workshop-dir">打开目录</button>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label for="path-appdata-dir">用户数据与存档目录</label>
+                <div class="input-action-row">
+                  <input type="text" id="path-appdata-dir" placeholder="例如 C:\Users\用户名\AppData\LocalLow\Nuverse\WorldApart" />
+                  <button type="button" class="btn btn-secondary" id="btn-open-appdata-dir">打开目录</button>
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-save-paths">保存路径</button>
+                <button type="button" class="btn btn-secondary" id="btn-reset-paths">恢复自动检测</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">社区兼容规则库</h3>
+                <span class="badge badge-emerald" id="rules-version-badge">v1.0.0</span>
+              </div>
+
+              <div class="rules-stats-grid">
+                <div class="rule-stat-box">
+                  <span class="rule-stat-val" id="rule-count-known">0</span>
+                  <span class="rule-stat-label">已知模组</span>
+                </div>
+                <div class="rule-stat-box">
+                  <span class="rule-stat-val" id="rule-count-conflicts">0</span>
+                  <span class="rule-stat-label">诊断规则</span>
+                </div>
+                <div class="rule-stat-box">
+                  <span class="rule-stat-val" id="rule-count-contracts">0</span>
+                  <span class="rule-stat-label">共享契约</span>
+                </div>
+                <div class="rule-stat-box">
+                  <span class="rule-stat-val" id="rule-count-ports">0</span>
+                  <span class="rule-stat-label">端口与热键</span>
+                </div>
+              </div>
+
+              <div class="kv-list">
+                <div class="kv-row">
+                  <span class="kv-label">规则版本</span>
+                  <code class="kv-code" id="rules-meta-version">—</code>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-label">更新日期</span>
+                  <span class="kv-value" id="rules-meta-updated">—</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-label">规则文件</span>
+                  <code class="kv-code" id="rules-meta-source">rules/rules.json</code>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ==================================================================
+           Right Slide-Over Inspector Drawer (460px)
+           ================================================================== -->
+      <div class="drawer-backdrop hidden" id="inspector-backdrop"></div>
+      <aside class="inspector-drawer hidden" id="inspector-drawer" aria-label="模组详情检视器">
+        <div class="drawer-header">
+          <div class="drawer-title-row">
+            <div class="drawer-cover-box" id="drawer-cover-box"></div>
+            <div class="drawer-heading-col">
+              <h3 class="drawer-title" id="drawer-title">模组详情</h3>
+              <div class="drawer-badges-row" id="drawer-badges-row"></div>
+            </div>
+            <button type="button" class="drawer-close-btn" id="btn-close-drawer" aria-label="关闭详情">&times;</button>
+          </div>
+
+          <div class="drawer-quick-actions" id="drawer-quick-actions"></div>
+
+          <div class="drawer-tabs" id="drawer-tabs" role="tablist">
+            <button type="button" class="drawer-tab active" id="dtab-btn-overview" data-dtab="overview">概览</button>
+            <button type="button" class="drawer-tab hidden" id="dtab-btn-config" data-dtab="config">参数配置</button>
+            <button type="button" class="drawer-tab hidden" id="dtab-btn-npcs" data-dtab="npcs">包含角色</button>
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <!-- Drawer Tab 1: Overview & README & Collapsed Tech Details -->
+          <div class="drawer-panel active" id="dpanel-overview"></div>
+
+          <!-- Drawer Tab 2: Gale-Style Visual .cfg Editor -->
+          <div class="drawer-panel" id="dpanel-config"></div>
+
+          <!-- Drawer Tab 3: Included Characters Grid -->
+          <div class="drawer-panel" id="dpanel-npcs"></div>
+        </div>
+      </aside>
+
+      <!-- ==================================================================
+           Right Slide-Over Steam Workshop Detail Drawer (480px)
+           ================================================================== -->
+      <div class="drawer-backdrop hidden" id="ws-detail-backdrop"></div>
+      <aside class="inspector-drawer ws-detail-drawer hidden" id="ws-detail-drawer" aria-label="创意工坊模组详情">
+        <div class="drawer-header ws-drawer-header">
+          <div class="ws-drawer-top-bar">
+            <div class="drawer-badges-row" id="ws-drawer-badges"></div>
+            <button type="button" class="drawer-close-btn" id="btn-close-ws-drawer" aria-label="关闭工坊详情">&times;</button>
+          </div>
+          <h3 class="drawer-title" id="ws-drawer-title">创意工坊详情</h3>
+          <div class="ws-drawer-meta" id="ws-drawer-meta"></div>
+          <div class="drawer-quick-actions" id="ws-drawer-actions"></div>
+        </div>
+
+        <div class="drawer-body">
+          <div class="ws-drawer-banner" id="ws-drawer-banner"></div>
+          <div class="ws-drawer-stats" id="ws-drawer-stats"></div>
+          <div class="readme-card">
+            <div class="readme-header">
+              <span>模组详细介绍</span>
+            </div>
+            <div class="readme-content ws-drawer-desc" id="ws-drawer-desc"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Full-Window .zip Drag-and-Drop Overlay -->
+  <div class="dropzone-overlay hidden" id="dropzone-overlay" aria-hidden="true">
+    <div class="dropzone-box">
+      <div class="dropzone-icon">
+        <svg viewBox="0 0 48 48" width="48" height="48" fill="none">
+          <rect width="48" height="48" rx="14" fill="#EFF6FF" />
+          <path d="M24 31V15m0 0l-6.5 6.5M24 15l6.5 6.5M13 31.5v2.5A2.5 2.5 0 0015.5 36.5h17A2.5 2.5 0 0035 34v-2.5" stroke="#2563EB" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <h3 class="dropzone-title">松开鼠标导入本地 .zip 模组包</h3>
+      <p class="dropzone-sub">自动识别角色外观包与功能扩展包，托管至本地模组库</p>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <!-- Standard Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-title">确认操作</h3>
+        <button type="button" class="modal-close" id="modal-close" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="modal-message"></p>
+        <ul class="modal-details hidden" id="modal-details"></ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="modal-cancel">取消</button>
+        <button type="button" class="btn btn-danger" id="modal-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick New Profile Modal -->
+  <div class="modal-backdrop hidden" id="new-profile-modal" role="dialog" aria-modal="true" aria-labelledby="new-profile-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title" id="new-profile-modal-title">新建方案</h3>
+        <button type="button" class="modal-close" id="new-profile-close" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field mb-0">
+          <label for="modal-profile-name-input">方案名称</label>
+          <input type="text" id="modal-profile-name-input" maxlength="40" placeholder="例如：全语音沉浸方案" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="new-profile-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="new-profile-save">保存方案</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dirty-State Pre-Launch Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="launch-dirty-modal" role="dialog" aria-modal="true" aria-labelledby="launch-dirty-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title" id="launch-dirty-title">存在未应用的变更</h3>
+        <button type="button" class="modal-close" id="launch-dirty-close" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="launch-dirty-message">有模组变更尚未同步到游戏目录，是否立即应用并启动？</p>
+        <ul class="modal-details hidden" id="launch-dirty-reasons"></ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="btn-dirty-cancel-launch">取消</button>
+        <button type="button" class="btn btn-secondary" id="btn-dirty-skip-launch">直接启动</button>
+        <button type="button" class="btn btn-primary" id="btn-dirty-apply-launch">应用并启动</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

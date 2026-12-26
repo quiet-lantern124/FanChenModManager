@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>FanChenRestartHelper</AssemblyName>
+    <RootNamespace>FanChenModManager.RestartHelper</RootNamespace>
+    <Version>2.0.0</Version>
+    <GenerateDependencyFile>true</GenerateDependencyFile>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\FanChenModManager.Shared\**\*.cs" LinkBase="Shared" />
+    <Compile Include="..\FanChenModManager.Patcher\PendingOpsApplier.cs" Link="PendingOpsApplier.cs" />
+  </ItemGroup>
+</Project>

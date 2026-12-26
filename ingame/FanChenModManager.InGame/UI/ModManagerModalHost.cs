@@ -1,0 +1,4231 @@
+using System.Globalization;
+using BepInEx;
+using BepInEx.Unity.IL2CPP.Configuration;
+using FanChenModManager.InGame.Hooks;
+using FanChenModManager.InGame.Models;
+using FanChenModManager.InGame.Services;
+using FanChenModManager.Shared;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Attributes;
+using Il2CppInterop.Runtime.Injection;
+using TMPro;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.InputSystem;
+using UnityEngine.UI;
+
+namespace FanChenModManager.InGame.UI;
+
+/// <summary>
+/// v2.0 Flagship In-Game Mod Manager UI Host:
+/// Authentic 《不问凡尘》 Left-Sidebar 6-Section Workspace (172px fixed rail + spacious content area),
+/// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, Save Vault, and AI Config.
+/// Zero special Unicode dingbat glyphs; strict zero-stretch LayoutElement constraints on every control.
+/// </summary>
+public sealed class ModManagerModalHost : MonoBehaviour
+{
+    private static GameObject? _hostGo;
+    private static ModManagerModalHost? _instance;
+
+    private Canvas? _canvas;
+    private CanvasScaler? _scaler;
+
+    // L2 fallback corner pill
+    private GameObject? _l2PillGo;
+    private TextMeshProUGUI? _l2PillLabel;
+
+    // Modal root, draggable header state, & chrome
+    private GameObject? _modalBackdropGo;
+    private RectTransform? _modalBackdropRect;
+    private RectTransform? _modalWindowRect;
+    private RectTransform? _headerBarRect;
+    private readonly List<RectTransform> _headerInteractiveRects = new();
+    private bool _isDraggingModal;
+    private Vector2 _dragPointerOffset;
+    private float _lastHeaderClickUnscaledTime = -10f;
+    private Vector2 _lastHeaderClickScreenPos;
+
+    private TextMeshProUGUI? _profileBtnLabel;
+    private GameObject? _profileDropdownBarGo;
+    private RectTransform? _profileDropdownContainer;
+
+    private Image? _gatewayPillBorder;
+    private Image? _gatewayPillFill;
+    private Image? _gatewayDotImg;
+    private TextMeshProUGUI? _gatewayStatusLabel;
+
+    private GameObject? _gameplaySafetyBannerGo;
+    private GameObject? _toastBannerGo;
+    private Image? _toastBorderImg;
+    private Image? _toastFillImg;
+    private TextMeshProUGUI? _toastBannerText;
+    private float _toastExpireUnscaledTime;
+
+    // Left vertical navigation rail (172px fixed width) + right workspace
+    private RectTransform? _sidebarNavContainer;
+    private RectTransform? _sectionWorkspaceContainer;
+
+    // Footer dirty bar (54px)
+    private Image? _footerDotImg;
+    private TextMeshProUGUI? _footerStatusText;
+    private Button? _revertBtn;
+    private Image? _saveRestartBorder;
+    private Image? _saveRestartFill;
+    private TextMeshProUGUI? _saveRestartLabel;
+
+    // Generic confirmation overlay (supports gameplay restart, save backup restore, and vanilla rescue)
+    private GameObject? _confirmOverlayGo;
+    private TextMeshProUGUI? _confirmTitleText;
+    private TextMeshProUGUI? _confirmDescText;
+    private GameObject? _confirmQueueOnlyBtnGo;
+    private TextMeshProUGUI? _confirmPrimaryBtnLabel;
+    private Action? _pendingConfirmAction;
+
+    // Navigation & Section 0 (已装模组) state
+    private int _activeSectionIndex; // 0:已装模组, 1:创意工坊, 2:外观裁决, 3:参数配置, 4:冲突与诊断, 5:AI与存档
+    private string _modFilterCategory = "全部";
+    private string _modSearchQuery = "";
+    private string? _selectedModId;
+    private int _modInspectorSubTab; // 0:简介与教程, 1:快捷调参, 2:包含角色
+
+    // Section 1 (创意工坊) state
+    private WorkshopCategoryFilter _wsCategory = WorkshopCategoryFilter.All;
+    private WorkshopSortMode _wsSort = WorkshopSortMode.Trend;
+    private string _wsSearchQuery = "";
+    private int _wsPage = 1;
+    private bool _wsLoading;
+    private WorkshopBrowseResult? _wsLastResult;
+    private ulong _selectedWorkshopFileId;
+    private int _wsActiveRequestTicket;
+    private float _nextWorkshopProgressTick;
+    private readonly List<(ulong FileId, Image BarFill, TextMeshProUGUI BarLabel)> _liveProgressTrackers = new();
+
+    // Section 3 (参数配置) state
+    private string? _selectedCfgFilePath;
+    private BepInExCfgDocument? _activeCfgDoc;
+    private CfgEntryModel? _capturingHotkeyEntry;
+
+    // Section 4 (冲突与诊断) state
+    private bool _showBepInExLogViewer;
+
+    // Section 5 (AI 与存档) state
+    private string _newBackupNoteDraft = "";
+    private string _newProfileNameDraft = "";
+
+    private bool _isModalOpen;
+    private bool _openedFromGameplay;
+    private float _nextStatusRefreshTime;
+    private int _lastToggleFrame = -10;
+    private bool _workshopEventsSubscribed;
+
+    public ModManagerModalHost(IntPtr ptr) : base(ptr)
+    {
+    }
+
+    [HideFromIl2Cpp]
+    public static ModManagerModalHost? Current => (_instance != null && !_instance.WasCollected) ? _instance : null;
+
+    [HideFromIl2Cpp]
+    public bool IsModalOpen => _isModalOpen;
+
+    [HideFromIl2Cpp]
+    public bool OpenedFromGameplay => _openedFromGameplay;
+
+    [HideFromIl2Cpp]
+    public static ModManagerModalHost EnsureInstance()
+    {
+        if (_instance != null && !_instance.WasCollected && _hostGo != null && !_hostGo.WasCollected)
+        {
+            return _instance;
+        }
+
+        if (!ClassInjector.IsTypeRegisteredInIl2Cpp<ModManagerModalHost>())
+        {
+            ClassInjector.RegisterTypeInIl2Cpp<ModManagerModalHost>();
+        }
+
+        _hostGo = new GameObject("FanChenModManager.InGameHost");
+        _hostGo.hideFlags = HideFlags.HideAndDontSave;
+        UnityEngine.Object.DontDestroyOnLoad(_hostGo);
+        _instance = _hostGo.AddComponent<ModManagerModalHost>();
+        return _instance;
+    }
+
+    private void Awake()
+    {
+        try
+        {
+            EnsureWorkshopEventsSubscribed();
+            BuildCanvasHierarchy();
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogError($"Failed to initialize ModManagerModalHost UI hierarchy: {ex}");
+        }
+    }
+
+    private void Update()
+    {
+        try
+        {
+            // Mandatory per-frame main-thread pumps for Workshop P/Invoke polling & async texture creation
+            SteamWorkshopService.Instance.TickUpdate();
+            WorkshopThumbnailCache.Instance.TickMainThreadQueue();
+
+            UpdateToastExpiration();
+            UpdateL2FallbackPillVisibility();
+
+            if (_capturingHotkeyEntry != null)
+            {
+                PollHotkeyCapture();
+                return;
+            }
+
+            if (CheckToggleHotkeyPressed())
+            {
+                if (_isModalOpen)
+                {
+                    CloseModal();
+                }
+                else
+                {
+                    bool onTitle = TitleAndEscapeEntryHooks.IsTitleMainMenuActive();
+                    OpenModal(openedFromGameplay: !onTitle);
+                }
+                return;
+            }
+
+            if (_isModalOpen)
+            {
+                if (CheckEscapePressed())
+                {
+                    if (_confirmOverlayGo != null && _confirmOverlayGo.activeSelf)
+                    {
+                        _confirmOverlayGo.SetActive(false);
+                    }
+                    else
+                    {
+                        CloseModal();
+                    }
+                    return;
+                }
+
+                UpdateModalHeaderDrag();
+
+                if (_activeSectionIndex == 1 && _liveProgressTrackers.Count > 0 && Time.unscaledTime >= _nextWorkshopProgressTick)
+                {
+                    _nextWorkshopProgressTick = Time.unscaledTime + 0.20f;
+                    TickLiveWorkshopDownloadBars();
+                }
+
+                if (Time.unscaledTime >= _nextStatusRefreshTime)
+                {
+                    _nextStatusRefreshTime = Time.unscaledTime + 2.5f;
+                    InGameStateStore.Instance.TriggerAsyncPortProbes();
+                    RefreshHeaderGatewayBadge();
+                }
+            }
+        }
+        catch
+        {
+            // Never throw inside Unity Update loop
+        }
+    }
+
+    private void OnDestroy()
+    {
+        if (_workshopEventsSubscribed)
+        {
+            SteamWorkshopService.Instance.ItemDownloadCompleted -= OnWorkshopDownloadCompleted;
+            SteamWorkshopService.Instance.SubscriptionChanged -= OnWorkshopSubscriptionChanged;
+            SteamWorkshopService.Instance.SubscribedMetadataRefreshed -= OnWorkshopSubscribedMetadataRefreshed;
+            _workshopEventsSubscribed = false;
+        }
+        if (ReferenceEquals(_instance, this))
+        {
+            _instance = null;
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void EnsureWorkshopEventsSubscribed()
+    {
+        if (_workshopEventsSubscribed)
+        {
+            return;
+        }
+        SteamWorkshopService.Instance.ItemDownloadCompleted += OnWorkshopDownloadCompleted;
+        SteamWorkshopService.Instance.SubscriptionChanged += OnWorkshopSubscriptionChanged;
+        SteamWorkshopService.Instance.SubscribedMetadataRefreshed += OnWorkshopSubscribedMetadataRefreshed;
+        _workshopEventsSubscribed = true;
+    }
+
+    [HideFromIl2Cpp]
+    private void OnWorkshopSubscribedMetadataRefreshed()
+    {
+        if (!_isModalOpen)
+        {
+            return;
+        }
+        if (_activeSectionIndex == 1 && _wsCategory == WorkshopCategoryFilter.Subscribed && !_wsLoading)
+        {
+            RequestWorkshopBrowse(forceRefresh: false);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void OnWorkshopDownloadCompleted(ulong fileId, string installFolder)
+    {
+        if (!_isModalOpen)
+        {
+            return;
+        }
+
+        CatalogModEntry? newMod = InGameStateStore.Instance.FindLocalModByIdOrWorkshopId(fileId.ToString(CultureInfo.InvariantCulture));
+        if (newMod != null && newMod.IsCodeMod)
+        {
+            InGameStateStore.Instance.SetModEnabledPending(newMod, true);
+            ShowToast($"工坊扩展「{newMod.Name}」已下载并加入启用队列（点击底栏保存并重启后生效）");
+        }
+        else
+        {
+            string modTitle = newMod?.Name ?? fileId.ToString(CultureInfo.InvariantCulture);
+            ShowToast($"创意工坊模组「{modTitle}」已下载完成并同步至已装列表");
+        }
+
+        if (_wsLastResult != null)
+        {
+            foreach (WorkshopItemEntry item in _wsLastResult.Items)
+            {
+                if (item.PublishedFileId == fileId)
+                {
+                    item.IsInstalledLocally = true;
+                    item.HasRemoteUpdate = false;
+                    if (newMod != null)
+                    {
+                        item.LocalModId = newMod.Id;
+                        item.LocalEnabled = InGameStateStore.Instance.GetEffectiveModEnabled(newMod);
+                        item.LocalCoverFile = newMod.CoverFile;
+                    }
+                }
+            }
+        }
+
+        RefreshEntireModalView();
+    }
+
+    [HideFromIl2Cpp]
+    private void OnWorkshopSubscriptionChanged(ulong fileId, bool subscribed, string message)
+    {
+        if (!_isModalOpen)
+        {
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            ShowToast(message);
+        }
+        if (_activeSectionIndex == 1)
+        {
+            RefreshEntireModalView();
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void TickLiveWorkshopDownloadBars()
+    {
+        bool anyFinishedTransition = false;
+        foreach (var tracker in _liveProgressTrackers)
+        {
+            if (tracker.BarFill == null || tracker.BarFill.WasCollected ||
+                tracker.BarLabel == null || tracker.BarLabel.WasCollected)
+            {
+                continue;
+            }
+
+            WorkshopLiveItemStatus st = SteamWorkshopService.Instance.GetLiveItemStatus(tracker.FileId);
+            if (st.IsDownloading || st.State == WorkshopLiveStateKind.Pending)
+            {
+                RectTransform brt = tracker.BarFill.rectTransform;
+                brt.anchorMax = new Vector2(Mathf.Clamp01(st.Progress01), 1f);
+                tracker.BarLabel.text = st.StatusLabel;
+            }
+            else if (st.IsInstalled)
+            {
+                anyFinishedTransition = true;
+            }
+        }
+
+        if (anyFinishedTransition)
+        {
+            RefreshEntireModalView();
+        }
+    }
+
+    [HideFromIl2Cpp]
+    public void ApplyUiScaleFromConfig()
+    {
+        if (_scaler == null || _scaler.WasCollected)
+        {
+            return;
+        }
+
+        int pct = Plugin.UiScalePercent?.Value ?? 100;
+        float factor = Mathf.Clamp(pct, 75, 175) / 100f;
+        _scaler.referenceResolution = new Vector2(1920f / factor, 1080f / factor);
+    }
+
+    [HideFromIl2Cpp]
+    public void OpenModal(bool openedFromGameplay)
+    {
+        EnsureWorkshopEventsSubscribed();
+        EnsureCanvasBuilt();
+        _openedFromGameplay = openedFromGameplay || !TitleAndEscapeEntryHooks.IsTitleMainMenuActive();
+        _isModalOpen = true;
+        _capturingHotkeyEntry = null;
+
+        ApplyUiScaleFromConfig();
+        InGameStateStore.Instance.ReloadAll();
+        SteamWorkshopService.Instance.WarmupPrefetch();
+
+        if (_modalBackdropGo != null)
+        {
+            _modalBackdropGo.SetActive(true);
+        }
+        if (_confirmOverlayGo != null)
+        {
+            _confirmOverlayGo.SetActive(false);
+        }
+        if (_l2PillGo != null)
+        {
+            _l2PillGo.SetActive(false);
+        }
+
+        TitleAndEscapeEntryHooks.SetUnderlyingPanelsInteractable(false);
+        _nextStatusRefreshTime = Time.unscaledTime + 1.0f;
+        RefreshEntireModalView();
+    }
+
+    [HideFromIl2Cpp]
+    public void CloseModal()
+    {
+        _isModalOpen = false;
+        _isDraggingModal = false;
+        _capturingHotkeyEntry = null;
+        _liveProgressTrackers.Clear();
+        InputShieldHooks.MarkModalClosedThisFrame();
+
+        if (_modalBackdropGo != null && !_modalBackdropGo.WasCollected)
+        {
+            _modalBackdropGo.SetActive(false);
+        }
+        if (_confirmOverlayGo != null && !_confirmOverlayGo.WasCollected)
+        {
+            _confirmOverlayGo.SetActive(false);
+        }
+
+        TitleAndEscapeEntryHooks.SetUnderlyingPanelsInteractable(true);
+        TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+    }
+
+    [HideFromIl2Cpp]
+    private void EnsureCanvasBuilt()
+    {
+        if (_canvas == null || _canvas.WasCollected || _modalBackdropGo == null || _modalBackdropGo.WasCollected)
+        {
+            BuildCanvasHierarchy();
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildCanvasHierarchy()
+    {
+        var canvasGo = new GameObject("FanChenModManager.OverlayCanvas");
+        canvasGo.transform.SetParent(transform, worldPositionStays: false);
+        canvasGo.hideFlags = HideFlags.HideAndDontSave;
+
+        _canvas = canvasGo.AddComponent<Canvas>();
+        _canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        _canvas.overrideSorting = true;
+        _canvas.sortingOrder = 32000;
+
+        _scaler = canvasGo.AddComponent<CanvasScaler>();
+        _scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        _scaler.referenceResolution = new Vector2(1920f, 1080f);
+        _scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+        _scaler.matchWidthOrHeight = 0.5f;
+        ApplyUiScaleFromConfig();
+
+        canvasGo.AddComponent<GraphicRaycaster>();
+
+        BuildL2CornerPill(canvasGo.transform);
+        BuildModalWindow(canvasGo.transform);
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildL2CornerPill(Transform canvasRoot)
+    {
+        var (btn, _, _, label) = UguiFactory.CreateOutlinedButton(
+            "L2FallbackPill",
+            canvasRoot,
+            "凡尘模组盒子 · F9",
+            width: 210f,
+            height: 38f,
+            primaryGold: true,
+            fontSize: InkGoldTheme.FontBadge,
+            onClick: () => OpenModal(openedFromGameplay: false));
+
+        RectTransform rt = btn.GetComponent<RectTransform>();
+        rt.anchorMin = new Vector2(1f, 1f);
+        rt.anchorMax = new Vector2(1f, 1f);
+        rt.pivot = new Vector2(1f, 1f);
+        rt.anchoredPosition = new Vector2(-28f, -24f);
+        rt.sizeDelta = new Vector2(210f, 38f);
+
+        _l2PillLabel = label;
+        _l2PillGo = btn.gameObject;
+        _l2PillGo.SetActive(false);
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildModalWindow(Transform canvasRoot)
+    {
+        Image backdrop = UguiFactory.CreatePanel("ModalBackdrop", canvasRoot, InkGoldTheme.BackdropVeil, raycastTarget: true);
+        UguiFactory.StretchFull(backdrop.rectTransform);
+        _modalBackdropGo = backdrop.gameObject;
+        _modalBackdropRect = backdrop.rectTransform;
+        _headerInteractiveRects.Clear();
+
+        // Centered Warm Obsidian Flagship Window (1520 x 860 at 1080p)
+        var (windowRoot, _, modalFill) = UguiFactory.CreateFramedBox(
+            "ModalWindow",
+            backdrop.transform,
+            InkGoldTheme.ModalSurface,
+            InkGoldTheme.ModalBorder,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: false);
+
+        windowRoot.anchorMin = new Vector2(0.5f, 0.5f);
+        windowRoot.anchorMax = new Vector2(0.5f, 0.5f);
+        windowRoot.pivot = new Vector2(0.5f, 0.5f);
+        windowRoot.sizeDelta = new Vector2(1520f, 860f);
+        _modalWindowRect = windowRoot;
+
+        modalFill.raycastTarget = true;
+        UguiFactory.AddVLayout(modalFill.gameObject, spacing: 0f, expandWidth: true, expandHeight: false);
+
+        // 1. Slim 54px Top Header Chrome Bar (draggable across screen; double-click resets center)
+        Image headerBar = UguiFactory.CreatePanel("HeaderBar", modalFill.transform, InkGoldTheme.ChromeBarSurface);
+        UguiFactory.SetLayout(headerBar.gameObject, preferredHeight: 54f, minHeight: 54f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(headerBar.gameObject, spacing: 12f, padLeft: 22, padRight: 18, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+        _headerBarRect = headerBar.rectTransform;
+
+        TextMeshProUGUI brandTitle = UguiFactory.CreateText(
+            "BrandTitle",
+            headerBar.transform,
+            "凡尘模组盒子 v2.0",
+            InkGoldTheme.FontModalTitle,
+            InkGoldTheme.TextGold,
+            TextAlignmentOptions.MidlineLeft,
+            bold: true);
+        UguiFactory.SetLayout(brandTitle.gameObject, preferredWidth: 204f, minWidth: 204f, preferredHeight: 34f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        var (profBtn, _, _, profLbl) = UguiFactory.CreateOutlinedButton(
+            "ProfileSwitcherBtn",
+            headerBar.transform,
+            "方案：默认方案",
+            width: 196f,
+            height: 34f,
+            onClick: ToggleProfileSelectorBar);
+        _profileBtnLabel = profLbl;
+        _headerInteractiveRects.Add(profBtn.GetComponent<RectTransform>());
+
+        RectTransform headerSpacer = UguiFactory.CreateRect("Spacer", headerBar.transform);
+        UguiFactory.SetLayout(headerSpacer.gameObject, preferredHeight: 10f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        // Gateway status pill (fixed 188 x 30, procedural circle dot)
+        var (gwRoot, gwBorder, gwFill) = UguiFactory.CreateFramedBox(
+            "GatewayPill",
+            headerBar.transform,
+            InkGoldTheme.BtnMutedFill,
+            InkGoldTheme.BtnMutedBorder,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(gwRoot.gameObject, preferredWidth: 188f, minWidth: 188f, preferredHeight: 30f, minHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(gwFill.gameObject, spacing: 7f, padLeft: 10, padRight: 10, padTop: 2, padBottom: 2, childAlignment: TextAnchor.MiddleCenter);
+        _gatewayPillBorder = gwBorder;
+        _gatewayPillFill = gwFill;
+        _gatewayDotImg = UguiFactory.CreateStatusDot("Dot", gwFill.transform, InkGoldTheme.TextMuted, diameter: 8f);
+        _gatewayStatusLabel = UguiFactory.CreateText(
+            "GatewayText",
+            gwFill.transform,
+            "AI 网关检测中",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary,
+            TextAlignmentOptions.MidlineLeft);
+        UguiFactory.SetLayout(_gatewayStatusLabel.gameObject, preferredHeight: 24f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        var (refreshBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "RefreshBtn",
+            headerBar.transform,
+            "刷新",
+            width: 82f,
+            height: 34f,
+            onClick: () =>
+            {
+                InGameStateStore.Instance.ReloadAll();
+                if (_activeSectionIndex == 1)
+                {
+                    RequestWorkshopBrowse(forceRefresh: true);
+                }
+                else
+                {
+                    ShowToast("已重新扫描本地模组与运行状态");
+                    RefreshEntireModalView();
+                }
+            });
+        _headerInteractiveRects.Add(refreshBtn.GetComponent<RectTransform>());
+
+        var (closeModalBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "CloseModalBtn",
+            headerBar.transform,
+            "关闭 (ESC)",
+            width: 114f,
+            height: 34f,
+            onClick: CloseModal);
+        _headerInteractiveRects.Add(closeModalBtn.GetComponent<RectTransform>());
+
+        CreateHorizontalDivider(modalFill.transform);
+
+        // Collapsible Profile Selector Bar (fixed 46px height when open)
+        Image profBar = UguiFactory.CreatePanel("ProfileDropdownBar", modalFill.transform, InkGoldTheme.SubPanelSurface);
+        UguiFactory.SetLayout(profBar.gameObject, preferredHeight: 46f, minHeight: 46f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(profBar.gameObject, spacing: 10f, padLeft: 22, padRight: 22, padTop: 6, padBottom: 6, childAlignment: TextAnchor.MiddleLeft);
+        _profileDropdownContainer = profBar.rectTransform;
+        _profileDropdownBarGo = profBar.gameObject;
+        _profileDropdownBarGo.SetActive(false);
+
+        // Gameplay safety banner (fixed 36px height when opened mid-save)
+        var (safetyRoot, _, safetyFill) = UguiFactory.CreateFramedBox(
+            "GameplaySafetyBanner",
+            modalFill.transform,
+            InkGoldTheme.AmberFill,
+            InkGoldTheme.AmberBorder,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: false);
+        UguiFactory.SetLayout(safetyRoot.gameObject, preferredHeight: 36f, minHeight: 36f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(safetyFill.gameObject, spacing: 8f, padLeft: 22, padRight: 22, childAlignment: TextAnchor.MiddleLeft);
+        UguiFactory.CreateStatusDot("AmberDot", safetyFill.transform, InkGoldTheme.AmberText, diameter: 8f);
+        TextMeshProUGUI safetyTxt = UguiFactory.CreateText(
+            "SafetyText",
+            safetyFill.transform,
+            "当前处于游玩存档中：参数配置与实时热开关可立即生效；模组启停与外观变更将在保存进度并重启游戏后生效。",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.AmberText,
+            TextAlignmentOptions.MidlineLeft);
+        UguiFactory.SetLayout(safetyTxt.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+        _gameplaySafetyBannerGo = safetyRoot.gameObject;
+        _gameplaySafetyBannerGo.SetActive(false);
+
+        // Toast notification strip (fixed 34px when active)
+        var (toastRoot, toastBorder, toastFill) = UguiFactory.CreateFramedBox(
+            "ToastBanner",
+            modalFill.transform,
+            InkGoldTheme.JadeFill,
+            InkGoldTheme.JadeBorder,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: false);
+        UguiFactory.SetLayout(toastRoot.gameObject, preferredHeight: 34f, minHeight: 34f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(toastFill.gameObject, spacing: 8f, padLeft: 22, padRight: 22, childAlignment: TextAnchor.MiddleLeft);
+        _toastBorderImg = toastBorder;
+        _toastFillImg = toastFill;
+        _toastBannerText = UguiFactory.CreateText(
+            "ToastText",
+            toastFill.transform,
+            "",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.JadeText,
+            TextAlignmentOptions.MidlineLeft);
+        UguiFactory.SetLayout(_toastBannerText.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+        _toastBannerGo = toastRoot.gameObject;
+        _toastBannerGo.SetActive(false);
+
+        // 2. Main Split Workspace: Left 172px Vertical Navigation Rail + 1px Divider + Right Content Workspace
+        RectTransform mainSplit = UguiFactory.CreateRect("MainWorkspaceSplit", modalFill.transform);
+        UguiFactory.SetLayout(mainSplit.gameObject, minHeight: 500f, preferredHeight: 680f, flexibleWidth: 1f, flexibleHeight: 1f);
+        UguiFactory.AddHLayout(mainSplit.gameObject, spacing: 0f, expandWidth: false, expandHeight: true);
+
+        Image leftRailBg = UguiFactory.CreatePanel("LeftSidebarRail", mainSplit, InkGoldTheme.TabStripSurface, raycastTarget: true);
+        UguiFactory.SetLayout(leftRailBg.gameObject, preferredWidth: 172f, minWidth: 172f, flexibleWidth: 0f, flexibleHeight: 1f);
+        UguiFactory.AddVLayout(leftRailBg.gameObject, spacing: 8f, padLeft: 8, padRight: 8, padTop: 14, padBottom: 14, childAlignment: TextAnchor.UpperCenter, expandWidth: false, expandHeight: false);
+        _sidebarNavContainer = leftRailBg.rectTransform;
+
+        Image vDivider = UguiFactory.CreatePanel("SidebarDivider", mainSplit, InkGoldTheme.DividerLine, raycastTarget: false);
+        UguiFactory.SetLayout(vDivider.gameObject, preferredWidth: 1f, minWidth: 1f, flexibleWidth: 0f, flexibleHeight: 1f);
+
+        _sectionWorkspaceContainer = UguiFactory.CreateRect("SectionWorkspace", mainSplit);
+        UguiFactory.SetLayout(_sectionWorkspaceContainer.gameObject, minWidth: 800f, preferredWidth: 1345f, flexibleWidth: 1f, flexibleHeight: 1f);
+
+        CreateHorizontalDivider(modalFill.transform);
+
+        // 3. Slim 54px Bottom Dirty Action Bar
+        Image footerBar = UguiFactory.CreatePanel("FooterBar", modalFill.transform, InkGoldTheme.ChromeBarSurface);
+        UguiFactory.SetLayout(footerBar.gameObject, preferredHeight: 54f, minHeight: 54f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(footerBar.gameObject, spacing: 12f, padLeft: 22, padRight: 20, padTop: 9, padBottom: 9, childAlignment: TextAnchor.MiddleLeft);
+
+        _footerDotImg = UguiFactory.CreateStatusDot("StatusDot", footerBar.transform, InkGoldTheme.JadeText, diameter: 8f);
+        _footerStatusText = UguiFactory.CreateText(
+            "FooterStatus",
+            footerBar.transform,
+            "当前所有模组与角色外观状态已同步",
+            InkGoldTheme.FontBody,
+            InkGoldTheme.TextSecondary,
+            TextAlignmentOptions.MidlineLeft);
+        UguiFactory.SetLayout(_footerStatusText.gameObject, preferredHeight: 34f, minWidth: 360f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        var (revBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "RevertChangesBtn",
+            footerBar.transform,
+            "撤销变更",
+            width: 108f,
+            height: 36f,
+            onClick: () =>
+            {
+                InGameStateStore.Instance.RevertPendingChanges();
+                ShowToast("已撤销本次未保存的启停与外观变更");
+                RefreshEntireModalView();
+            });
+        _revertBtn = revBtn;
+
+        UguiFactory.CreateOutlinedButton(
+            "OpenDesktopBtn",
+            footerBar.transform,
+            "打开桌面盒子",
+            width: 136f,
+            height: 36f,
+            onClick: () =>
+            {
+                InGameStateStore.Instance.OpenDesktopManager(out string msg);
+                ShowToast(msg);
+            });
+
+        var (_, srBorder, srFill, srLbl) = UguiFactory.CreateOutlinedButton(
+            "SaveAndRestartBtn",
+            footerBar.transform,
+            "保存并重启游戏",
+            width: 176f,
+            height: 36f,
+            primaryGold: true,
+            onClick: OnSaveAndRestartClicked);
+        _saveRestartBorder = srBorder;
+        _saveRestartFill = srFill;
+        _saveRestartLabel = srLbl;
+
+        BuildConfirmOverlay(windowRoot);
+        _modalBackdropGo.SetActive(false);
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildConfirmOverlay(Transform modalParent)
+    {
+        Image veil = UguiFactory.CreatePanel("ConfirmOverlay", modalParent, new Color(0.02f, 0.02f, 0.02f, 0.86f), raycastTarget: true);
+        UguiFactory.StretchFull(veil.rectTransform);
+
+        var (dialogRoot, _, dialogBody) = UguiFactory.CreateFramedBox(
+            "ConfirmDialog",
+            veil.transform,
+            InkGoldTheme.ModalSurface,
+            InkGoldTheme.CardBorderGold,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+
+        dialogRoot.anchorMin = new Vector2(0.5f, 0.5f);
+        dialogRoot.anchorMax = new Vector2(0.5f, 0.5f);
+        dialogRoot.pivot = new Vector2(0.5f, 0.5f);
+        dialogRoot.sizeDelta = new Vector2(650f, 254f);
+
+        UguiFactory.AddVLayout(dialogBody.gameObject, spacing: 14f, padLeft: 26, padRight: 26, padTop: 22, padBottom: 22, expandWidth: true, expandHeight: false);
+
+        _confirmTitleText = UguiFactory.CreateText(
+            "Title",
+            dialogBody.transform,
+            "确认重启游戏？",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.AmberText,
+            TextAlignmentOptions.MidlineLeft,
+            bold: true);
+        UguiFactory.SetLayout(_confirmTitleText.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        _confirmDescText = UguiFactory.CreateText(
+            "Desc",
+            dialogBody.transform,
+            "",
+            InkGoldTheme.FontBody,
+            InkGoldTheme.TextPrimary,
+            TextAlignmentOptions.TopLeft,
+            wordWrap: true);
+        UguiFactory.SetLayout(_confirmDescText.gameObject, preferredHeight: 98f, minHeight: 86f, flexibleHeight: 1f);
+
+        RectTransform btnRow = UguiFactory.CreateRect("BtnRow", dialogBody.transform);
+        UguiFactory.SetLayout(btnRow.gameObject, preferredHeight: 38f, minHeight: 38f);
+        UguiFactory.AddHLayout(btnRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleRight);
+
+        RectTransform rowSpacer = UguiFactory.CreateRect("Spacer", btnRow);
+        UguiFactory.SetLayout(rowSpacer.gameObject, preferredHeight: 10f, flexibleWidth: 1f);
+
+        UguiFactory.CreateOutlinedButton(
+            "CancelBtn",
+            btnRow,
+            "取消",
+            width: 96f,
+            height: 36f,
+            onClick: () => veil.gameObject.SetActive(false));
+
+        var (queueBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "QueueOnlyBtn",
+            btnRow,
+            "仅保存队列（下次启动生效）",
+            width: 228f,
+            height: 36f,
+            onClick: () =>
+            {
+                veil.gameObject.SetActive(false);
+                InGameStateStore.Instance.WritePendingOpsQueueToDisk("ingame_queue_for_next_launch", out string msg);
+                ShowToast(msg);
+                RefreshChromeSidebarAndFooter();
+            });
+        _confirmQueueOnlyBtnGo = queueBtn.gameObject;
+
+        var (_, _, _, primaryLbl) = UguiFactory.CreateOutlinedButton(
+            "ConfirmPrimaryBtn",
+            btnRow,
+            "确认立即重启",
+            width: 162f,
+            height: 36f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                veil.gameObject.SetActive(false);
+                _pendingConfirmAction?.Invoke();
+            });
+        _confirmPrimaryBtnLabel = primaryLbl;
+
+        _confirmOverlayGo = veil.gameObject;
+        _confirmOverlayGo.SetActive(false);
+    }
+
+    [HideFromIl2Cpp]
+    private void OpenConfirmDialog(string title, string description, string primaryLabel, bool showQueueOnlyButton, Action onConfirm)
+    {
+        if (_confirmOverlayGo == null)
+        {
+            onConfirm();
+            return;
+        }
+
+        if (_confirmTitleText != null) _confirmTitleText.text = title;
+        if (_confirmDescText != null) _confirmDescText.text = description;
+        if (_confirmPrimaryBtnLabel != null) _confirmPrimaryBtnLabel.text = primaryLabel;
+        if (_confirmQueueOnlyBtnGo != null) _confirmQueueOnlyBtnGo.SetActive(showQueueOnlyButton);
+        _pendingConfirmAction = onConfirm;
+        _confirmOverlayGo.SetActive(true);
+    }
+
+    [HideFromIl2Cpp]
+    private static void CreateHorizontalDivider(Transform parent)
+    {
+        Image line = UguiFactory.CreatePanel("Divider", parent, InkGoldTheme.DividerLine, raycastTarget: false);
+        UguiFactory.SetLayout(line.gameObject, preferredHeight: 1f, minHeight: 1f, flexibleWidth: 1f, flexibleHeight: 0f);
+    }
+
+    [HideFromIl2Cpp]
+    private void ToggleProfileSelectorBar()
+    {
+        if (_profileDropdownBarGo == null || _profileDropdownContainer == null)
+        {
+            return;
+        }
+
+        bool nextActive = !_profileDropdownBarGo.activeSelf;
+        _profileDropdownBarGo.SetActive(nextActive);
+        if (nextActive)
+        {
+            RebuildProfileSelectorButtons();
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void RebuildProfileSelectorButtons()
+    {
+        if (_profileDropdownContainer == null)
+        {
+            return;
+        }
+
+        UguiFactory.ClearChildren(_profileDropdownContainer);
+        InGameStateStore store = InGameStateStore.Instance;
+
+        TextMeshProUGUI hint = UguiFactory.CreateText(
+            "Hint",
+            _profileDropdownContainer,
+            "切换配置方案：",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(hint.gameObject, preferredWidth: 112f, minWidth: 112f, preferredHeight: 32f);
+
+        foreach (CatalogProfileEntry prof in store.Catalog.Profiles)
+        {
+            CatalogProfileEntry captured = prof;
+            bool isCurrent = string.Equals(store.EffectiveActiveProfile, captured.Name, StringComparison.Ordinal);
+            UguiFactory.CreateOutlinedButton(
+                $"Prof_{captured.Name}",
+                _profileDropdownContainer,
+                isCurrent ? $"[当前] {captured.Name}" : captured.Name,
+                width: 156f,
+                height: 32f,
+                activeState: isCurrent,
+                onClick: () =>
+                {
+                    store.ApplyProfilePending(captured);
+                    if (_profileDropdownBarGo != null)
+                    {
+                        _profileDropdownBarGo.SetActive(false);
+                    }
+                    ShowToast($"已选用方案「{captured.Name}」（点击底栏保存并重启后生效）");
+                    RefreshEntireModalView();
+                });
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void SwitchSection(int index)
+    {
+        _activeSectionIndex = Mathf.Clamp(index, 0, 5);
+        _capturingHotkeyEntry = null;
+
+        if (_activeSectionIndex == 1 && _wsLastResult == null && !_wsLoading)
+        {
+            RequestWorkshopBrowse(forceRefresh: false);
+        }
+
+        RefreshEntireModalView();
+    }
+
+    [HideFromIl2Cpp]
+    private void RefreshEntireModalView()
+    {
+        _liveProgressTrackers.Clear();
+        RefreshChromeSidebarAndFooter();
+
+        if (_sectionWorkspaceContainer == null)
+        {
+            return;
+        }
+
+        UguiFactory.ClearChildren(_sectionWorkspaceContainer);
+
+        switch (_activeSectionIndex)
+        {
+            case 0:
+                BuildSectionInstalledMods(_sectionWorkspaceContainer);
+                break;
+            case 1:
+                BuildSectionSteamWorkshop(_sectionWorkspaceContainer);
+                break;
+            case 2:
+                BuildSectionUgcOverlaps(_sectionWorkspaceContainer);
+                break;
+            case 3:
+                BuildSectionCfgEditor(_sectionWorkspaceContainer);
+                break;
+            case 4:
+                BuildSectionDiagnostics(_sectionWorkspaceContainer);
+                break;
+            case 5:
+                BuildSectionAiAndSaveVault(_sectionWorkspaceContainer);
+                break;
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void RefreshChromeSidebarAndFooter()
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+
+        if (_profileBtnLabel != null)
+        {
+            _profileBtnLabel.text = $"方案：{store.EffectiveActiveProfile}";
+        }
+
+        if (_gameplaySafetyBannerGo != null)
+        {
+            bool inGameplay = _openedFromGameplay || !TitleAndEscapeEntryHooks.IsTitleMainMenuActive();
+            _gameplaySafetyBannerGo.SetActive(inGameplay);
+        }
+
+        RefreshHeaderGatewayBadge();
+
+        // Rebuild 6-section Left Vertical Navigation Rail
+        if (_sidebarNavContainer != null)
+        {
+            UguiFactory.ClearChildren(_sidebarNavContainer);
+
+            int cfgCount = store.ListAvailableCfgFiles().Count;
+            int actionableUnresolved = store.GetActionableConflicts().Count(c => !store.IsLiveConflictResolved(c));
+            int backupCount = store.ListSaveBackups().Count;
+            string wsBadge = _wsLastResult is { TotalCount: > 0 }
+                ? (_wsLastResult.TotalCount > 999 ? "999+" : _wsLastResult.TotalCount.ToString(CultureInfo.InvariantCulture))
+                : "";
+
+            (string Label, string? Badge, bool Warn)[] navItems =
+            {
+                ("已装模组", store.Catalog.Mods.Count.ToString(CultureInfo.InvariantCulture), false),
+                ("创意工坊", string.IsNullOrEmpty(wsBadge) ? null : wsBadge, false),
+                ("外观裁决", store.Catalog.Overlaps.Count.ToString(CultureInfo.InvariantCulture), false),
+                ("参数配置", cfgCount.ToString(CultureInfo.InvariantCulture), false),
+                ("冲突与诊断", actionableUnresolved.ToString(CultureInfo.InvariantCulture), actionableUnresolved > 0),
+                ("AI 与存档", backupCount > 0 ? backupCount.ToString(CultureInfo.InvariantCulture) : null, false),
+            };
+
+            for (int i = 0; i < navItems.Length; i++)
+            {
+                int capturedIdx = i;
+                UguiFactory.CreateSidebarNavButton(
+                    $"Nav_{i}",
+                    _sidebarNavContainer,
+                    navItems[i].Label,
+                    navItems[i].Badge,
+                    isActive: _activeSectionIndex == i,
+                    highlightWarning: navItems[i].Warn,
+                    onClick: () => SwitchSection(capturedIdx));
+            }
+        }
+
+        int pendingCount = store.PendingRestartCount;
+        if (_footerStatusText != null && _footerDotImg != null)
+        {
+            if (pendingCount > 0)
+            {
+                _footerDotImg.color = InkGoldTheme.AmberText;
+                _footerStatusText.text = $"有 {pendingCount} 项启停或外观变更待重启游戏后生效";
+                _footerStatusText.color = InkGoldTheme.AmberText;
+            }
+            else
+            {
+                _footerDotImg.color = InkGoldTheme.JadeText;
+                _footerStatusText.text = "当前所有模组与角色外观状态已同步";
+                _footerStatusText.color = InkGoldTheme.TextSecondary;
+            }
+        }
+
+        if (_revertBtn != null)
+        {
+            _revertBtn.interactable = pendingCount > 0;
+        }
+
+        if (_saveRestartBorder != null && _saveRestartFill != null && _saveRestartLabel != null)
+        {
+            bool dirty = pendingCount > 0;
+            _saveRestartBorder.color = dirty ? InkGoldTheme.BtnPrimaryBorder : InkGoldTheme.BtnMutedBorder;
+            _saveRestartFill.color = dirty ? InkGoldTheme.BtnPrimaryFill : InkGoldTheme.BtnNormalFill;
+            _saveRestartLabel.color = dirty ? InkGoldTheme.BtnPrimaryText : InkGoldTheme.TextSecondary;
+            _saveRestartLabel.text = dirty ? $"保存并重启游戏 ({pendingCount})" : "保存并重启游戏";
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void RefreshHeaderGatewayBadge()
+    {
+        if (_gatewayPillBorder == null || _gatewayPillFill == null || _gatewayDotImg == null || _gatewayStatusLabel == null)
+        {
+            return;
+        }
+
+        if (InGameStateStore.Instance.IsAiGatewayOnline)
+        {
+            _gatewayPillBorder.color = InkGoldTheme.JadeBorder;
+            _gatewayPillFill.color = InkGoldTheme.JadeFill;
+            _gatewayDotImg.color = InkGoldTheme.JadeText;
+            _gatewayStatusLabel.color = InkGoldTheme.JadeText;
+            _gatewayStatusLabel.text = "AI 网关 :18765 在线";
+        }
+        else
+        {
+            _gatewayPillBorder.color = InkGoldTheme.BtnMutedBorder;
+            _gatewayPillFill.color = InkGoldTheme.BtnMutedFill;
+            _gatewayDotImg.color = InkGoldTheme.TextMuted;
+            _gatewayStatusLabel.color = InkGoldTheme.TextMuted;
+            _gatewayStatusLabel.text = "AI 网关 :18765 未启动";
+        }
+    }
+
+    // =========================================================================
+    // SECTION 0: 已装模组 (Live C# Scan + 76px Mod Cards + 356px 3-Tab Inspector)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionInstalledMods(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+        store.RefreshLiveContractsAndConfigs();
+
+        RectTransform splitRoot = UguiFactory.CreateRect("InstalledModsSplit", parent);
+        UguiFactory.StretchFull(splitRoot);
+        UguiFactory.AddHLayout(splitRoot.gameObject, spacing: 14f, padLeft: 16, padRight: 16, padTop: 12, padBottom: 12, expandWidth: false, expandHeight: true);
+
+        RectTransform leftCol = UguiFactory.CreateRect("LeftModListCol", splitRoot);
+        UguiFactory.SetLayout(leftCol.gameObject, minWidth: 580f, preferredWidth: 940f, flexibleWidth: 1f, flexibleHeight: 1f);
+        UguiFactory.AddVLayout(leftCol.gameObject, spacing: 10f, expandWidth: true, expandHeight: false);
+
+        // Top 38px Filter & Search Toolbar
+        RectTransform filterRow = UguiFactory.CreateRect("FilterRow", leftCol);
+        UguiFactory.SetLayout(filterRow.gameObject, preferredHeight: 38f, minHeight: 38f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(filterRow.gameObject, spacing: 6f, childAlignment: TextAnchor.MiddleLeft);
+
+        int codeCount = store.Catalog.Mods.Count(m => !m.IsNativeUgc);
+        int ugcCount = store.Catalog.Mods.Count(m => m.IsNativeUgc);
+        int dirtyCount = store.Catalog.Mods.Count(store.IsModPendingRestart);
+
+        (string Key, string Label, float Width)[] filters =
+        {
+            ("全部", $"全部 ({store.Catalog.Mods.Count})", 96f),
+            ("功能扩展", $"功能扩展 ({codeCount})", 118f),
+            ("角色外观", $"角色外观 ({ugcCount})", 118f),
+            ("待重启", $"待重启 ({dirtyCount})", 104f),
+        };
+
+        foreach (var f in filters)
+        {
+            string filterKey = f.Key;
+            bool isSelected = _modFilterCategory == filterKey;
+            UguiFactory.CreateOutlinedButton(
+                $"Filter_{filterKey}",
+                filterRow,
+                f.Label,
+                width: f.Width,
+                height: 32f,
+                activeState: isSelected,
+                onClick: () =>
+                {
+                    _modFilterCategory = filterKey;
+                    RefreshEntireModalView();
+                });
+        }
+
+        var (_, searchBox) = UguiFactory.CreateFramedInputField(
+            "ModSearchInput",
+            filterRow,
+            _modSearchQuery,
+            "搜索模组或角色名...",
+            width: 190f,
+            height: 32f,
+            flexibleWidth: true);
+
+        UguiFactory.CreateOutlinedButton(
+            "ApplySearchBtn",
+            filterRow,
+            "筛选",
+            width: 68f,
+            height: 32f,
+            onClick: () =>
+            {
+                _modSearchQuery = searchBox.text?.Trim() ?? "";
+                RefreshEntireModalView();
+            });
+
+        if (!string.IsNullOrEmpty(_modSearchQuery))
+        {
+            UguiFactory.CreateOutlinedButton(
+                "ClearSearchBtn",
+                filterRow,
+                "重置",
+                width: 64f,
+                height: 32f,
+                onClick: () =>
+                {
+                    _modSearchQuery = "";
+                    RefreshEntireModalView();
+                });
+        }
+
+        List<CatalogModEntry> visibleMods = store.Catalog.Mods.Where(m =>
+        {
+            if (_modFilterCategory == "功能扩展" && m.IsNativeUgc) return false;
+            if (_modFilterCategory == "角色外观" && !m.IsNativeUgc) return false;
+            if (_modFilterCategory == "待重启" && !store.IsModPendingRestart(m)) return false;
+            if (!string.IsNullOrWhiteSpace(_modSearchQuery))
+            {
+                bool hit = m.Name.Contains(_modSearchQuery, StringComparison.OrdinalIgnoreCase) ||
+                           m.Summary.Contains(_modSearchQuery, StringComparison.OrdinalIgnoreCase) ||
+                           m.Author.Contains(_modSearchQuery, StringComparison.OrdinalIgnoreCase) ||
+                           m.NpcItems.Any(n => n.DisplayName.Contains(_modSearchQuery, StringComparison.OrdinalIgnoreCase));
+                if (!hit) return false;
+            }
+            return true;
+        }).ToList();
+
+        if (visibleMods.Count > 0 && (_selectedModId == null || visibleMods.All(m => m.Id != _selectedModId)))
+        {
+            _selectedModId = visibleMods[0].Id;
+        }
+
+        var (_, modContent) = UguiFactory.CreateVerticalScrollView("ModListScroll", leftCol, spacing: 8f, padLeft: 2, padRight: 6, padTop: 2, padBottom: 6);
+
+        if (visibleMods.Count == 0)
+        {
+            RectTransform emptyBox = UguiFactory.CreateRect("EmptyBox", modContent);
+            UguiFactory.SetLayout(emptyBox.gameObject, preferredHeight: 120f, minHeight: 120f);
+            UguiFactory.AddVLayout(emptyBox.gameObject, spacing: 10f, padTop: 24, childAlignment: TextAnchor.UpperCenter, expandWidth: false);
+
+            TextMeshProUGUI emptyHint = UguiFactory.CreateText(
+                "EmptyModsHint",
+                emptyBox,
+                "当前筛选条件下暂无已安装模组，可前往左侧「创意工坊」一键订阅下载。",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.TextMuted,
+                TextAlignmentOptions.Center);
+            UguiFactory.SetLayout(emptyHint.gameObject, preferredWidth: 520f, preferredHeight: 32f);
+
+            UguiFactory.CreateOutlinedButton(
+                "GoWorkshopBtn",
+                emptyBox,
+                "前往创意工坊",
+                width: 148f,
+                height: 34f,
+                primaryGold: true,
+                onClick: () => SwitchSection(1));
+        }
+        else
+        {
+            foreach (CatalogModEntry mod in visibleMods)
+            {
+                BuildModListItemCard(modContent, mod, store);
+            }
+        }
+
+        // Right 356px Fixed Inspector Pane
+        var (inspRoot, _, inspFill) = UguiFactory.CreateFramedBox(
+            "RightModInspector",
+            splitRoot,
+            InkGoldTheme.SubPanelSurface,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(inspRoot.gameObject, preferredWidth: 356f, minWidth: 356f, flexibleWidth: 0f, flexibleHeight: 1f);
+
+        CatalogModEntry? selectedMod = visibleMods.FirstOrDefault(m => m.Id == _selectedModId)
+                                       ?? store.Catalog.Mods.FirstOrDefault(m => m.Id == _selectedModId);
+        if (selectedMod != null)
+        {
+            BuildModDetailInspectorPane(inspFill.transform, selectedMod, store);
+        }
+        else
+        {
+            TextMeshProUGUI noSel = UguiFactory.CreateText(
+                "NoSelection",
+                inspFill.transform,
+                "请在左侧选择一项模组查看详情与操作。",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.TextMuted,
+                TextAlignmentOptions.Center,
+                wordWrap: true);
+            UguiFactory.StretchFull(noSel.rectTransform, 18f, 18f, 18f, 18f);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildModListItemCard(RectTransform parent, CatalogModEntry mod, InGameStateStore store)
+    {
+        bool isSelected = mod.Id == _selectedModId;
+        bool wantEnabled = store.GetEffectiveModEnabled(mod);
+        bool pendingRestart = store.IsModPendingRestart(mod);
+        ManagedFeatureSnapshot? liveFeature = store.FindManagedFeatureForMod(mod);
+
+        var (cardRoot, _, cardFill) = UguiFactory.CreateFramedBox(
+            $"ModCard_{mod.Id}",
+            parent,
+            isSelected ? InkGoldTheme.CardSelected : InkGoldTheme.CardNormal,
+            isSelected ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(cardRoot.gameObject, preferredHeight: 76f, minHeight: 76f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        cardFill.raycastTarget = true;
+        UguiFactory.AddHLayout(cardFill.gameObject, spacing: 12f, padLeft: 12, padRight: 16, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+
+        Button selectCardBtn = cardRoot.gameObject.AddComponent<Button>();
+        selectCardBtn.targetGraphic = cardFill;
+        selectCardBtn.navigation = new Navigation { mode = Navigation.Mode.None };
+        string capturedId = mod.Id;
+        selectCardBtn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>((Action)(() =>
+        {
+            _selectedModId = capturedId;
+            RefreshEntireModalView();
+        })));
+
+        BuildCoverThumbnail(cardFill.transform, mod.CoverFile, mod.IsNativeUgc ? "观" : "功", 54f, mod.CoverUrl);
+
+        RectTransform midCol = UguiFactory.CreateRect("MidInfo", cardFill.transform);
+        UguiFactory.SetLayout(midCol.gameObject, minWidth: 240f, preferredHeight: 54f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(midCol.gameObject, spacing: 4f, expandWidth: true, expandHeight: false);
+
+        RectTransform titleRow = UguiFactory.CreateRect("TitleRow", midCol);
+        UguiFactory.SetLayout(titleRow.gameObject, preferredHeight: 26f, minHeight: 26f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(titleRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI nameTmp = UguiFactory.CreateText(
+            "Name",
+            titleRow,
+            mod.Name,
+            InkGoldTheme.FontCardTitle,
+            wantEnabled ? InkGoldTheme.TextBright : InkGoldTheme.TextSecondary,
+            TextAlignmentOptions.MidlineLeft,
+            bold: true);
+        UguiFactory.SetLayout(nameTmp.gameObject, minWidth: 140f, preferredHeight: 24f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        UguiFactory.CreateBadge(
+            "CatBadge",
+            titleRow,
+            mod.IsNativeUgc ? "角色外观" : mod.CategoryLabel,
+            mod.IsNativeUgc ? InkGoldTheme.CeladonTagFill : InkGoldTheme.BronzeTagFill,
+            mod.IsNativeUgc ? InkGoldTheme.CeladonTagBorder : InkGoldTheme.BronzeTagBorder,
+            mod.IsNativeUgc ? InkGoldTheme.CeladonTagText : InkGoldTheme.BronzeTagText,
+            width: 80f,
+            height: 22f);
+
+        if (pendingRestart)
+        {
+            UguiFactory.CreateBadge(
+                "PendingBadge",
+                titleRow,
+                wantEnabled ? "待重启启用" : "待重启停用",
+                InkGoldTheme.AmberFill,
+                InkGoldTheme.AmberBorder,
+                InkGoldTheme.AmberText,
+                width: 94f,
+                height: 22f);
+        }
+        else if (liveFeature != null)
+        {
+            (Color lFill, Color lBorder, Color lText) = liveFeature.StateCode switch
+            {
+                2 => (InkGoldTheme.JadeFill, InkGoldTheme.JadeBorder, InkGoldTheme.JadeText),
+                4 => (InkGoldTheme.RoseFill, InkGoldTheme.RoseBorder, InkGoldTheme.RoseText),
+                1 or 3 => (InkGoldTheme.AmberFill, InkGoldTheme.AmberBorder, InkGoldTheme.AmberText),
+                _ => (InkGoldTheme.BtnMutedFill, InkGoldTheme.BtnMutedBorder, InkGoldTheme.TextMuted),
+            };
+            UguiFactory.CreateBadge("LiveBadge", titleRow, liveFeature.StateBadgeText, lFill, lBorder, lText, width: 88f, height: 22f, withDot: true);
+        }
+
+        string summaryLine = string.IsNullOrWhiteSpace(mod.Summary) ? "已就绪模组资源" : mod.Summary;
+        TextMeshProUGUI sumTmp = UguiFactory.CreateText(
+            "Summary",
+            midCol,
+            summaryLine,
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary,
+            TextAlignmentOptions.MidlineLeft);
+        UguiFactory.SetLayout(sumTmp.gameObject, preferredHeight: 22f, minHeight: 22f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        if (mod.IsCodeMod || mod.IsNativeUgc)
+        {
+            CatalogModEntry capturedMod = mod;
+            UguiFactory.CreatePillSwitch(
+                "ModSwitch",
+                cardFill.transform,
+                isOn: wantEnabled,
+                isPendingRestart: pendingRestart,
+                onToggle: () =>
+                {
+                    _selectedModId = capturedMod.Id;
+                    store.SetModEnabledPending(capturedMod, !wantEnabled);
+                    RefreshEntireModalView();
+                });
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildModDetailInspectorPane(Transform paneRoot, CatalogModEntry mod, InGameStateStore store)
+    {
+        UguiFactory.AddVLayout(paneRoot.gameObject, spacing: 0f, expandWidth: true, expandHeight: false);
+
+        // Inspector Sub-Tab Bar (38px locked height: 简介与教程 | 快捷调参 | 包含角色)
+        Image subTabBar = UguiFactory.CreatePanel("InspSubTabBar", paneRoot, InkGoldTheme.ChromeBarSurface);
+        UguiFactory.SetLayout(subTabBar.gameObject, preferredHeight: 38f, minHeight: 38f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(subTabBar.gameObject, spacing: 6f, padLeft: 10, padRight: 10, padTop: 4, padBottom: 4, childAlignment: TextAnchor.MiddleLeft);
+
+        string? matchingCfg = FindCfgFileForMod(mod, store);
+        string npcTabTitle = mod.NpcItems.Count > 0 ? $"包含角色 ({mod.NpcItems.Count})" : "包含角色";
+
+        (int Idx, string Title, float Width)[] subTabs =
+        {
+            (0, "简介与教程", 108f),
+            (1, "快捷调参", 96f),
+            (2, npcTabTitle, 118f),
+        };
+
+        foreach (var st in subTabs)
+        {
+            int capturedSub = st.Idx;
+            UguiFactory.CreateOutlinedButton(
+                $"SubTab_{st.Idx}",
+                subTabBar.transform,
+                st.Title,
+                width: st.Width,
+                height: 30f,
+                activeState: _modInspectorSubTab == capturedSub,
+                onClick: () =>
+                {
+                    _modInspectorSubTab = capturedSub;
+                    RefreshEntireModalView();
+                });
+        }
+
+        CreateHorizontalDivider(paneRoot);
+
+        var (_, inspContent) = UguiFactory.CreateVerticalScrollView("InspectorBodyScroll", paneRoot, spacing: 10f, padLeft: 14, padRight: 14, padTop: 14, padBottom: 14);
+
+        if (_modInspectorSubTab == 1)
+        {
+            BuildModQuickConfigSubTab(inspContent, mod, matchingCfg);
+            return;
+        }
+
+        if (_modInspectorSubTab == 2)
+        {
+            BuildModNpcListSubTab(inspContent, mod);
+            return;
+        }
+
+        // Sub-tab 0: 简介与教程 (Header + Hot Toggle + Startup Switch + Companion Actions + Full Scrollable README)
+        bool wantEnabled = store.GetEffectiveModEnabled(mod);
+        bool pendingRestart = store.IsModPendingRestart(mod);
+        ManagedFeatureSnapshot? liveFeature = store.FindManagedFeatureForMod(mod);
+
+        RectTransform topRow = UguiFactory.CreateRect("DetailHeader", inspContent);
+        UguiFactory.SetLayout(topRow.gameObject, preferredHeight: 74f, minHeight: 74f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(topRow.gameObject, spacing: 12f, childAlignment: TextAnchor.MiddleLeft);
+
+        BuildCoverThumbnail(topRow, mod.CoverFile, mod.IsNativeUgc ? "观" : "功", 68f, mod.CoverUrl);
+
+        RectTransform metaCol = UguiFactory.CreateRect("MetaCol", topRow);
+        UguiFactory.SetLayout(metaCol.gameObject, preferredHeight: 68f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(metaCol.gameObject, spacing: 4f, expandWidth: true, expandHeight: false);
+
+        TextMeshProUGUI titleTmp = UguiFactory.CreateText(
+            "Title",
+            metaCol,
+            mod.Name,
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true,
+            wordWrap: true);
+        UguiFactory.SetLayout(titleTmp.gameObject, preferredHeight: 42f, minHeight: 24f);
+
+        string sizeTag = !string.IsNullOrEmpty(mod.FormattedSize) ? $" · {mod.FormattedSize}" : "";
+        string verAuthor = $"v{mod.Version}{sizeTag}" + (string.IsNullOrWhiteSpace(mod.Author) ? "" : $" · {mod.Author}");
+        TextMeshProUGUI verTmp = UguiFactory.CreateText("VerAuthor", metaCol, verAuthor, InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(verTmp.gameObject, preferredHeight: 22f);
+
+        // Zero-Restart Live Hot Toggle Card (IManagedFeaturePlugin)
+        if (liveFeature != null)
+        {
+            bool hasMsg = !string.IsNullOrWhiteSpace(liveFeature.StatusMessage);
+            float hotHeight = hasMsg ? 124f : 88f;
+
+            var (hotRoot, _, hotFill) = UguiFactory.CreateFramedBox(
+                "HotToggleCard",
+                inspContent,
+                InkGoldTheme.CardNormal,
+                InkGoldTheme.CardBorderSubtle,
+                borderThickness: 1f,
+                raycastTarget: false,
+                rounded: true);
+            UguiFactory.SetLayout(hotRoot.gameObject, preferredHeight: hotHeight, minHeight: hotHeight);
+            UguiFactory.AddVLayout(hotFill.gameObject, spacing: 6f, padLeft: 12, padRight: 12, padTop: 8, padBottom: 8, expandWidth: true, expandHeight: false);
+
+            RectTransform hotHeader = UguiFactory.CreateRect("HotHeader", hotFill.transform);
+            UguiFactory.SetLayout(hotHeader.gameObject, preferredHeight: 24f, minHeight: 24f);
+            UguiFactory.AddHLayout(hotHeader.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+            TextMeshProUGUI hotTitle = UguiFactory.CreateText(
+                "HotTitle",
+                hotHeader,
+                $"实时控制：{liveFeature.DisplayName}",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextPrimary,
+                bold: true);
+            UguiFactory.SetLayout(hotTitle.gameObject, preferredHeight: 22f, flexibleWidth: 1f);
+
+            (Color sFill, Color sBorder, Color sText) = liveFeature.StateCode switch
+            {
+                2 => (InkGoldTheme.JadeFill, InkGoldTheme.JadeBorder, InkGoldTheme.JadeText),
+                4 => (InkGoldTheme.RoseFill, InkGoldTheme.RoseBorder, InkGoldTheme.RoseText),
+                _ => (InkGoldTheme.BtnMutedFill, InkGoldTheme.BtnMutedBorder, InkGoldTheme.TextSecondary),
+            };
+            UguiFactory.CreateBadge("StateBadge", hotHeader, liveFeature.StateBadgeText, sFill, sBorder, sText, width: 88f, height: 22f, withDot: true);
+
+            if (hasMsg)
+            {
+                TextMeshProUGUI stMsg = UguiFactory.CreateText(
+                    "StatusMsg",
+                    hotFill.transform,
+                    SteamWorkshopService.SanitizeForInGameFont(liveFeature.StatusMessage),
+                    InkGoldTheme.FontBadge,
+                    liveFeature.StateCode == 4 ? InkGoldTheme.RoseText : InkGoldTheme.TextSecondary,
+                    wordWrap: true);
+                UguiFactory.SetLayout(stMsg.gameObject, preferredHeight: 34f, minHeight: 22f);
+            }
+
+            RectTransform hotBtnRow = UguiFactory.CreateRect("HotBtnRow", hotFill.transform);
+            UguiFactory.SetLayout(hotBtnRow.gameObject, preferredHeight: 32f, minHeight: 32f);
+            UguiFactory.AddHLayout(hotBtnRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+            bool nextHotState = !liveFeature.DesiredEnabled;
+            UguiFactory.CreateOutlinedButton(
+                "HotToggleExecBtn",
+                hotBtnRow,
+                nextHotState ? "实时启用（免重启）" : "实时停用（免重启）",
+                width: 174f,
+                height: 32f,
+                primaryGold: nextHotState,
+                onClick: () =>
+                {
+                    if (liveFeature.TrySetEnabled(nextHotState, out string err))
+                    {
+                        store.RefreshLiveContractsAndConfigs();
+                        ShowToast(nextHotState
+                            ? $"已实时启用「{liveFeature.DisplayName}」"
+                            : $"已实时停用「{liveFeature.DisplayName}」");
+                    }
+                    else
+                    {
+                        ShowToast($"实时切换失败：{err}", isWarning: true);
+                    }
+                    RefreshEntireModalView();
+                });
+        }
+
+        // Startup Switch Row
+        if (mod.IsCodeMod || mod.IsNativeUgc)
+        {
+            var (stRowRoot, _, stRowFill) = UguiFactory.CreateFramedBox(
+                "StartupSwitchRow",
+                inspContent,
+                InkGoldTheme.CardNormal,
+                InkGoldTheme.CardBorderSubtle,
+                borderThickness: 1f,
+                raycastTarget: false,
+                rounded: true);
+            UguiFactory.SetLayout(stRowRoot.gameObject, preferredHeight: 44f, minHeight: 44f);
+            UguiFactory.AddHLayout(stRowFill.gameObject, spacing: 10f, padLeft: 12, padRight: 12, childAlignment: TextAnchor.MiddleLeft);
+
+            string stLabel = pendingRestart
+                ? (wantEnabled ? "下次启动加载（待重启启用）" : "下次启动加载（待重启停用）")
+                : (wantEnabled ? "下次启动正常加载" : "当前已停用");
+
+            TextMeshProUGUI stTxt = UguiFactory.CreateText(
+                "StartupLabel",
+                stRowFill.transform,
+                stLabel,
+                InkGoldTheme.FontBadge,
+                pendingRestart ? InkGoldTheme.AmberText : InkGoldTheme.TextPrimary);
+            UguiFactory.SetLayout(stTxt.gameObject, preferredHeight: 26f, flexibleWidth: 1f);
+
+            UguiFactory.CreatePillSwitch(
+                "DetailPillSwitch",
+                stRowFill.transform,
+                isOn: wantEnabled,
+                isPendingRestart: pendingRestart,
+                onToggle: () =>
+                {
+                    store.SetModEnabledPending(mod, !wantEnabled);
+                    RefreshEntireModalView();
+                });
+        }
+
+        // Companion Action Buttons
+        bool hasFolder = !string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath);
+        bool hasMemoryConsole = mod.RuleId == "BuWenFanChen" ||
+                                mod.Name.Contains("记忆", StringComparison.OrdinalIgnoreCase) ||
+                                mod.WebConsoles.Any(u => u.Contains("8848", StringComparison.Ordinal));
+
+        if (!string.IsNullOrWhiteSpace(matchingCfg) || hasFolder)
+        {
+            RectTransform quickRow1 = UguiFactory.CreateRect("QuickRow1", inspContent);
+            UguiFactory.SetLayout(quickRow1.gameObject, preferredHeight: 34f, minHeight: 34f);
+            UguiFactory.AddHLayout(quickRow1.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+            if (!string.IsNullOrWhiteSpace(matchingCfg))
+            {
+                string targetCfg = matchingCfg!;
+                UguiFactory.CreateOutlinedButton(
+                    "JumpCfgBtn",
+                    quickRow1,
+                    "完整参数页",
+                    width: 112f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        _selectedCfgFilePath = targetCfg;
+                        _activeCfgDoc = BepInExCfgDocument.Load(targetCfg);
+                        SwitchSection(3);
+                    });
+            }
+
+            if (hasFolder)
+            {
+                string folder = mod.SourcePath;
+                UguiFactory.CreateOutlinedButton(
+                    "OpenModFolderBtn",
+                    quickRow1,
+                    "打开目录",
+                    width: 104f,
+                    height: 32f,
+                    onClick: () => InGameStateStore.OpenFolderInExplorer(folder));
+            }
+        }
+
+        if (hasMemoryConsole)
+        {
+            RectTransform quickRow2 = UguiFactory.CreateRect("QuickRow2", inspContent);
+            UguiFactory.SetLayout(quickRow2.gameObject, preferredHeight: 34f, minHeight: 34f);
+            UguiFactory.AddHLayout(quickRow2.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+            UguiFactory.CreateOutlinedButton(
+                "Open8848Btn",
+                quickRow2,
+                "记忆控制台 (:8848)",
+                width: 184f,
+                height: 32f,
+                onClick: () =>
+                {
+                    store.OpenMemoryConsole(out string msg);
+                    ShowToast(msg);
+                });
+        }
+
+        CreateHorizontalDivider(inspContent);
+
+        TextMeshProUGUI descHead = UguiFactory.CreateText("DescHeader", inspContent, "说明与教程", InkGoldTheme.FontBody, InkGoldTheme.TextGold, bold: true);
+        UguiFactory.SetLayout(descHead.gameObject, preferredHeight: 24f, minHeight: 24f);
+
+        string readmeBody = store.GetModReadmeText(mod);
+        TextMeshProUGUI descBody = UguiFactory.CreateText(
+            "DescBody",
+            inspContent,
+            readmeBody,
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextPrimary,
+            TextAlignmentOptions.TopLeft,
+            wordWrap: true);
+        ContentSizeFitter descFit = descBody.gameObject.AddComponent<ContentSizeFitter>();
+        descFit.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        descFit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildModQuickConfigSubTab(RectTransform parent, CatalogModEntry mod, string? matchingCfg)
+    {
+        if (string.IsNullOrWhiteSpace(matchingCfg) || !File.Exists(matchingCfg))
+        {
+            TextMeshProUGUI empty = UguiFactory.CreateText(
+                "NoQuickCfg",
+                parent,
+                mod.IsNativeUgc
+                    ? "角色外观包无需额外参数配置，可在左侧「外观裁决」指定重叠角色立绘。"
+                    : "首次保存并重启游戏加载该扩展后，将自动生成可调参数。",
+                InkGoldTheme.FontBadge,
+                mod.IsNativeUgc ? InkGoldTheme.TextMuted : InkGoldTheme.TextSecondary,
+                wordWrap: true);
+            UguiFactory.SetLayout(empty.gameObject, preferredHeight: 72f);
+            return;
+        }
+
+        string cfgPath = matchingCfg!;
+        BepInExCfgDocument doc = (_activeCfgDoc != null && _activeCfgDoc.FilePath.Equals(cfgPath, StringComparison.OrdinalIgnoreCase))
+            ? _activeCfgDoc
+            : (_activeCfgDoc = BepInExCfgDocument.Load(cfgPath));
+        _selectedCfgFilePath = cfgPath;
+
+        int totalEntries = doc.Sections.Sum(s => s.Entries.Count);
+        if (totalEntries == 0)
+        {
+            TextMeshProUGUI emptyDoc = UguiFactory.CreateText(
+                "EmptyQuickCfg",
+                parent,
+                "首次保存并重启游戏加载该扩展后，将自动生成可调参数。",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextSecondary,
+                wordWrap: true);
+            UguiFactory.SetLayout(emptyDoc.gameObject, preferredHeight: 72f);
+            return;
+        }
+
+        RectTransform topActions = UguiFactory.CreateRect("QuickCfgActions", parent);
+        UguiFactory.SetLayout(topActions.gameObject, preferredHeight: 34f, minHeight: 34f);
+        UguiFactory.AddHLayout(topActions.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        UguiFactory.CreateOutlinedButton(
+            "SaveQuickCfgBtn",
+            topActions,
+            "保存参数",
+            width: 108f,
+            height: 32f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                if (doc.Save())
+                {
+                    ShowToast($"已保存 {doc.FileName}");
+                    RefreshEntireModalView();
+                }
+            });
+
+        UguiFactory.CreateOutlinedButton(
+            "FullCfgEditorBtn",
+            topActions,
+            "展开大屏编辑",
+            width: 128f,
+            height: 32f,
+            onClick: () => SwitchSection(3));
+
+        int shown = 0;
+        foreach (CfgSectionModel sec in doc.Sections)
+        {
+            foreach (CfgEntryModel entry in sec.Entries)
+            {
+                if (shown >= 14) break;
+                shown++;
+
+                string cleanDesc = WorkshopFormatting.SanitizeExternalUgcText(entry.Description);
+                bool hasDesc = !string.IsNullOrWhiteSpace(cleanDesc);
+                float rowHeight = hasDesc ? 64f : 46f;
+
+                var (rRoot, _, rFill) = UguiFactory.CreateFramedBox($"QC_{sec.Name}_{entry.Key}", parent, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+                UguiFactory.SetLayout(rRoot.gameObject, preferredHeight: rowHeight, minHeight: rowHeight, flexibleWidth: 1f, flexibleHeight: 0f);
+                UguiFactory.AddHLayout(rFill.gameObject, spacing: 8f, padLeft: 10, padRight: 10, padTop: 6, padBottom: 6, childAlignment: TextAnchor.MiddleLeft);
+
+                RectTransform keyCol = UguiFactory.CreateRect("KeyCol", rFill.transform);
+                UguiFactory.SetLayout(keyCol.gameObject, minWidth: 150f, preferredHeight: rowHeight - 12f, flexibleWidth: 1f, flexibleHeight: 0f);
+                UguiFactory.AddVLayout(keyCol.gameObject, spacing: 2f, expandWidth: true, expandHeight: false);
+
+                string keyHeading = entry.IsModified ? $"{entry.Key} *" : entry.Key;
+                TextMeshProUGUI kTxt = UguiFactory.CreateText(
+                    "Key",
+                    keyCol,
+                    keyHeading,
+                    InkGoldTheme.FontBadge,
+                    entry.IsModified ? InkGoldTheme.AmberText : InkGoldTheme.TextPrimary,
+                    bold: true);
+                UguiFactory.SetLayout(kTxt.gameObject, preferredHeight: 22f);
+
+                if (hasDesc)
+                {
+                    TextMeshProUGUI dTxt = UguiFactory.CreateText(
+                        "Desc",
+                        keyCol,
+                        cleanDesc,
+                        InkGoldTheme.FontBadge,
+                        InkGoldTheme.TextSecondary);
+                    UguiFactory.SetLayout(dTxt.gameObject, preferredHeight: 21f);
+                }
+
+                if (entry.Widget == CfgWidgetKind.Switch)
+                {
+                    bool isOn = entry.Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    CfgEntryModel captured = entry;
+                    UguiFactory.CreatePillSwitch("Sw", rFill.transform, isOn: isOn, onToggle: () =>
+                    {
+                        captured.Value = isOn ? "false" : "true";
+                        RefreshEntireModalView();
+                    });
+                }
+                else
+                {
+                    TextMeshProUGUI vTxt = UguiFactory.CreateText("Val", rFill.transform, entry.Value, InkGoldTheme.FontBadge, InkGoldTheme.TextGold, TextAlignmentOptions.MidlineRight);
+                    UguiFactory.SetLayout(vTxt.gameObject, preferredWidth: 88f, minWidth: 64f, preferredHeight: 24f);
+                }
+            }
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private static void BuildModNpcListSubTab(RectTransform parent, CatalogModEntry mod)
+    {
+        if (mod.NpcItems.Count == 0)
+        {
+            TextMeshProUGUI empty = UguiFactory.CreateText(
+                "NoNpcs",
+                parent,
+                "该模组不包含角色立绘替换条目。",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(empty.gameObject, preferredHeight: 44f);
+            return;
+        }
+
+        foreach (ModNpcPreviewItem npc in mod.NpcItems)
+        {
+            var (rowRoot, _, rowFill) = UguiFactory.CreateFramedBox($"Npc_{npc.SpaceId}_{npc.NpcId}", parent, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+            UguiFactory.SetLayout(rowRoot.gameObject, preferredHeight: 54f, minHeight: 54f);
+            UguiFactory.AddHLayout(rowFill.gameObject, spacing: 10f, padLeft: 10, padRight: 10, childAlignment: TextAnchor.MiddleLeft);
+
+            BuildCoverThumbnail(rowFill.transform, npc.PortraitFile, npc.DisplayName.Length > 0 ? npc.DisplayName.Substring(0, 1) : "立", 38f);
+
+            TextMeshProUGUI nameLbl = UguiFactory.CreateText("Name", rowFill.transform, npc.DisplayName, InkGoldTheme.FontBody, InkGoldTheme.TextBright, bold: true);
+            UguiFactory.SetLayout(nameLbl.gameObject, preferredHeight: 26f, flexibleWidth: 1f);
+        }
+    }
+
+    // =========================================================================
+    // SECTION 1: 创意工坊 (Flagship In-Game Steam Workshop Storefront!)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void RequestWorkshopBrowse(bool forceRefresh)
+    {
+        _wsLoading = true;
+        var opts = new WorkshopQueryOptions
+        {
+            Category = _wsCategory,
+            Sort = _wsSort,
+            SearchQuery = _wsSearchQuery,
+            Page = Math.Max(1, _wsPage),
+            TrendDays = 7,
+            ForceRefresh = forceRefresh,
+        };
+
+        int ticket = 0;
+        ticket = SteamWorkshopService.Instance.RequestBrowse(opts, result =>
+        {
+            if (ticket != 0 && ticket != _wsActiveRequestTicket && _wsActiveRequestTicket != 0)
+            {
+                return;
+            }
+            _wsLoading = false;
+            _wsLastResult = result;
+            if (result.Items.Count > 0 &&
+                (_selectedWorkshopFileId == 0 || result.Items.All(x => x.PublishedFileId != _selectedWorkshopFileId)))
+            {
+                _selectedWorkshopFileId = result.Items[0].PublishedFileId;
+                TriggerLazyWorkshopDetailFetch(result.Items[0]);
+            }
+            if (_isModalOpen && _activeSectionIndex == 1)
+            {
+                RefreshEntireModalView();
+            }
+            else if (_isModalOpen)
+            {
+                RefreshChromeSidebarAndFooter();
+            }
+        });
+        _wsActiveRequestTicket = ticket;
+
+        if (_isModalOpen && _activeSectionIndex == 1)
+        {
+            RefreshEntireModalView();
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void TriggerLazyWorkshopDetailFetch(WorkshopItemEntry item)
+    {
+        if (item.HasFullDescription || item.PublishedFileId == 0)
+        {
+            return;
+        }
+
+        ulong targetId = item.PublishedFileId;
+        SteamWorkshopService.Instance.RequestItemDetails(targetId, details =>
+        {
+            if (details != null && _isModalOpen && _activeSectionIndex == 1 && _selectedWorkshopFileId == targetId)
+            {
+                RefreshEntireModalView();
+            }
+        }, targetEntry: item);
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildSectionSteamWorkshop(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+
+        RectTransform splitRoot = UguiFactory.CreateRect("WorkshopSplit", parent);
+        UguiFactory.StretchFull(splitRoot);
+        UguiFactory.AddHLayout(splitRoot.gameObject, spacing: 14f, padLeft: 16, padRight: 16, padTop: 12, padBottom: 12, expandWidth: false, expandHeight: true);
+
+        // Left Storefront Column (flexibleWidth = 1)
+        RectTransform leftCol = UguiFactory.CreateRect("WsLeftCol", splitRoot);
+        UguiFactory.SetLayout(leftCol.gameObject, minWidth: 580f, preferredWidth: 940f, flexibleWidth: 1f, flexibleHeight: 1f);
+        UguiFactory.AddVLayout(leftCol.gameObject, spacing: 8f, expandWidth: true, expandHeight: false);
+
+        // Row 1 (locked 36px): Category Pills + Search Box + 搜索 + 刷新
+        RectTransform row1 = UguiFactory.CreateRect("WsToolbarRow1", leftCol);
+        UguiFactory.SetLayout(row1.gameObject, preferredHeight: 36f, minHeight: 36f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(row1.gameObject, spacing: 6f, childAlignment: TextAnchor.MiddleLeft);
+
+        (WorkshopCategoryFilter Cat, string Label, float Width)[] cats =
+        {
+            (WorkshopCategoryFilter.All, "全部", 72f),
+            (WorkshopCategoryFilter.Functional, "功能扩展", 94f),
+            (WorkshopCategoryFilter.Appearance, "角色外观", 94f),
+            (WorkshopCategoryFilter.Subscribed, "已订阅", 84f),
+        };
+
+        foreach (var c in cats)
+        {
+            WorkshopCategoryFilter capturedCat = c.Cat;
+            UguiFactory.CreateOutlinedButton(
+                $"WsCat_{c.Cat}",
+                row1,
+                c.Label,
+                width: c.Width,
+                height: 32f,
+                activeState: _wsCategory == capturedCat,
+                onClick: () =>
+                {
+                    _wsCategory = capturedCat;
+                    _wsPage = 1;
+                    RequestWorkshopBrowse(forceRefresh: false);
+                });
+        }
+
+        var (_, wsSearchInput) = UguiFactory.CreateFramedInputField(
+            "WsSearchInput",
+            row1,
+            _wsSearchQuery,
+            "搜索工坊模组标题或角色...",
+            width: 210f,
+            height: 32f,
+            flexibleWidth: true);
+
+        UguiFactory.CreateOutlinedButton(
+            "WsSearchBtn",
+            row1,
+            "搜索",
+            width: 68f,
+            height: 32f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                _wsSearchQuery = wsSearchInput.text?.Trim() ?? "";
+                _wsPage = 1;
+                RequestWorkshopBrowse(forceRefresh: false);
+            });
+
+        UguiFactory.CreateOutlinedButton(
+            "WsRefreshBtn",
+            row1,
+            "刷新",
+            width: 68f,
+            height: 32f,
+            onClick: () => RequestWorkshopBrowse(forceRefresh: true));
+
+        // Row 2 (locked 34px): Sort Pills + Total Count Status Label
+        RectTransform row2 = UguiFactory.CreateRect("WsToolbarRow2", leftCol);
+        UguiFactory.SetLayout(row2.gameObject, preferredHeight: 34f, minHeight: 34f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(row2.gameObject, spacing: 6f, childAlignment: TextAnchor.MiddleLeft);
+
+        (WorkshopSortMode Sort, string Label)[] sorts =
+        {
+            (WorkshopSortMode.Trend, "近期热门"),
+            (WorkshopSortMode.TopRated, "好评星级"),
+            (WorkshopSortMode.MostSubscribed, "最多订阅"),
+            (WorkshopSortMode.MostRecent, "最新发布"),
+        };
+
+        foreach (var s in sorts)
+        {
+            WorkshopSortMode capturedSort = s.Sort;
+            UguiFactory.CreateOutlinedButton(
+                $"WsSort_{s.Sort}",
+                row2,
+                s.Label,
+                width: 92f,
+                height: 30f,
+                activeState: _wsSort == capturedSort,
+                onClick: () =>
+                {
+                    _wsSort = capturedSort;
+                    _wsPage = 1;
+                    RequestWorkshopBrowse(forceRefresh: false);
+                });
+        }
+
+        RectTransform row2Spacer = UguiFactory.CreateRect("Spacer", row2);
+        UguiFactory.SetLayout(row2Spacer.gameObject, preferredHeight: 10f, flexibleWidth: 1f);
+
+        string statusLine = _wsLoading
+            ? "正在加载创意工坊列表..."
+            : (_wsLastResult is { Ok: true } okRes
+                ? $"共 {okRes.TotalCount} 款模组 · {okRes.SourceLabel}"
+                : (_wsLastResult?.ErrorMessage ?? "准备就绪"));
+
+        TextMeshProUGUI countLabel = UguiFactory.CreateText(
+            "WsTotalCountLabel",
+            row2,
+            SteamWorkshopService.SanitizeForInGameFont(statusLine),
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary,
+            TextAlignmentOptions.MidlineRight);
+        UguiFactory.SetLayout(countLabel.gameObject, preferredWidth: 270f, minWidth: 180f, preferredHeight: 28f);
+
+        // Scrollable Workshop Cards List
+        var (_, wsContent) = UguiFactory.CreateVerticalScrollView("WsCardsScroll", leftCol, spacing: 8f, padLeft: 2, padRight: 6, padTop: 2, padBottom: 6);
+
+        if (_wsLoading && (_wsLastResult == null || _wsLastResult.Items.Count == 0))
+        {
+            TextMeshProUGUI loadingTmp = UguiFactory.CreateText(
+                "WsLoadingHint",
+                wsContent,
+                "正在连接 Steam 创意工坊获取模组目录，请稍候...",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.TextGold,
+                TextAlignmentOptions.Center);
+            UguiFactory.SetLayout(loadingTmp.gameObject, preferredHeight: 90f, minHeight: 90f);
+        }
+        else if (_wsLastResult is { Ok: false } errRes && errRes.Items.Count == 0)
+        {
+            TextMeshProUGUI errTmp = UguiFactory.CreateText(
+                "WsErrorHint",
+                wsContent,
+                SteamWorkshopService.SanitizeForInGameFont(string.IsNullOrWhiteSpace(errRes.ErrorMessage) ? "暂时无法获取工坊列表，请点击右上角刷新重试。" : errRes.ErrorMessage),
+                InkGoldTheme.FontBody,
+                InkGoldTheme.RoseText,
+                TextAlignmentOptions.Center,
+                wordWrap: true);
+            UguiFactory.SetLayout(errTmp.gameObject, preferredHeight: 80f, minHeight: 80f);
+        }
+        else if (_wsLastResult != null)
+        {
+            if (_wsLastResult.Items.Count == 0)
+            {
+                TextMeshProUGUI noHits = UguiFactory.CreateText(
+                    "WsEmptyHits",
+                    wsContent,
+                    "未找到符合筛选条件的创意工坊模组。",
+                    InkGoldTheme.FontBody,
+                    InkGoldTheme.TextMuted,
+                    TextAlignmentOptions.Center);
+                UguiFactory.SetLayout(noHits.gameObject, preferredHeight: 80f);
+            }
+            else
+            {
+                foreach (WorkshopItemEntry item in _wsLastResult.Items)
+                {
+                    BuildWorkshopItemCard(wsContent, item, store);
+                }
+            }
+        }
+
+        // Bottom 36px Locked Pagination Bar
+        int curPage = _wsLastResult?.Page ?? _wsPage;
+        int totalPages = Math.Max(1, _wsLastResult?.TotalPages ?? 1);
+
+        Image pageBar = UguiFactory.CreatePanel("WsPaginationBar", leftCol, InkGoldTheme.SubPanelSurface);
+        UguiFactory.SetLayout(pageBar.gameObject, preferredHeight: 36f, minHeight: 36f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(pageBar.gameObject, spacing: 14f, padLeft: 12, padRight: 12, childAlignment: TextAnchor.MiddleCenter);
+
+        Button prevPageBtn = UguiFactory.CreateOutlinedButton(
+            "PrevPageBtn",
+            pageBar.transform,
+            "上一页",
+            width: 84f,
+            height: 30f,
+            onClick: () =>
+            {
+                if (_wsPage > 1 && !_wsLoading)
+                {
+                    _wsPage--;
+                    RequestWorkshopBrowse(forceRefresh: false);
+                }
+            }).Btn;
+        prevPageBtn.interactable = !_wsLoading && curPage > 1;
+
+        TextMeshProUGUI pageInfo = UguiFactory.CreateText(
+            "PageInfo",
+            pageBar.transform,
+            $"第 {curPage} / {totalPages} 页",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextPrimary,
+            TextAlignmentOptions.Center);
+        UguiFactory.SetLayout(pageInfo.gameObject, preferredWidth: 150f, minWidth: 130f, preferredHeight: 28f);
+
+        Button nextPageBtn = UguiFactory.CreateOutlinedButton(
+            "NextPageBtn",
+            pageBar.transform,
+            "下一页",
+            width: 84f,
+            height: 30f,
+            onClick: () =>
+            {
+                if (!_wsLoading && curPage < totalPages)
+                {
+                    _wsPage = curPage + 1;
+                    RequestWorkshopBrowse(forceRefresh: false);
+                }
+            }).Btn;
+        nextPageBtn.interactable = !_wsLoading && curPage < totalPages;
+
+        // Right 356px Fixed Workshop Detail Pane
+        var (detailRoot, _, detailFill) = UguiFactory.CreateFramedBox(
+            "WsRightDetailPane",
+            splitRoot,
+            InkGoldTheme.SubPanelSurface,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(detailRoot.gameObject, preferredWidth: 356f, minWidth: 356f, flexibleWidth: 0f, flexibleHeight: 1f);
+
+        WorkshopItemEntry? selectedWs = _wsLastResult?.Items.FirstOrDefault(x => x.PublishedFileId == _selectedWorkshopFileId)
+                                        ?? _wsLastResult?.Items.FirstOrDefault();
+        if (selectedWs != null)
+        {
+            var (dScroll, dContent) = UguiFactory.CreateVerticalScrollView("WsDetailScroll", detailFill.transform, spacing: 10f, padLeft: 14, padRight: 14, padTop: 14, padBottom: 14);
+            UguiFactory.StretchFull(dScroll.GetComponent<RectTransform>());
+            BuildWorkshopDetailPane(dContent, selectedWs, store);
+        }
+        else
+        {
+            TextMeshProUGUI hint = UguiFactory.CreateText(
+                "WsDetailHint",
+                detailFill.transform,
+                "选择左侧任意工坊模组查看预览大图、评分详情与完整介绍。",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextMuted,
+                TextAlignmentOptions.Center,
+                wordWrap: true);
+            UguiFactory.StretchFull(hint.rectTransform, 18f, 18f, 18f, 18f);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildWorkshopItemCard(RectTransform parent, WorkshopItemEntry item, InGameStateStore store)
+    {
+        bool isSelected = item.PublishedFileId == _selectedWorkshopFileId;
+        WorkshopLiveItemStatus live = SteamWorkshopService.Instance.GetLiveItemStatus(item.PublishedFileId);
+        CatalogModEntry? localMod = store.FindLocalModByIdOrWorkshopId(item.PublishedFileIdString);
+
+        var (cardRoot, _, cardFill) = UguiFactory.CreateFramedBox(
+            $"WsCard_{item.PublishedFileId}",
+            parent,
+            isSelected ? InkGoldTheme.CardSelected : InkGoldTheme.CardNormal,
+            isSelected ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(cardRoot.gameObject, preferredHeight: 84f, minHeight: 84f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        cardFill.raycastTarget = true;
+        UguiFactory.AddHLayout(cardFill.gameObject, spacing: 12f, padLeft: 12, padRight: 14, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+
+        Button selectBtn = cardRoot.gameObject.AddComponent<Button>();
+        selectBtn.targetGraphic = cardFill;
+        selectBtn.navigation = new Navigation { mode = Navigation.Mode.None };
+        WorkshopItemEntry capturedItem = item;
+        selectBtn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>((Action)(() =>
+        {
+            _selectedWorkshopFileId = capturedItem.PublishedFileId;
+            TriggerLazyWorkshopDetailFetch(capturedItem);
+            RefreshEntireModalView();
+        })));
+
+        // 58x58 Async Preview Thumbnail
+        BuildAsyncWorkshopThumbnail(cardFill.transform, item.PreviewUrl, item.LocalCoverFile ?? localMod?.CoverFile, item.IsAppearanceCategory ? "观" : "功", 58f, 58f, 180, 180);
+
+        // Middle Column (Title + Category/Update Badges + Author/5-Star/Stats)
+        RectTransform midCol = UguiFactory.CreateRect("WsMidCol", cardFill.transform);
+        UguiFactory.SetLayout(midCol.gameObject, minWidth: 240f, preferredHeight: 60f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(midCol.gameObject, spacing: 6f, expandWidth: true, expandHeight: false);
+
+        RectTransform line1 = UguiFactory.CreateRect("Line1", midCol);
+        UguiFactory.SetLayout(line1.gameObject, preferredHeight: 26f, minHeight: 26f);
+        UguiFactory.AddHLayout(line1.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI titleTmp = UguiFactory.CreateText(
+            "Title",
+            line1,
+            SteamWorkshopService.SanitizeForInGameFont(item.Title),
+            InkGoldTheme.FontTab,
+            InkGoldTheme.TextBright,
+            TextAlignmentOptions.MidlineLeft,
+            bold: true);
+        UguiFactory.SetLayout(titleTmp.gameObject, minWidth: 140f, preferredHeight: 24f, flexibleWidth: 1f);
+
+        bool isApp = item.IsAppearanceCategory;
+        UguiFactory.CreateBadge(
+            "CatPill",
+            line1,
+            isApp ? "角色外观" : item.CategoryLabel,
+            isApp ? InkGoldTheme.CeladonTagFill : InkGoldTheme.BronzeTagFill,
+            isApp ? InkGoldTheme.CeladonTagBorder : InkGoldTheme.BronzeTagBorder,
+            isApp ? InkGoldTheme.CeladonTagText : InkGoldTheme.BronzeTagText,
+            width: 78f,
+            height: 22f);
+
+        if (item.HasRemoteUpdate || live.NeedsUpdate)
+        {
+            UguiFactory.CreateBadge("UpdatePill", line1, "有更新", InkGoldTheme.AmberFill, InkGoldTheme.AmberBorder, InkGoldTheme.AmberText, width: 64f, height: 22f);
+        }
+
+        RectTransform line2 = UguiFactory.CreateRect("Line2", midCol);
+        UguiFactory.SetLayout(line2.gameObject, preferredHeight: 24f, minHeight: 24f);
+        UguiFactory.AddHLayout(line2.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+        string authorName = string.IsNullOrWhiteSpace(item.Author) ? "工坊创作者" : SteamWorkshopService.SanitizeForInGameFont(item.Author);
+        TextMeshProUGUI authorTmp = UguiFactory.CreateText("Author", line2, authorName, InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(authorTmp.gameObject, preferredWidth: 112f, minWidth: 80f, preferredHeight: 22f);
+
+        // 5 Procedural Gold Star Sprites (ZERO Unicode star characters!) + TotalVotes fallback
+        int cardStars = item.HasStarRating ? item.ClampedStarCount : 0;
+        UguiFactory.CreateStarRatingRow(
+            "Stars",
+            line2,
+            cardStars,
+            starSize: 14f,
+            fallbackText: WorkshopFormatting.FormatRatingFallback(cardStars, item.TotalVotes));
+
+        string metaTail = $"订阅 {item.FormattedSubscriptions}";
+        if (!string.IsNullOrWhiteSpace(item.FormattedFileSize))
+        {
+            metaTail += $" · {item.FormattedFileSize}";
+        }
+        TextMeshProUGUI metaTmp = UguiFactory.CreateText("Stats", line2, metaTail, InkGoldTheme.FontBadge, InkGoldTheme.TextMuted);
+        UguiFactory.SetLayout(metaTmp.gameObject, preferredHeight: 22f, flexibleWidth: 1f);
+
+        // Right Fixed Action Area (132px wide, flexibleWidth = 0)
+        RectTransform actionArea = UguiFactory.CreateRect("ActionArea", cardFill.transform);
+        UguiFactory.SetLayout(actionArea.gameObject, preferredWidth: 132f, minWidth: 132f, preferredHeight: 54f, flexibleWidth: 0f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(actionArea.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleRight);
+
+        if (live.IsDownloading || live.State == WorkshopLiveStateKind.Pending)
+        {
+            var (_, barFill, barLbl) = UguiFactory.CreateProgressBar(
+                "DlProgress",
+                actionArea,
+                live.Progress01,
+                live.StatusLabel,
+                width: 126f,
+                height: 26f);
+            _liveProgressTrackers.Add((item.PublishedFileId, barFill, barLbl));
+        }
+        else if (localMod != null || item.IsInstalledLocally || live.IsInstalled)
+        {
+            UguiFactory.CreateBadge("InstalledTag", actionArea, "已装", InkGoldTheme.JadeFill, InkGoldTheme.JadeBorder, InkGoldTheme.JadeText, width: 52f, height: 23f);
+
+            bool curEnabled = localMod != null ? store.GetEffectiveModEnabled(localMod) : item.LocalEnabled;
+            bool isDirty = localMod != null && store.IsModPendingRestart(localMod);
+            UguiFactory.CreatePillSwitch(
+                "WsEnableSwitch",
+                actionArea,
+                isOn: curEnabled,
+                isPendingRestart: isDirty,
+                onToggle: () =>
+                {
+                    if (localMod == null)
+                    {
+                        store.ReloadAll();
+                        localMod = store.FindLocalModByIdOrWorkshopId(capturedItem.PublishedFileIdString);
+                    }
+                    if (localMod != null)
+                    {
+                        store.SetModEnabledPending(localMod, !curEnabled);
+                        RefreshEntireModalView();
+                    }
+                    else
+                    {
+                        ShowToast("已安装模组正在索引，请点击刷新后再试", isWarning: true);
+                    }
+                });
+        }
+        else
+        {
+            UguiFactory.CreateOutlinedButton(
+                "SubBtn",
+                actionArea,
+                "一键订阅",
+                width: 112f,
+                height: 34f,
+                primaryGold: true,
+                onClick: () =>
+                {
+                    _selectedWorkshopFileId = capturedItem.PublishedFileId;
+                    bool ok = SteamWorkshopService.Instance.SubscribeItem(capturedItem.PublishedFileId, out string msg);
+                    ShowToast(msg, isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildWorkshopDetailPane(RectTransform parent, WorkshopItemEntry item, InGameStateStore store)
+    {
+        WorkshopLiveItemStatus live = SteamWorkshopService.Instance.GetLiveItemStatus(item.PublishedFileId);
+        CatalogModEntry? localMod = store.FindLocalModByIdOrWorkshopId(item.PublishedFileIdString);
+
+        // 324 x 182 (16:9) Preview Banner
+        BuildAsyncWorkshopThumbnail(parent, item.PreviewUrl, item.LocalCoverFile ?? localMod?.CoverFile, item.IsAppearanceCategory ? "角色外观" : "功能扩展", 324f, 182f, 360, 202);
+
+        TextMeshProUGUI titleTmp = UguiFactory.CreateText(
+            "WsDetailTitle",
+            parent,
+            SteamWorkshopService.SanitizeForInGameFont(item.Title),
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true,
+            wordWrap: true);
+        ContentSizeFitter titleFit = titleTmp.gameObject.AddComponent<ContentSizeFitter>();
+        titleFit.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        titleFit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+        RectTransform ratingRow = UguiFactory.CreateRect("RatingRow", parent);
+        UguiFactory.SetLayout(ratingRow.gameObject, preferredHeight: 24f, minHeight: 24f);
+        UguiFactory.AddHLayout(ratingRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+        int detailStars = item.HasStarRating ? item.ClampedStarCount : 0;
+        UguiFactory.CreateStarRatingRow(
+            "DetailStars",
+            ratingRow,
+            detailStars,
+            starSize: 15f,
+            fallbackText: WorkshopFormatting.FormatRatingFallback(detailStars, item.TotalVotes));
+
+        string authorClean = string.IsNullOrWhiteSpace(item.Author) ? "" : SteamWorkshopService.SanitizeForInGameFont(item.Author);
+        string authorAndVotes = detailStars > 0
+            ? ((string.IsNullOrEmpty(authorClean) ? "" : $"作者：{authorClean} · ") + (item.TotalVotes > 0 ? $"{item.TotalVotes} 人评价" : "近期发布"))
+            : (string.IsNullOrEmpty(authorClean) ? "近期发布" : $"作者：{authorClean}");
+        TextMeshProUGUI avTmp = UguiFactory.CreateText("AuthorVotes", ratingRow, authorAndVotes, InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(avTmp.gameObject, preferredHeight: 22f, flexibleWidth: 1f);
+
+        TextMeshProUGUI statsLine = UguiFactory.CreateText(
+            "StatsLine",
+            parent,
+            SteamWorkshopService.SanitizeForInGameFont(item.FormattedStatsLine),
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary,
+            wordWrap: true);
+        UguiFactory.SetLayout(statsLine.gameObject, preferredHeight: 24f);
+
+        // Live download progress bar in Detail Pane if downloading
+        if (live.IsDownloading || live.State == WorkshopLiveStateKind.Pending)
+        {
+            var (_, dBar, dLbl) = UguiFactory.CreateProgressBar(
+                "DetailDlBar",
+                parent,
+                live.Progress01,
+                live.StatusLabel,
+                width: 324f,
+                height: 26f);
+            _liveProgressTrackers.Add((item.PublishedFileId, dBar, dLbl));
+        }
+
+        // Action Buttons (2 compact rows of fixed-width buttons)
+        RectTransform actRow1 = UguiFactory.CreateRect("WsActRow1", parent);
+        UguiFactory.SetLayout(actRow1.gameObject, preferredHeight: 34f, minHeight: 34f);
+        UguiFactory.AddHLayout(actRow1.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        bool isSubscribedOrInstalled = live.IsSubscribed || live.IsInstalled || item.IsInstalledLocally || localMod != null;
+        if (!isSubscribedOrInstalled)
+        {
+            UguiFactory.CreateOutlinedButton(
+                "DetailSubBtn",
+                actRow1,
+                "一键订阅并下载",
+                width: 156f,
+                height: 34f,
+                primaryGold: true,
+                onClick: () =>
+                {
+                    bool ok = SteamWorkshopService.Instance.SubscribeItem(item.PublishedFileId, out string msg);
+                    ShowToast(msg, isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+        }
+        else
+        {
+            UguiFactory.CreateOutlinedButton(
+                "RedownloadBtn",
+                actRow1,
+                (item.HasRemoteUpdate || live.NeedsUpdate) ? "立即拉取更新" : "重新校验下载",
+                width: 148f,
+                height: 34f,
+                primaryGold: item.HasRemoteUpdate || live.NeedsUpdate,
+                onClick: () =>
+                {
+                    bool ok = SteamWorkshopService.Instance.TriggerDownloadOrUpdate(item.PublishedFileId, out string msg);
+                    ShowToast(msg, isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+
+            UguiFactory.CreateOutlinedButton(
+                "UnsubBtn",
+                actRow1,
+                "取消订阅",
+                width: 112f,
+                height: 34f,
+                onClick: () =>
+                {
+                    bool ok = SteamWorkshopService.Instance.UnsubscribeItem(item.PublishedFileId, out string msg);
+                    ShowToast(msg, isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+        }
+
+        RectTransform actRow2 = UguiFactory.CreateRect("WsActRow2", parent);
+        UguiFactory.SetLayout(actRow2.gameObject, preferredHeight: 34f, minHeight: 34f);
+        UguiFactory.AddHLayout(actRow2.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        UguiFactory.CreateOutlinedButton(
+            "SteamOverlayBtn",
+            actRow2,
+            "Steam 详情页",
+            width: 148f,
+            height: 32f,
+            onClick: () =>
+            {
+                SteamWorkshopService.Instance.OpenWorkshopOverlayOrUrl(item.PublishedFileId, out string fb);
+                ShowToast(fb);
+            });
+
+        if (localMod != null)
+        {
+            string localId = localMod.Id;
+            UguiFactory.CreateOutlinedButton(
+                "JumpInstalledBtn",
+                actRow2,
+                "在已装列表定位",
+                width: 148f,
+                height: 32f,
+                onClick: () =>
+                {
+                    _selectedModId = localId;
+                    _modFilterCategory = "全部";
+                    SwitchSection(0);
+                });
+        }
+
+        CreateHorizontalDivider(parent);
+
+        TextMeshProUGUI descHeader = UguiFactory.CreateText("WsDescHead", parent, "创意工坊详细介绍", InkGoldTheme.FontBody, InkGoldTheme.TextGold, bold: true);
+        UguiFactory.SetLayout(descHeader.gameObject, preferredHeight: 24f);
+
+        string rawDesc = item.EffectiveDescription;
+        if (string.IsNullOrWhiteSpace(rawDesc))
+        {
+            rawDesc = item.HasFullDescription ? "作者未填写文字简介。" : "正在加载完整模组说明...";
+        }
+        if (rawDesc.Length > 5500)
+        {
+            rawDesc = rawDesc.Substring(0, 5500) + "\n...(完整图文介绍可点击上方「Steam 详情页」查看)";
+        }
+
+        TextMeshProUGUI descBody = UguiFactory.CreateText(
+            "WsDescBody",
+            parent,
+            SteamWorkshopService.SanitizeForInGameFont(rawDesc),
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextPrimary,
+            TextAlignmentOptions.TopLeft,
+            wordWrap: true);
+        ContentSizeFitter bodyFit = descBody.gameObject.AddComponent<ContentSizeFitter>();
+        bodyFit.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        bodyFit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+    }
+
+    [HideFromIl2Cpp]
+    private static void BuildAsyncWorkshopThumbnail(
+        Transform parent,
+        string? previewUrl,
+        string? localFallbackPath,
+        string fallbackGlyph,
+        float width,
+        float height,
+        int reqW,
+        int reqH)
+    {
+        var (boxRoot, _, boxFill) = UguiFactory.CreateFramedBox(
+            "WsThumbBox",
+            parent,
+            InkGoldTheme.InputFill,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(boxRoot.gameObject, preferredWidth: width, minWidth: width, preferredHeight: height, minHeight: height, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        TextMeshProUGUI glyph = UguiFactory.CreateText(
+            "FallbackGlyph",
+            boxFill.transform,
+            fallbackGlyph,
+            Mathf.Clamp(height * 0.28f, 15f, 22f),
+            InkGoldTheme.TextMuted,
+            TextAlignmentOptions.Center,
+            bold: true);
+        UguiFactory.StretchFull(glyph.rectTransform);
+
+        Image art = UguiFactory.CreatePanel("AsyncArt", boxFill.transform, WorkshopThumbnailCache.PlaceholderTint, raycastTarget: false, rounded: true);
+        UguiFactory.StretchFull(art.rectTransform, 1f, 1f, 1f, 1f);
+        art.preserveAspect = true;
+
+        WorkshopThumbnailCache.Instance.BindToImage(
+            targetImage: art,
+            previewUrl: previewUrl,
+            placeholder: UguiFactory.GetRoundedBoxSprite(),
+            localFallbackPath: localFallbackPath,
+            targetWidth: reqW,
+            targetHeight: reqH);
+    }
+
+    // =========================================================================
+    // SECTION 2: 外观裁决 (52px Priority Rows + Fixed 178x180 Side-by-Side Portrait Tiles)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionUgcOverlaps(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+
+        var (scroll, content) = UguiFactory.CreateVerticalScrollView("UgcTabScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
+        UguiFactory.StretchFull(scroll.GetComponent<RectTransform>());
+
+        TextMeshProUGUI prioHead = UguiFactory.CreateText(
+            "PrioHeader",
+            content,
+            "外观包整体优先级（排在更上方的外观包默认优先显示）",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(prioHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        List<string> prioOrder = store.GetEffectiveUgcPriority();
+        Dictionary<string, CatalogModEntry> ugcModsById = store.Catalog.Mods
+            .Where(m => m.IsNativeUgc)
+            .ToDictionary(m => m.Id, StringComparer.Ordinal);
+
+        foreach (CatalogModEntry uMod in ugcModsById.Values)
+        {
+            if (!prioOrder.Contains(uMod.Id))
+            {
+                prioOrder.Add(uMod.Id);
+            }
+        }
+
+        List<string> validPrioIds = prioOrder.Where(ugcModsById.ContainsKey).ToList();
+
+        if (validPrioIds.Count == 0)
+        {
+            TextMeshProUGUI noUgc = UguiFactory.CreateText("NoUgcMods", content, "当前未检测到角色外观扩展包，可在左侧「创意工坊」按「角色外观」分类订阅。", InkGoldTheme.FontBody, InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(noUgc.gameObject, preferredHeight: 36f);
+        }
+        else
+        {
+            for (int i = 0; i < validPrioIds.Count; i++)
+            {
+                string modId = validPrioIds[i];
+                CatalogModEntry uMod = ugcModsById[modId];
+                bool enabled = store.GetEffectiveModEnabled(uMod);
+
+                var (rowRoot, _, rowFill) = UguiFactory.CreateFramedBox(
+                    $"PrioRow_{modId}",
+                    content,
+                    InkGoldTheme.CardNormal,
+                    InkGoldTheme.CardBorderSubtle,
+                    borderThickness: 1f,
+                    raycastTarget: false,
+                    rounded: true);
+                UguiFactory.SetLayout(rowRoot.gameObject, preferredHeight: 52f, minHeight: 52f, flexibleWidth: 1f, flexibleHeight: 0f);
+                UguiFactory.AddHLayout(rowFill.gameObject, spacing: 12f, padLeft: 14, padRight: 14, padTop: 7, padBottom: 7, childAlignment: TextAnchor.MiddleLeft);
+
+                UguiFactory.CreateBadge("RankBadge", rowFill.transform, $"顺位 #{i + 1}", InkGoldTheme.BronzeTagFill, InkGoldTheme.BronzeTagBorder, InkGoldTheme.TextGold, width: 84f, height: 24f);
+                BuildCoverThumbnail(rowFill.transform, uMod.CoverFile, "观", 36f);
+
+                TextMeshProUGUI title = UguiFactory.CreateText(
+                    "PackName",
+                    rowFill.transform,
+                    enabled ? uMod.Name : $"{uMod.Name} (已停用)",
+                    InkGoldTheme.FontBody,
+                    enabled ? InkGoldTheme.TextPrimary : InkGoldTheme.TextMuted,
+                    bold: true);
+                UguiFactory.SetLayout(title.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+
+                Button upBtn = UguiFactory.CreateOutlinedButton(
+                    "MoveUpBtn",
+                    rowFill.transform,
+                    "上移",
+                    width: 78f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        store.MoveUgcPriority(modId, -1);
+                        RefreshEntireModalView();
+                    }).Btn;
+                upBtn.interactable = i > 0;
+
+                Button downBtn = UguiFactory.CreateOutlinedButton(
+                    "MoveDownBtn",
+                    rowFill.transform,
+                    "下移",
+                    width: 78f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        store.MoveUgcPriority(modId, +1);
+                        RefreshEntireModalView();
+                    }).Btn;
+                downBtn.interactable = i + 1 < validPrioIds.Count;
+            }
+        }
+
+        CreateHorizontalDivider(content);
+
+        TextMeshProUGUI ovHead = UguiFactory.CreateText(
+            "OverlapHeader",
+            content,
+            $"重叠角色立绘裁决（共 {store.Catalog.Overlaps.Count} 位角色存在多套候选外观）",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(ovHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        if (store.Catalog.Overlaps.Count == 0)
+        {
+            TextMeshProUGUI cleanOv = UguiFactory.CreateText(
+                "ZeroOverlapHint",
+                content,
+                "当前已启用的角色外观包之间无角色覆盖重叠。",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.JadeText);
+            UguiFactory.SetLayout(cleanOv.gameObject, preferredHeight: 36f);
+            return;
+        }
+
+        foreach (UgcOverlapEntry overlap in store.Catalog.Overlaps)
+        {
+            BuildOverlapCharacterCard(content, overlap, store);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildOverlapCharacterCard(RectTransform parent, UgcOverlapEntry overlap, InGameStateStore store)
+    {
+        string winnerModId = store.GetEffectiveOverlapWinner(overlap);
+
+        var (cardRoot, _, cardFill) = UguiFactory.CreateFramedBox(
+            $"Overlap_{overlap.TargetKey}",
+            parent,
+            InkGoldTheme.CardNormal,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(cardRoot.gameObject, preferredHeight: 236f, minHeight: 236f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(cardFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, padTop: 10, padBottom: 10, expandWidth: true, expandHeight: false);
+
+        RectTransform headerRow = UguiFactory.CreateRect("CharHeader", cardFill.transform);
+        UguiFactory.SetLayout(headerRow.gameObject, preferredHeight: 28f, minHeight: 28f);
+        UguiFactory.AddHLayout(headerRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI charName = UguiFactory.CreateText(
+            "CharName",
+            headerRow,
+            $"角色：{overlap.DisplayName}",
+            InkGoldTheme.FontCardTitle,
+            InkGoldTheme.TextBright,
+            bold: true);
+        UguiFactory.SetLayout(charName.gameObject, preferredWidth: 180f, minWidth: 140f, preferredHeight: 26f);
+
+        UguiFactory.CreateBadge(
+            "CandCountBadge",
+            headerRow,
+            $"{overlap.Candidates.Count} 套候选立绘",
+            InkGoldTheme.AmberFill,
+            InkGoldTheme.AmberBorder,
+            InkGoldTheme.AmberText,
+            width: 112f,
+            height: 23f);
+
+        RectTransform candidatesRow = UguiFactory.CreateRect("CandidatesRow", cardFill.transform);
+        UguiFactory.SetLayout(candidatesRow.gameObject, preferredHeight: 180f, minHeight: 180f);
+        UguiFactory.AddHLayout(candidatesRow.gameObject, spacing: 12f, childAlignment: TextAnchor.MiddleLeft);
+
+        foreach (UgcCandidateEntry cand in overlap.Candidates)
+        {
+            bool isWinner = string.Equals(cand.ModId, winnerModId, StringComparison.Ordinal);
+            string capturedTarget = overlap.TargetKey;
+            string capturedModId = cand.ModId;
+            string capturedCharName = overlap.DisplayName;
+            string capturedModName = cand.ModName;
+
+            var (tileRoot, _, tileFill) = UguiFactory.CreateFramedBox(
+                $"Cand_{cand.ModId}",
+                candidatesRow,
+                isWinner ? InkGoldTheme.CardSelected : InkGoldTheme.SubPanelSurface,
+                isWinner ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
+                borderThickness: 1f,
+                raycastTarget: true,
+                rounded: true);
+            UguiFactory.SetLayout(tileRoot.gameObject, preferredWidth: 178f, minWidth: 178f, preferredHeight: 178f, minHeight: 178f, flexibleWidth: 0f, flexibleHeight: 0f);
+            UguiFactory.AddVLayout(tileFill.gameObject, spacing: 5f, padLeft: 10, padRight: 10, padTop: 8, padBottom: 8, childAlignment: TextAnchor.UpperCenter, expandWidth: true, expandHeight: false);
+
+            BuildCoverThumbnail(tileFill.transform, cand.PortraitFile, overlap.DisplayName.Length > 0 ? overlap.DisplayName.Substring(0, 1) : "立", 96f);
+
+            TextMeshProUGUI candNameTmp = UguiFactory.CreateText(
+                "CandModName",
+                tileFill.transform,
+                cand.ModName,
+                InkGoldTheme.FontBadge,
+                isWinner ? InkGoldTheme.TextGold : InkGoldTheme.TextPrimary,
+                TextAlignmentOptions.Center,
+                bold: isWinner);
+            UguiFactory.SetLayout(candNameTmp.gameObject, preferredHeight: 21f, minHeight: 21f);
+
+            UguiFactory.CreateOutlinedButton(
+                "PickWinnerBtn",
+                tileFill.transform,
+                isWinner ? "当前选用" : "选用此立绘",
+                width: 144f,
+                height: 30f,
+                primaryGold: isWinner,
+                onClick: () =>
+                {
+                    store.SelectUgcWinnerPending(capturedTarget, capturedModId);
+                    ShowToast($"已指定「{capturedCharName}」采用「{capturedModName}」立绘（待重启生效）");
+                    RefreshEntireModalView();
+                });
+        }
+    }
+
+    // =========================================================================
+    // SECTION 3: 参数配置 (300px Fixed File Sidebar + Lossless .cfg Form Rows)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionCfgEditor(RectTransform parent)
+    {
+        List<(string FilePath, string FriendlyTitle)> cfgFiles = InGameStateStore.Instance.ListAvailableCfgFiles();
+
+        RectTransform splitRoot = UguiFactory.CreateRect("CfgSplit", parent);
+        UguiFactory.StretchFull(splitRoot);
+        UguiFactory.AddHLayout(splitRoot.gameObject, spacing: 14f, padLeft: 16, padRight: 16, padTop: 12, padBottom: 12, expandWidth: false, expandHeight: true);
+
+        var (leftRoot, _, leftFill) = UguiFactory.CreateFramedBox(
+            "CfgFileListPane",
+            splitRoot,
+            InkGoldTheme.SubPanelSurface,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(leftRoot.gameObject, preferredWidth: 300f, minWidth: 300f, flexibleWidth: 0f, flexibleHeight: 1f);
+
+        var (fileScroll, fileContent) = UguiFactory.CreateVerticalScrollView("CfgFilesScroll", leftFill.transform, spacing: 8f, padLeft: 10, padRight: 10, padTop: 10, padBottom: 10);
+        UguiFactory.StretchFull(fileScroll.GetComponent<RectTransform>());
+
+        if (cfgFiles.Count == 0)
+        {
+            TextMeshProUGUI noCfg = UguiFactory.CreateText("NoCfg", fileContent, "当前尚未生成配置文件。", InkGoldTheme.FontBody, InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(noCfg.gameObject, preferredHeight: 40f);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_selectedCfgFilePath) || cfgFiles.All(f => !f.FilePath.Equals(_selectedCfgFilePath, StringComparison.OrdinalIgnoreCase)))
+        {
+            _selectedCfgFilePath = cfgFiles[0].FilePath;
+            _activeCfgDoc = BepInExCfgDocument.Load(_selectedCfgFilePath);
+        }
+        else if (_activeCfgDoc == null || !_activeCfgDoc.FilePath.Equals(_selectedCfgFilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            _activeCfgDoc = BepInExCfgDocument.Load(_selectedCfgFilePath);
+        }
+
+        foreach (var item in cfgFiles)
+        {
+            string path = item.FilePath;
+            bool selected = path.Equals(_selectedCfgFilePath, StringComparison.OrdinalIgnoreCase);
+            var (btn, _, _, lbl) = UguiFactory.CreateOutlinedButton(
+                $"CfgFile_{Path.GetFileName(path)}",
+                fileContent,
+                SteamWorkshopService.SanitizeForInGameFont(item.FriendlyTitle),
+                width: 276f,
+                height: 44f,
+                activeState: selected,
+                onClick: () =>
+                {
+                    _selectedCfgFilePath = path;
+                    _activeCfgDoc = BepInExCfgDocument.Load(path);
+                    RefreshEntireModalView();
+                });
+            UguiFactory.SetLayout(btn.gameObject, preferredHeight: 44f, minHeight: 44f, flexibleWidth: 1f, flexibleHeight: 0f);
+            lbl.alignment = TextAlignmentOptions.MidlineLeft;
+        }
+
+        var (rightRoot, _, rightFill) = UguiFactory.CreateFramedBox(
+            "CfgFormPane",
+            splitRoot,
+            InkGoldTheme.SubPanelSurface,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: true,
+            rounded: true);
+        UguiFactory.SetLayout(rightRoot.gameObject, minWidth: 560f, flexibleWidth: 1f, flexibleHeight: 1f);
+        UguiFactory.AddVLayout(rightFill.gameObject, spacing: 0f, expandWidth: true, expandHeight: false);
+
+        if (_activeCfgDoc == null)
+        {
+            return;
+        }
+
+        Image formHeader = UguiFactory.CreatePanel("FormHeader", rightFill.transform, InkGoldTheme.ChromeBarSurface);
+        UguiFactory.SetLayout(formHeader.gameObject, preferredHeight: 48f, minHeight: 48f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(formHeader.gameObject, spacing: 10f, padLeft: 16, padRight: 16, padTop: 7, padBottom: 7, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI fileTitle = UguiFactory.CreateText(
+            "CfgFileTitle",
+            formHeader.transform,
+            $"配置文件：{_activeCfgDoc.FileName}",
+            InkGoldTheme.FontCardTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(fileTitle.gameObject, preferredHeight: 32f, flexibleWidth: 1f);
+
+        UguiFactory.CreateOutlinedButton(
+            "ReloadCfgBtn",
+            formHeader.transform,
+            "重新读取",
+            width: 104f,
+            height: 34f,
+            onClick: () =>
+            {
+                if (_selectedCfgFilePath != null)
+                {
+                    _activeCfgDoc = BepInExCfgDocument.Load(_selectedCfgFilePath);
+                    ShowToast("已重新读取磁盘配置");
+                    RefreshEntireModalView();
+                }
+            });
+
+        UguiFactory.CreateOutlinedButton(
+            "SaveCfgBtn",
+            formHeader.transform,
+            "保存配置",
+            width: 124f,
+            height: 34f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                if (_activeCfgDoc != null && _activeCfgDoc.Save())
+                {
+                    if (_activeCfgDoc.FileName.Equals("com.fanchen.modmanager.ingame.cfg", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Plugin.Instance?.ReloadOwnConfig();
+                        ApplyUiScaleFromConfig();
+                    }
+                    ShowToast($"已保存 {_activeCfgDoc.FileName}");
+                    RefreshEntireModalView();
+                }
+            });
+
+        CreateHorizontalDivider(rightFill.transform);
+
+        var (_, entriesContent) = UguiFactory.CreateVerticalScrollView("CfgEntriesScroll", rightFill.transform, spacing: 8f, padLeft: 14, padRight: 14, padTop: 12, padBottom: 14);
+
+        foreach (CfgSectionModel section in _activeCfgDoc.Sections)
+        {
+            TextMeshProUGUI secHead = UguiFactory.CreateText(
+                $"Sec_{section.Name}",
+                entriesContent,
+                $"[{section.Name}]",
+                InkGoldTheme.FontCardTitle,
+                InkGoldTheme.TextGold,
+                bold: true);
+            UguiFactory.SetLayout(secHead.gameObject, preferredHeight: 30f, minHeight: 30f);
+
+            foreach (CfgEntryModel entry in section.Entries)
+            {
+                BuildCfgEntryRow(entriesContent, entry);
+            }
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildCfgEntryRow(RectTransform parent, CfgEntryModel entry)
+    {
+        bool hasDesc = !string.IsNullOrWhiteSpace(entry.Description);
+        float rowHeight = hasDesc ? 64f : 50f;
+
+        var (rowRoot, _, rowFill) = UguiFactory.CreateFramedBox(
+            $"Entry_{entry.Section}_{entry.Key}",
+            parent,
+            InkGoldTheme.CardNormal,
+            entry.IsModified ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(rowRoot.gameObject, preferredHeight: rowHeight, minHeight: rowHeight, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(rowFill.gameObject, spacing: 12f, padLeft: 16, padRight: 16, padTop: 8, padBottom: 8, childAlignment: TextAnchor.MiddleLeft);
+
+        RectTransform labelCol = UguiFactory.CreateRect("LabelCol", rowFill.transform);
+        UguiFactory.SetLayout(labelCol.gameObject, minWidth: 240f, preferredHeight: rowHeight - 16f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(labelCol.gameObject, spacing: 3f, expandWidth: true, expandHeight: false);
+
+        string keyHeading = entry.IsModified ? $"{entry.Key} *" : entry.Key;
+        TextMeshProUGUI keyTmp = UguiFactory.CreateText(
+            "KeyName",
+            labelCol,
+            keyHeading,
+            InkGoldTheme.FontBody,
+            entry.IsModified ? InkGoldTheme.AmberText : InkGoldTheme.TextPrimary,
+            bold: true);
+        UguiFactory.SetLayout(keyTmp.gameObject, preferredHeight: 22f);
+
+        if (hasDesc)
+        {
+            TextMeshProUGUI descTmp = UguiFactory.CreateText(
+                "KeyDesc",
+                labelCol,
+                SteamWorkshopService.SanitizeForInGameFont(entry.Description),
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextSecondary);
+            UguiFactory.SetLayout(descTmp.gameObject, preferredHeight: 21f);
+        }
+
+        RectTransform ctrlRow = UguiFactory.CreateRect("ControlRow", rowFill.transform);
+        UguiFactory.SetLayout(ctrlRow.gameObject, preferredHeight: 34f, flexibleWidth: 0f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(ctrlRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleRight);
+
+        switch (entry.Widget)
+        {
+            case CfgWidgetKind.Switch:
+            {
+                bool isOn = entry.Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                UguiFactory.CreatePillSwitch(
+                    "CfgPillSwitch",
+                    ctrlRow,
+                    isOn: isOn,
+                    onToggle: () =>
+                    {
+                        entry.Value = isOn ? "false" : "true";
+                        RefreshEntireModalView();
+                    });
+                break;
+            }
+
+            case CfgWidgetKind.Select:
+            {
+                List<string> opts = entry.AcceptableValues;
+                UguiFactory.CreateOutlinedButton(
+                    "PrevEnum",
+                    ctrlRow,
+                    "<",
+                    width: 36f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        if (opts.Count == 0) return;
+                        int idx = opts.FindIndex(v => v.Equals(entry.Value, StringComparison.OrdinalIgnoreCase));
+                        int next = idx <= 0 ? opts.Count - 1 : idx - 1;
+                        entry.Value = opts[next];
+                        RefreshEntireModalView();
+                    });
+
+                var (valRoot, _, valFill) = UguiFactory.CreateFramedBox("EnumVal", ctrlRow, InkGoldTheme.InputFill, InkGoldTheme.InputBorder, 1f, false, true);
+                UguiFactory.SetLayout(valRoot.gameObject, preferredWidth: 148f, minWidth: 148f, preferredHeight: 32f, minHeight: 32f);
+                TextMeshProUGUI vTxt = UguiFactory.CreateText("ValText", valFill.transform, entry.Value, InkGoldTheme.FontBadge, InkGoldTheme.TextGold, TextAlignmentOptions.Center);
+                UguiFactory.StretchFull(vTxt.rectTransform, 6f, 2f, 6f, 2f);
+
+                UguiFactory.CreateOutlinedButton(
+                    "NextEnum",
+                    ctrlRow,
+                    ">",
+                    width: 36f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        if (opts.Count == 0) return;
+                        int idx = opts.FindIndex(v => v.Equals(entry.Value, StringComparison.OrdinalIgnoreCase));
+                        int next = (idx < 0 || idx + 1 >= opts.Count) ? 0 : idx + 1;
+                        entry.Value = opts[next];
+                        RefreshEntireModalView();
+                    });
+                break;
+            }
+
+            case CfgWidgetKind.Stepper:
+            {
+                double step = entry.IsFloat ? 0.05 : 1.0;
+                if (entry.HasRange && (entry.RangeMax - entry.RangeMin) >= 50 && !entry.IsFloat)
+                {
+                    step = 5.0;
+                }
+
+                UguiFactory.CreateOutlinedButton(
+                    "StepDown",
+                    ctrlRow,
+                    "-",
+                    width: 36f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        StepNumericEntry(entry, -step);
+                        RefreshEntireModalView();
+                    });
+
+                UguiFactory.CreateFramedInputField(
+                    "NumInput",
+                    ctrlRow,
+                    entry.Value,
+                    "数值",
+                    width: 108f,
+                    height: 32f,
+                    onValueChanged: newVal => entry.Value = newVal.Trim());
+
+                UguiFactory.CreateOutlinedButton(
+                    "StepUp",
+                    ctrlRow,
+                    "+",
+                    width: 36f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        StepNumericEntry(entry, step);
+                        RefreshEntireModalView();
+                    });
+                break;
+            }
+
+            case CfgWidgetKind.Hotkey:
+            {
+                bool isCapturing = ReferenceEquals(_capturingHotkeyEntry, entry);
+                UguiFactory.CreateOutlinedButton(
+                    "HotkeyCaptureBtn",
+                    ctrlRow,
+                    isCapturing ? "请按新键 (ESC取消)" : $"按键：{entry.Value}",
+                    width: 172f,
+                    height: 32f,
+                    primaryGold: isCapturing,
+                    onClick: () =>
+                    {
+                        _capturingHotkeyEntry = entry;
+                        RefreshEntireModalView();
+                    });
+                break;
+            }
+
+            default:
+            {
+                UguiFactory.CreateFramedInputField(
+                    "TextInput",
+                    ctrlRow,
+                    entry.Value,
+                    "输入内容...",
+                    width: 240f,
+                    height: 32f,
+                    onValueChanged: newVal => entry.Value = newVal);
+                break;
+            }
+        }
+
+        if (entry.CanResetToDefault && entry.DefaultValue != null)
+        {
+            string defVal = entry.DefaultValue;
+            UguiFactory.CreateOutlinedButton(
+                "ResetDefaultBtn",
+                ctrlRow,
+                "恢复默认",
+                width: 88f,
+                height: 32f,
+                onClick: () =>
+                {
+                    entry.Value = defVal;
+                    RefreshEntireModalView();
+                });
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private static void StepNumericEntry(CfgEntryModel entry, double delta)
+    {
+        double.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double cur);
+        double next = cur + delta;
+        if (entry.HasRange)
+        {
+            next = Math.Clamp(next, entry.RangeMin, entry.RangeMax);
+        }
+        entry.Value = entry.IsFloat
+            ? next.ToString("0.##", CultureInfo.InvariantCulture)
+            : ((long)Math.Round(next)).ToString(CultureInfo.InvariantCulture);
+    }
+
+    // =========================================================================
+    // SECTION 4: 冲突与诊断 (C# Standalone Auto-Fixes + Contracts + Collapsible LogOutput.log)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionDiagnostics(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+        store.RefreshLiveContractsAndConfigs();
+
+        var (scroll, content) = UguiFactory.CreateVerticalScrollView("DiagTabScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
+        UguiFactory.StretchFull(scroll.GetComponent<RectTransform>());
+
+        TextMeshProUGUI confHead = UguiFactory.CreateText(
+            "ConflictHeader",
+            content,
+            "冲突检测与一键自动修复",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(confHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        List<StandaloneConflictRecord> actionable = store.GetActionableConflicts();
+        if (actionable.Count == 0)
+        {
+            var (cleanRoot, _, cleanFill) = UguiFactory.CreateFramedBox(
+                "CleanHealthCard",
+                content,
+                InkGoldTheme.JadeFill,
+                InkGoldTheme.JadeBorder,
+                borderThickness: 1f,
+                raycastTarget: false,
+                rounded: true);
+            UguiFactory.SetLayout(cleanRoot.gameObject, preferredHeight: 52f, minHeight: 52f);
+            UguiFactory.AddHLayout(cleanFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+            UguiFactory.CreateStatusDot("Dot", cleanFill.transform, InkGoldTheme.JadeText, diameter: 8f);
+            TextMeshProUGUI cleanTxt = UguiFactory.CreateText(
+                "CleanText",
+                cleanFill.transform,
+                "未检测到代码插件冲突、高危配置项或散落异常文件，当前运行环境健康。",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.JadeText);
+            UguiFactory.SetLayout(cleanTxt.gameObject, preferredHeight: 32f, flexibleWidth: 1f);
+        }
+        else
+        {
+            foreach (StandaloneConflictRecord conflict in actionable)
+            {
+                bool resolved = store.IsLiveConflictResolved(conflict);
+                var (cRoot, _, cFill) = UguiFactory.CreateFramedBox(
+                    $"Conflict_{conflict.Id}",
+                    content,
+                    InkGoldTheme.CardNormal,
+                    resolved ? InkGoldTheme.JadeBorder : InkGoldTheme.RoseBorder,
+                    borderThickness: 1f,
+                    raycastTarget: false,
+                    rounded: true);
+                UguiFactory.SetLayout(cRoot.gameObject, preferredHeight: 82f, minHeight: 82f);
+                UguiFactory.AddHLayout(cFill.gameObject, spacing: 12f, padLeft: 16, padRight: 16, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+
+                RectTransform textCol = UguiFactory.CreateRect("TextCol", cFill.transform);
+                UguiFactory.SetLayout(textCol.gameObject, preferredHeight: 58f, flexibleWidth: 1f);
+                UguiFactory.AddVLayout(textCol.gameObject, spacing: 4f, expandWidth: true, expandHeight: false);
+
+                RectTransform cTitleRow = UguiFactory.CreateRect("TitleRow", textCol);
+                UguiFactory.SetLayout(cTitleRow.gameObject, preferredHeight: 26f, minHeight: 26f);
+                UguiFactory.AddHLayout(cTitleRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+                if (resolved)
+                {
+                    UguiFactory.CreateBadge("ResolvedBadge", cTitleRow, "已修复", InkGoldTheme.JadeFill, InkGoldTheme.JadeBorder, InkGoldTheme.JadeText, width: 88f, height: 22f, withDot: true);
+                }
+                else
+                {
+                    bool isErr = conflict.Severity.Equals("error", StringComparison.OrdinalIgnoreCase);
+                    UguiFactory.CreateBadge(
+                        "SevBadge",
+                        cTitleRow,
+                        isErr ? "高危配置" : "待处理项",
+                        isErr ? InkGoldTheme.RoseFill : InkGoldTheme.AmberFill,
+                        isErr ? InkGoldTheme.RoseBorder : InkGoldTheme.AmberBorder,
+                        isErr ? InkGoldTheme.RoseText : InkGoldTheme.AmberText,
+                        width: 84f,
+                        height: 22f);
+                }
+
+                TextMeshProUGUI cTitle = UguiFactory.CreateText(
+                    "Title",
+                    cTitleRow,
+                    SteamWorkshopService.SanitizeForInGameFont(conflict.Title),
+                    InkGoldTheme.FontCardTitle,
+                    InkGoldTheme.TextBright,
+                    bold: true);
+                UguiFactory.SetLayout(cTitle.gameObject, preferredHeight: 24f, flexibleWidth: 1f);
+
+                TextMeshProUGUI cDesc = UguiFactory.CreateText(
+                    "Desc",
+                    textCol,
+                    SteamWorkshopService.SanitizeForInGameFont(conflict.Description),
+                    InkGoldTheme.FontBadge,
+                    InkGoldTheme.TextSecondary);
+                UguiFactory.SetLayout(cDesc.gameObject, preferredHeight: 24f);
+
+                if (!resolved)
+                {
+                    List<StandaloneAutoFix> fixes = conflict.AutoFixes.Count > 0
+                        ? conflict.AutoFixes
+                        : (conflict.AutoFix != null ? new List<StandaloneAutoFix> { conflict.AutoFix } : new List<StandaloneAutoFix>());
+
+                    foreach (StandaloneAutoFix fix in fixes.Take(2))
+                    {
+                        StandaloneAutoFix capturedFix = fix;
+                        StandaloneConflictRecord capturedConflict = conflict;
+                        UguiFactory.CreateOutlinedButton(
+                            $"Fix_{fix.FixId}",
+                            cFill.transform,
+                            SteamWorkshopService.SanitizeForInGameFont(fix.Label),
+                            width: 152f,
+                            height: 34f,
+                            primaryGold: true,
+                            onClick: () =>
+                            {
+                                string fixKind = capturedFix.Kind ?? "";
+                                if (fixKind.Equals("open_cfg_hotkey", StringComparison.OrdinalIgnoreCase) ||
+                                    fixKind.Equals("open_cfg", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string? targetCfg = ResolveCfgPathForAutoFix(capturedFix, capturedConflict, store);
+                                    if (!string.IsNullOrWhiteSpace(targetCfg) && File.Exists(targetCfg))
+                                    {
+                                        _selectedCfgFilePath = targetCfg;
+                                        _activeCfgDoc = BepInExCfgDocument.Load(targetCfg);
+                                    }
+                                    SwitchSection(3);
+                                    ShowToast("已定位至参数配置，请点击对应按键项重新绑定快捷键");
+                                    return;
+                                }
+
+                                if (fixKind.Equals("open_ugc_resolver", StringComparison.OrdinalIgnoreCase) ||
+                                    fixKind.Equals("navigate_overlaps", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    SwitchSection(2);
+                                    ShowToast("已跳转至外观裁决，请点击候选立绘指定生效版本");
+                                    return;
+                                }
+
+                                bool ok = store.ExecuteStandaloneAutoFix(capturedFix, out string msg);
+                                ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
+                                RefreshEntireModalView();
+                            });
+                    }
+                }
+            }
+        }
+
+        if (store.Catalog.Overlaps.Count > 0)
+        {
+            var (ovLinkRoot, _, ovLinkFill) = UguiFactory.CreateFramedBox(
+                "OverlapSummaryLinkCard",
+                content,
+                InkGoldTheme.CardNormal,
+                InkGoldTheme.CardBorderSubtle,
+                borderThickness: 1f,
+                raycastTarget: false,
+                rounded: true);
+            UguiFactory.SetLayout(ovLinkRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
+            UguiFactory.AddHLayout(ovLinkFill.gameObject, spacing: 12f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+            UguiFactory.CreateBadge("OvInfoBadge", ovLinkFill.transform, "角色覆盖", InkGoldTheme.AmberFill, InkGoldTheme.AmberBorder, InkGoldTheme.AmberText, width: 84f, height: 22f);
+
+            TextMeshProUGUI ovLinkText = UguiFactory.CreateText(
+                "OvLinkText",
+                ovLinkFill.transform,
+                $"当前共有 {store.Catalog.Overlaps.Count} 位角色存在多套外观重叠，可按个人喜好指定胜出立绘。",
+                InkGoldTheme.FontBody,
+                InkGoldTheme.TextPrimary);
+            UguiFactory.SetLayout(ovLinkText.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+
+            UguiFactory.CreateOutlinedButton(
+                "JumpOverlapTabBtn",
+                ovLinkFill.transform,
+                "前往外观裁决",
+                width: 140f,
+                height: 32f,
+                onClick: () => SwitchSection(2));
+        }
+
+        CreateHorizontalDivider(content);
+
+        // 2. Live Community Contract Health (BuWenFanChen & A1IndexTTSMod / IManagedFeaturePlugin)
+        TextMeshProUGUI contractHead = UguiFactory.CreateText(
+            "ContractHeader",
+            content,
+            "已加载扩展实时契约状态",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(contractHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        BuildKeyValueSettingRow(
+            content,
+            "记忆增强引擎 (BwfcApi)",
+            store.BwfcStatus.FormatSummary(),
+            store.BwfcStatus.IsAvailable ? InkGoldTheme.JadeText : InkGoldTheme.TextMuted);
+
+        if (store.ManagedFeatures.Count == 0)
+        {
+            BuildKeyValueSettingRow(content, "热启停扩展接口", "当前无运行中的热开关扩展实例", InkGoldTheme.TextMuted);
+        }
+        else
+        {
+            foreach (ManagedFeatureSnapshot feat in store.ManagedFeatures.Values.GroupBy(f => f.FeatureId).Select(g => g.First()))
+            {
+                string summary = string.IsNullOrWhiteSpace(feat.StatusMessage)
+                    ? $"{feat.StateBadgeText} (v{feat.FeatureVersion})"
+                    : $"{feat.StateBadgeText} · {SteamWorkshopService.SanitizeForInGameFont(feat.StatusMessage)}";
+                Color col = feat.StateCode == 2 ? InkGoldTheme.JadeText : (feat.StateCode == 4 ? InkGoldTheme.RoseText : InkGoldTheme.TextSecondary);
+                BuildKeyValueSettingRow(content, feat.DisplayName, summary, col);
+            }
+        }
+
+        CreateHorizontalDivider(content);
+
+        // 3. Collapsible BepInEx LogOutput.log Diagnostic Viewer
+        BepInExLogSummary logSummary = store.ReadBepInExLogSummary();
+        RectTransform logHeaderRow = UguiFactory.CreateRect("LogHeaderRow", content);
+        UguiFactory.SetLayout(logHeaderRow.gameObject, preferredHeight: 36f, minHeight: 36f);
+        UguiFactory.AddHLayout(logHeaderRow.gameObject, spacing: 12f, childAlignment: TextAnchor.MiddleLeft);
+
+        string logTitle = logSummary.Exists
+            ? $"运行日志诊断 (LogOutput.log：共 {logSummary.TotalLines} 行，错误 {logSummary.ErrorCount} 条，警告 {logSummary.WarningCount} 条)"
+            : "运行日志诊断 (尚未检测到 LogOutput.log)";
+        TextMeshProUGUI logHeadTmp = UguiFactory.CreateText("LogTitle", logHeaderRow, logTitle, InkGoldTheme.FontSectionTitle, InkGoldTheme.TextGold, bold: true);
+        UguiFactory.SetLayout(logHeadTmp.gameObject, preferredHeight: 30f, flexibleWidth: 1f);
+
+        if (logSummary.Exists)
+        {
+            UguiFactory.CreateOutlinedButton(
+                "ToggleLogViewerBtn",
+                logHeaderRow,
+                _showBepInExLogViewer ? "收起日志" : "展开运行日志",
+                width: 132f,
+                height: 32f,
+                onClick: () =>
+                {
+                    _showBepInExLogViewer = !_showBepInExLogViewer;
+                    RefreshEntireModalView();
+                });
+        }
+
+        UguiFactory.CreateOutlinedButton(
+            "OpenMemory8848Btn",
+            logHeaderRow,
+            "记忆控制台 (:8848)",
+            width: 172f,
+            height: 32f,
+            onClick: () =>
+            {
+                store.OpenMemoryConsole(out string msg);
+                ShowToast(msg);
+            });
+
+        if (_showBepInExLogViewer && logSummary.Exists)
+        {
+            var (logBoxRoot, _, logBoxFill) = UguiFactory.CreateFramedBox("LogViewerBox", content, InkGoldTheme.InputFill, InkGoldTheme.InputBorder, 1f, false, true);
+            UguiFactory.SetLayout(logBoxRoot.gameObject, preferredHeight: 230f, minHeight: 230f);
+
+            var (lScroll, lContent) = UguiFactory.CreateVerticalScrollView("LogLinesScroll", logBoxFill.transform, spacing: 4f, padLeft: 12, padRight: 12, padTop: 10, padBottom: 10);
+            UguiFactory.StretchFull(lScroll.GetComponent<RectTransform>());
+
+            string combinedLog = logSummary.HighlightLines.Count > 0
+                ? string.Join("\n", logSummary.HighlightLines)
+                : "日志中无异常记录。";
+            TextMeshProUGUI logBody = UguiFactory.CreateText(
+                "LogText",
+                lContent,
+                combinedLog,
+                InkGoldTheme.FontBadge,
+                logSummary.ErrorCount > 0 ? InkGoldTheme.RoseText : InkGoldTheme.TextSecondary,
+                TextAlignmentOptions.TopLeft,
+                wordWrap: true);
+            ContentSizeFitter lFit = logBody.gameObject.AddComponent<ContentSizeFitter>();
+            lFit.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+            lFit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+        }
+    }
+
+    // =========================================================================
+    // SECTION 5: AI 与存档 (Gemini Model/Effort/90s Timeout + Save Vault + Vanilla Rescue)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionAiAndSaveVault(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+        StandaloneAiSettingsSnapshot aiSnap = store.ReadAiSettings();
+        List<StandaloneBackupInfo> backups = store.ListSaveBackups();
+
+        var (scroll, content) = UguiFactory.CreateVerticalScrollView("AiSaveScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
+        UguiFactory.StretchFull(scroll.GetComponent<RectTransform>());
+
+        // 1. Direct In-Game AI Gateway & Gemini Configuration
+        TextMeshProUGUI aiHead = UguiFactory.CreateText(
+            "AiConfigHead",
+            content,
+            "AI 对话网关与模型极速调优",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(aiHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        // Gateway status + Start Local Gateway / Sync URL / 90s Timeout buttons
+        var (gwRowRoot, _, gwRowFill) = UguiFactory.CreateFramedBox("GatewayCtrlRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(gwRowRoot.gameObject, preferredHeight: 52f, minHeight: 52f);
+        UguiFactory.AddHLayout(gwRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        UguiFactory.CreateStatusDot("Dot", gwRowFill.transform, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextMuted, diameter: 8f);
+        string gwDesc = store.IsAiGatewayOnline
+            ? $"本地网关在线 (:18765) · 当前接口：{aiSnap.UrlTrimmed} · 超时：{aiSnap.ResponseTimeoutSeconds} 秒"
+            : $"本地网关未启动 (:18765) · 当前接口：{(string.IsNullOrEmpty(aiSnap.UrlTrimmed) ? "未配置" : aiSnap.UrlTrimmed)} · 超时：{aiSnap.ResponseTimeoutSeconds} 秒";
+        TextMeshProUGUI gwTxt = UguiFactory.CreateText("GwInfo", gwRowFill.transform, gwDesc, InkGoldTheme.FontBadge, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(gwTxt.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+
+        if (!store.IsAiGatewayOnline)
+        {
+            UguiFactory.CreateOutlinedButton(
+                "StartGatewayBtn",
+                gwRowFill.transform,
+                "启动本地网关",
+                width: 128f,
+                height: 32f,
+                primaryGold: true,
+                onClick: () =>
+                {
+                    bool ok = store.TryStartLocalAiGateway(out string msg);
+                    ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+        }
+
+        UguiFactory.CreateOutlinedButton(
+            "SyncLocalGwBtn",
+            gwRowFill.transform,
+            "指向本地网关",
+            width: 124f,
+            height: 32f,
+            onClick: () =>
+            {
+                store.SyncAiEndpointToLocalGateway();
+                ShowToast("已将游戏对话接口同步指向本地网关 http://127.0.0.1:18765/v1");
+                RefreshEntireModalView();
+            });
+
+        UguiFactory.CreateOutlinedButton(
+            "Timeout90sBtn",
+            gwRowFill.transform,
+            "设响应超时 90 秒",
+            width: 148f,
+            height: 32f,
+            activeState: aiSnap.ResponseTimeoutSeconds == 90,
+            onClick: () =>
+            {
+                store.ApplyRecommendedAiTimeout90s();
+                ShowToast("已将游戏与记忆引擎响应超时设为推荐的 90 秒，防止长剧情断线");
+                RefreshEntireModalView();
+            });
+
+        // Gemini Model Switcher Card (2 wrapped rows x 3 generous fixed-width buttons — zero text truncation)
+        var (modelRowRoot, _, modelRowFill) = UguiFactory.CreateFramedBox("ModelSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(modelRowRoot.gameObject, preferredHeight: 92f, minHeight: 92f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(modelRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI mLbl = UguiFactory.CreateText("Label", modelRowFill.transform, "切换对话模型：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(mLbl.gameObject, preferredWidth: 124f, minWidth: 124f, preferredHeight: 32f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        RectTransform modelGridCol = UguiFactory.CreateRect("ModelRowsStack", modelRowFill.transform);
+        UguiFactory.SetLayout(modelGridCol.gameObject, preferredHeight: 72f, minHeight: 72f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(modelGridCol.gameObject, spacing: 8f, expandWidth: true, expandHeight: false);
+
+        List<StandaloneAiModelOption> modelOptions = store.GetAiModelsCatalog().Take(6).ToList();
+        for (int rowIdx = 0; rowIdx < 2; rowIdx++)
+        {
+            List<StandaloneAiModelOption> rowSlice = modelOptions.Skip(rowIdx * 3).Take(3).ToList();
+            if (rowSlice.Count == 0)
+            {
+                break;
+            }
+
+            RectTransform mSubRow = UguiFactory.CreateRect($"ModelSubRow_{rowIdx}", modelGridCol);
+            UguiFactory.SetLayout(mSubRow.gameObject, preferredHeight: 32f, minHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
+            UguiFactory.AddHLayout(mSubRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+            foreach (StandaloneAiModelOption opt in rowSlice)
+            {
+                string modelId = opt.Id;
+                string recEffort = opt.RecommendedReasoningEffort;
+                bool isCur = string.Equals(aiSnap.Model, modelId, StringComparison.OrdinalIgnoreCase);
+                UguiFactory.CreateOutlinedButton(
+                    $"Model_{modelId}",
+                    mSubRow,
+                    FormatConciseAiModelButtonLabel(opt),
+                    width: 244f,
+                    height: 32f,
+                    activeState: isCur,
+                    onClick: () =>
+                    {
+                        store.ApplyAiModelAndEffort(model: modelId, reasoningEffort: recEffort);
+                        ShowToast($"已切换模型为 {modelId}（推荐思考档位：{recEffort}）");
+                        RefreshEntireModalView();
+                    });
+            }
+        }
+
+        // Thinking / Reasoning Effort Switcher Row
+        var (effRowRoot, _, effRowFill) = UguiFactory.CreateFramedBox("EffortSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(effRowRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
+        UguiFactory.AddHLayout(effRowFill.gameObject, spacing: 8f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI eLbl = UguiFactory.CreateText("Label", effRowFill.transform, "思考延迟档位：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(eLbl.gameObject, preferredWidth: 124f, minWidth: 124f, preferredHeight: 28f);
+
+        (string Val, string Title, float Width)[] efforts =
+        {
+            ("minimal", "极速 minimal", 136f),
+            ("low", "低延迟 low", 128f),
+            ("medium", "标准 medium", 136f),
+            ("high", "深度 high", 122f),
+            ("", "跟随默认", 108f),
+        };
+
+        foreach (var ef in efforts)
+        {
+            string capturedEf = ef.Val;
+            bool isCur = string.Equals(aiSnap.ReasoningEffort ?? "", capturedEf, StringComparison.OrdinalIgnoreCase);
+            UguiFactory.CreateOutlinedButton(
+                $"Effort_{ef.Val}",
+                effRowFill.transform,
+                ef.Title,
+                width: ef.Width,
+                height: 32f,
+                activeState: isCur,
+                onClick: () =>
+                {
+                    store.ApplyAiModelAndEffort(reasoningEffort: capturedEf);
+                    ShowToast(string.IsNullOrEmpty(capturedEf) ? "已恢复模型默认思考档位" : $"已将思考档位设为 {capturedEf}");
+                    RefreshEntireModalView();
+                });
+        }
+
+        CreateHorizontalDivider(content);
+
+        // 2. In-Game Save Snapshot Backup Vault (StorageV1)
+        TextMeshProUGUI saveHead = UguiFactory.CreateText(
+            "SaveVaultHeader",
+            content,
+            $"游戏存档快照库（StorageV1，当前共 {backups.Count} 份备份）",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(saveHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        var (createBarRoot, _, createBarFill) = UguiFactory.CreateFramedBox("CreateBackupBar", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(createBarRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
+        UguiFactory.AddHLayout(createBarFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        var (_, noteInput) = UguiFactory.CreateFramedInputField(
+            "BackupNoteInput",
+            createBarFill.transform,
+            _newBackupNoteDraft,
+            "输入可选快照备注（如：突破金丹前 / 启用新扩展前）...",
+            width: 420f,
+            height: 34f,
+            flexibleWidth: true,
+            onValueChanged: v => _newBackupNoteDraft = v);
+
+        UguiFactory.CreateOutlinedButton(
+            "CreateSnapshotBtn",
+            createBarFill.transform,
+            "新建存档快照",
+            width: 144f,
+            height: 34f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                string note = noteInput.text?.Trim() ?? "";
+                bool ok = store.CreateSaveBackupNow(note, out string msg);
+                if (ok) _newBackupNoteDraft = "";
+                ShowToast(msg, isWarning: !ok);
+                RefreshEntireModalView();
+            });
+
+        if (backups.Count == 0)
+        {
+            TextMeshProUGUI noBak = UguiFactory.CreateText("NoBackups", content, "当前尚无存档备份，点击上方「新建存档快照」即可随时保护当前进度。", InkGoldTheme.FontBadge, InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(noBak.gameObject, preferredHeight: 34f);
+        }
+        else
+        {
+            foreach (StandaloneBackupInfo bak in backups.Take(12))
+            {
+                var (bRoot, _, bFill) = UguiFactory.CreateFramedBox($"Bak_{bak.Id}", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+                UguiFactory.SetLayout(bRoot.gameObject, preferredHeight: 58f, minHeight: 58f);
+                UguiFactory.AddHLayout(bFill.gameObject, spacing: 12f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+                RectTransform bInfoCol = UguiFactory.CreateRect("Info", bFill.transform);
+                UguiFactory.SetLayout(bInfoCol.gameObject, preferredHeight: 44f, flexibleWidth: 1f);
+                UguiFactory.AddVLayout(bInfoCol.gameObject, spacing: 2f, expandWidth: true, expandHeight: false);
+
+                string titleLine = string.IsNullOrWhiteSpace(bak.Note)
+                    ? (bak.AutoCreated ? $"自动保护快照 ({bak.Id})" : $"手动快照 ({bak.Id})")
+                    : SteamWorkshopService.SanitizeForInGameFont(bak.Note);
+                TextMeshProUGUI bTitle = UguiFactory.CreateText("Title", bInfoCol, titleLine, InkGoldTheme.FontBody, InkGoldTheme.TextBright, bold: true);
+                UguiFactory.SetLayout(bTitle.gameObject, preferredHeight: 22f);
+
+                string sizeStr = CatalogModEntry.FormatBytes(bak.SizeBytes);
+                string subLine = $"时间：{bak.CreatedAt} · 方案：{SteamWorkshopService.SanitizeForInGameFont(bak.ProfileName)} · {bak.FileCount} 个文件 ({sizeStr})";
+                TextMeshProUGUI bSub = UguiFactory.CreateText("Sub", bInfoCol, subLine, InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary);
+                UguiFactory.SetLayout(bSub.gameObject, preferredHeight: 20f);
+
+                StandaloneBackupInfo capturedBak = bak;
+                UguiFactory.CreateOutlinedButton(
+                    "RestoreBakBtn",
+                    bFill.transform,
+                    "恢复此存档并重启",
+                    width: 158f,
+                    height: 32f,
+                    primaryGold: true,
+                    onClick: () =>
+                    {
+                        OpenConfirmDialog(
+                            "确认恢复此存档快照并重启？",
+                            $"即将退出游戏并还原快照「{titleLine}」。\n重启助手在覆盖存档前会自动为当前状态创建一份安全保护快照，防止误操作丢失。",
+                            "确认恢复并重启",
+                            showQueueOnlyButton: false,
+                            onConfirm: () =>
+                            {
+                                bool ok = store.RestoreSaveBackupAndRestart(capturedBak.ZipPath, out string msg);
+                                ShowToast(msg, isWarning: !ok);
+                            });
+                    });
+
+                UguiFactory.CreateOutlinedButton(
+                    "DeleteBakBtn",
+                    bFill.transform,
+                    "删除",
+                    width: 68f,
+                    height: 32f,
+                    onClick: () =>
+                    {
+                        bool ok = store.DeleteSaveBackup(capturedBak.Id, out string msg);
+                        ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
+                        RefreshEntireModalView();
+                    });
+            }
+        }
+
+        CreateHorizontalDivider(content);
+
+        // 3. Profile Saving & 1-Click Vanilla Safe Rescue
+        TextMeshProUGUI profHead = UguiFactory.CreateText(
+            "ProfileRescueHead",
+            content,
+            "方案另存与纯净原版自救",
+            InkGoldTheme.FontSectionTitle,
+            InkGoldTheme.TextGold,
+            bold: true);
+        UguiFactory.SetLayout(profHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        var (profBoxRoot, _, profBoxFill) = UguiFactory.CreateFramedBox("ProfRescueBar", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(profBoxRoot.gameObject, preferredHeight: 54f, minHeight: 54f);
+        UguiFactory.AddHLayout(profBoxFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        var (_, profInput) = UguiFactory.CreateFramedInputField(
+            "NewProfileInput",
+            profBoxFill.transform,
+            _newProfileNameDraft,
+            "输入新配置方案名称（保存当前启用组合）...",
+            width: 340f,
+            height: 34f,
+            flexibleWidth: true,
+            onValueChanged: v => _newProfileNameDraft = v);
+
+        UguiFactory.CreateOutlinedButton(
+            "SaveProfileBtn",
+            profBoxFill.transform,
+            "保存新方案",
+            width: 118f,
+            height: 34f,
+            onClick: () =>
+            {
+                bool ok = store.SaveCurrentAsNewProfile(profInput.text, out string msg);
+                if (ok) _newProfileNameDraft = "";
+                ShowToast(msg, isWarning: !ok);
+                RefreshEntireModalView();
+            });
+
+        UguiFactory.CreateOutlinedButton(
+            "VanillaRescueBtn",
+            profBoxFill.transform,
+            "还原纯净原版并重启",
+            width: 176f,
+            height: 34f,
+            onClick: () =>
+            {
+                OpenConfirmDialog(
+                    "确认还原纯净原版运行环境？",
+                    "将安全停用扩展注入层、移除合成外观覆盖层并恢复所有被隐藏的原版外观文件，随后自动重启游戏。\n您的所有游戏存档与参数配置文件均会完好保留（后续在桌面盒子点击应用变更即可随时恢复模组）。",
+                    "确认还原并重启",
+                    showQueueOnlyButton: false,
+                    onConfirm: () =>
+                    {
+                        bool ok = store.RescueToVanillaAndRestart(out string msg);
+                        ShowToast(msg, isWarning: !ok);
+                    });
+            });
+    }
+
+    // =========================================================================
+    // Shared Helpers (Thumbnails, Hotkeys, Toast, Save & Restart)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private static void BuildKeyValueSettingRow(Transform parent, string label, string value, Color valueColor)
+    {
+        var (rowRoot, _, rowFill) = UguiFactory.CreateFramedBox($"Row_{label}", parent, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(rowRoot.gameObject, preferredHeight: 48f, minHeight: 48f);
+        UguiFactory.AddHLayout(rowFill.gameObject, spacing: 12f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI lbl = UguiFactory.CreateText("Label", rowFill.transform, label, InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(lbl.gameObject, preferredWidth: 200f, minWidth: 180f, preferredHeight: 28f);
+
+        TextMeshProUGUI val = UguiFactory.CreateText("Value", rowFill.transform, SteamWorkshopService.SanitizeForInGameFont(value), InkGoldTheme.FontBadge, valueColor);
+        UguiFactory.SetLayout(val.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+    }
+
+    [HideFromIl2Cpp]
+    private static string FormatConciseAiModelButtonLabel(StandaloneAiModelOption opt)
+    {
+        string id = opt.Id ?? "";
+        string shortTag = id.ToLowerInvariant() switch
+        {
+            "gemini-3.5-flash-lite" => "极速",
+            "gemini-3.8-flash" => "轻量",
+            "gemini-helium" => "高速",
+            "gemini-4-hydrogen" => "均衡",
+            "gemini-4-neon" => "文笔",
+            "gemini-4-carbon" => "旗舰",
+            _ => string.IsNullOrWhiteSpace(opt.Tag) ? "" : opt.Tag.Trim(),
+        };
+        return string.IsNullOrEmpty(shortTag) ? id : $"{id} · {shortTag}";
+    }
+
+    [HideFromIl2Cpp]
+    private static void BuildCoverThumbnail(
+        Transform parent,
+        string? imagePath,
+        string fallbackGlyph,
+        float size,
+        string? remoteCoverUrl = null)
+    {
+        var (boxRoot, _, boxFill) = UguiFactory.CreateFramedBox(
+            "ThumbBox",
+            parent,
+            InkGoldTheme.InputFill,
+            InkGoldTheme.CardBorderSubtle,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(boxRoot.gameObject, preferredWidth: size, minWidth: size, preferredHeight: size, minHeight: size, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        Sprite? spr = UguiFactory.LoadDiskSpriteCached(imagePath);
+        if (spr != null)
+        {
+            Image art = UguiFactory.CreatePanel("Art", boxFill.transform, Color.white, raycastTarget: false);
+            UguiFactory.StretchFull(art.rectTransform, 1f, 1f, 1f, 1f);
+            art.sprite = spr;
+            art.preserveAspect = true;
+        }
+        else if (!string.IsNullOrWhiteSpace(remoteCoverUrl))
+        {
+            TextMeshProUGUI glyph = UguiFactory.CreateText(
+                "Glyph",
+                boxFill.transform,
+                fallbackGlyph,
+                Mathf.Max(15f, size * 0.36f),
+                InkGoldTheme.TextMuted,
+                TextAlignmentOptions.Center,
+                bold: true);
+            UguiFactory.StretchFull(glyph.rectTransform);
+
+            Image art = UguiFactory.CreatePanel("AsyncArt", boxFill.transform, WorkshopThumbnailCache.PlaceholderTint, raycastTarget: false, rounded: true);
+            UguiFactory.StretchFull(art.rectTransform, 1f, 1f, 1f, 1f);
+            art.preserveAspect = true;
+
+            WorkshopThumbnailCache.Instance.BindToImage(
+                targetImage: art,
+                previewUrl: remoteCoverUrl,
+                placeholder: UguiFactory.GetRoundedBoxSprite(),
+                localFallbackPath: imagePath,
+                targetWidth: 180,
+                targetHeight: 180);
+        }
+        else
+        {
+            TextMeshProUGUI glyph = UguiFactory.CreateText(
+                "Glyph",
+                boxFill.transform,
+                fallbackGlyph,
+                Mathf.Max(15f, size * 0.36f),
+                InkGoldTheme.TextGold,
+                TextAlignmentOptions.Center,
+                bold: true);
+            UguiFactory.StretchFull(glyph.rectTransform);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void UpdateModalHeaderDrag()
+    {
+        if (_modalBackdropRect == null || _modalBackdropRect.WasCollected ||
+            _modalWindowRect == null || _modalWindowRect.WasCollected ||
+            _headerBarRect == null || _headerBarRect.WasCollected)
+        {
+            _isDraggingModal = false;
+            return;
+        }
+
+        if (_confirmOverlayGo != null && !_confirmOverlayGo.WasCollected && _confirmOverlayGo.activeSelf)
+        {
+            _isDraggingModal = false;
+            return;
+        }
+
+        if (!TryReadLeftMousePointer(out Vector2 screenPos, out bool pressedThisFrame, out bool isHeld, out bool releasedThisFrame))
+        {
+            _isDraggingModal = false;
+            return;
+        }
+
+        if (pressedThisFrame)
+        {
+            if (!RectTransformUtility.RectangleContainsScreenPoint(_headerBarRect, screenPos, null))
+            {
+                return;
+            }
+
+            foreach (RectTransform btnRt in _headerInteractiveRects)
+            {
+                if (btnRt != null && !btnRt.WasCollected &&
+                    btnRt.gameObject.activeInHierarchy &&
+                    RectTransformUtility.RectangleContainsScreenPoint(btnRt, screenPos, null))
+                {
+                    return;
+                }
+            }
+
+            float now = Time.unscaledTime;
+            if ((now - _lastHeaderClickUnscaledTime) <= 0.32f &&
+                (screenPos - _lastHeaderClickScreenPos).sqrMagnitude <= 196f)
+            {
+                _modalWindowRect.anchoredPosition = Vector2.zero;
+                _isDraggingModal = false;
+                _lastHeaderClickUnscaledTime = -10f;
+                return;
+            }
+
+            _lastHeaderClickUnscaledTime = now;
+            _lastHeaderClickScreenPos = screenPos;
+
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(_modalBackdropRect, screenPos, null, out Vector2 startLocal))
+            {
+                _dragPointerOffset = _modalWindowRect.anchoredPosition - startLocal;
+                _isDraggingModal = true;
+            }
+            return;
+        }
+
+        if (!_isDraggingModal)
+        {
+            return;
+        }
+
+        if (!isHeld || releasedThisFrame)
+        {
+            _isDraggingModal = false;
+            return;
+        }
+
+        if (RectTransformUtility.ScreenPointToLocalPointInRectangle(_modalBackdropRect, screenPos, null, out Vector2 curLocal))
+        {
+            Vector2 target = curLocal + _dragPointerOffset;
+            Rect bgRect = _modalBackdropRect.rect;
+            Rect winRect = _modalWindowRect.rect;
+
+            if (bgRect.width > 100f && bgRect.height > 100f && winRect.width > 100f && winRect.height > 100f)
+            {
+                float bgHalfW = bgRect.width * 0.5f;
+                float bgHalfH = bgRect.height * 0.5f;
+                float winHalfW = winRect.width * 0.5f;
+                float winHalfH = winRect.height * 0.5f;
+
+                float maxOffsetX = Mathf.Max(180f, bgHalfW + winHalfW - 280f);
+                float maxY = Mathf.Max(0f, bgHalfH - winHalfH);
+                float minY = -bgHalfH - winHalfH + 72f;
+
+                target.x = Mathf.Clamp(target.x, -maxOffsetX, maxOffsetX);
+                target.y = Mathf.Clamp(target.y, Mathf.Min(minY, maxY), maxY);
+            }
+
+            _modalWindowRect.anchoredPosition = target;
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private static bool TryReadLeftMousePointer(
+        out Vector2 screenPos,
+        out bool pressedThisFrame,
+        out bool isHeld,
+        out bool releasedThisFrame)
+    {
+        screenPos = Vector2.zero;
+        pressedThisFrame = false;
+        isHeld = false;
+        releasedThisFrame = false;
+
+        try
+        {
+            Mouse? mouse = Mouse.current;
+            if (mouse != null)
+            {
+                screenPos = mouse.position.ReadValue();
+                pressedThisFrame = mouse.leftButton.wasPressedThisFrame;
+                isHeld = mouse.leftButton.isPressed;
+                releasedThisFrame = mouse.leftButton.wasReleasedThisFrame;
+                return true;
+            }
+        }
+        catch
+        {
+            // Fall through to UnityInput fallback
+        }
+
+        try
+        {
+            if (UnityInput.Current != null)
+            {
+                Vector3 mp = UnityInput.Current.mousePosition;
+                screenPos = new Vector2(mp.x, mp.y);
+                pressedThisFrame = UnityInput.Current.GetMouseButtonDown(0);
+                isHeld = UnityInput.Current.GetMouseButton(0);
+                releasedThisFrame = false;
+                return true;
+            }
+        }
+        catch
+        {
+            // No pointer available
+        }
+
+        return false;
+    }
+
+    [HideFromIl2Cpp]
+    private static string? ResolveCfgPathForAutoFix(
+        StandaloneAutoFix fix,
+        StandaloneConflictRecord conflict,
+        InGameStateStore store)
+    {
+        List<(string FilePath, string FriendlyTitle)> available = store.ListAvailableCfgFiles();
+        if (!string.IsNullOrWhiteSpace(fix.File))
+        {
+            string cleanName = Path.GetFileName(fix.File);
+            var directHit = available.FirstOrDefault(x =>
+                Path.GetFileName(x.FilePath).Equals(cleanName, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(directHit.FilePath))
+            {
+                return directHit.FilePath;
+            }
+
+            string diskCandidate = Path.Combine(Paths.ConfigPath, cleanName);
+            if (File.Exists(diskCandidate))
+            {
+                return diskCandidate;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(fix.ModId))
+        {
+            CatalogModEntry? targetMod = store.Catalog.Mods.FirstOrDefault(m => m.Id == fix.ModId);
+            if (targetMod != null)
+            {
+                string? byMod = FindCfgFileForMod(targetMod, store);
+                if (!string.IsNullOrWhiteSpace(byMod))
+                {
+                    return byMod;
+                }
+            }
+        }
+
+        foreach (string affectedId in conflict.AffectedMods)
+        {
+            CatalogModEntry? mod = store.Catalog.Mods.FirstOrDefault(m => m.Id == affectedId);
+            if (mod != null)
+            {
+                string? byAffected = FindCfgFileForMod(mod, store);
+                if (!string.IsNullOrWhiteSpace(byAffected))
+                {
+                    return byAffected;
+                }
+            }
+        }
+
+        return available.FirstOrDefault().FilePath;
+    }
+
+    [HideFromIl2Cpp]
+    private static string? FindCfgFileForMod(CatalogModEntry mod, InGameStateStore store)
+    {
+        List<(string FilePath, string FriendlyTitle)> all = store.ListAvailableCfgFiles();
+        foreach (string c in mod.CfgFiles)
+        {
+            var hit = all.FirstOrDefault(x => Path.GetFileName(x.FilePath).Equals(c, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(hit.FilePath))
+            {
+                return hit.FilePath;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(mod.BepInExGuid))
+        {
+            string target = $"{mod.BepInExGuid}.cfg";
+            var hit = all.FirstOrDefault(x => Path.GetFileName(x.FilePath).Equals(target, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(hit.FilePath))
+            {
+                return hit.FilePath;
+            }
+        }
+        foreach (string pd in mod.PluginDirs)
+        {
+            var hit = all.FirstOrDefault(x => Path.GetFileNameWithoutExtension(x.FilePath).Contains(pd, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(hit.FilePath))
+            {
+                return hit.FilePath;
+            }
+        }
+        return null;
+    }
+
+    [HideFromIl2Cpp]
+    private void OnSaveAndRestartClicked()
+    {
+        bool inGameplay = _openedFromGameplay || !TitleAndEscapeEntryHooks.IsTitleMainMenuActive();
+        if (inGameplay)
+        {
+            OpenConfirmDialog(
+                "确认重启游戏？",
+                "当前正处于游玩存档中，立即重启将丢失尚未保存的对话或当前进度。\n建议选择「仅保存队列（下次启动生效）」，先返回游戏正常保存存档。",
+                "确认立即重启",
+                showQueueOnlyButton: true,
+                onConfirm: () =>
+                {
+                    InGameStateStore.Instance.SaveQueueAndRestartGame(out string msg);
+                    ShowToast(msg);
+                });
+            return;
+        }
+
+        InGameStateStore.Instance.SaveQueueAndRestartGame(out string rMsg);
+        ShowToast(rMsg);
+    }
+
+    [HideFromIl2Cpp]
+    private void ShowToast(string message, bool isWarning = false)
+    {
+        if (_toastBannerGo == null || _toastBannerText == null)
+        {
+            return;
+        }
+
+        if (_toastBorderImg != null && _toastFillImg != null)
+        {
+            _toastBorderImg.color = isWarning ? InkGoldTheme.AmberBorder : InkGoldTheme.JadeBorder;
+            _toastFillImg.color = isWarning ? InkGoldTheme.AmberFill : InkGoldTheme.JadeFill;
+        }
+        _toastBannerText.color = isWarning ? InkGoldTheme.AmberText : InkGoldTheme.JadeText;
+        _toastBannerText.text = SteamWorkshopService.SanitizeForInGameFont(message);
+        _toastBannerGo.SetActive(true);
+        _toastExpireUnscaledTime = Time.unscaledTime + 4.5f;
+    }
+
+    [HideFromIl2Cpp]
+    private void UpdateToastExpiration()
+    {
+        if (_toastBannerGo != null && _toastBannerGo.activeSelf && Time.unscaledTime >= _toastExpireUnscaledTime)
+        {
+            _toastBannerGo.SetActive(false);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void UpdateL2FallbackPillVisibility()
+    {
+        if (_l2PillGo == null || _l2PillGo.WasCollected)
+        {
+            return;
+        }
+
+        bool shouldShow = !_isModalOpen &&
+                          (Plugin.EnableTitleButton == null || Plugin.EnableTitleButton.Value) &&
+                          TitleAndEscapeEntryHooks.IsTitleMainMenuActive() &&
+                          !TitleAndEscapeEntryHooks.IsL1ButtonAlive();
+
+        if (_l2PillGo.activeSelf != shouldShow)
+        {
+            _l2PillGo.SetActive(shouldShow);
+        }
+
+        if (shouldShow && _l2PillLabel != null)
+        {
+            string hk = Plugin.ToggleHotkey?.Value.ToString() ?? "F9";
+            string dirtyTag = InGameStateStore.Instance.HasPendingRestartChanges ? " · 待重启" : "";
+            _l2PillLabel.text = $"凡尘模组盒子 · {hk}{dirtyTag}";
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private bool CheckToggleHotkeyPressed()
+    {
+        if (Time.frameCount == _lastToggleFrame)
+        {
+            return false;
+        }
+
+        KeyboardShortcut shortcut = Plugin.ToggleHotkey?.Value ?? new KeyboardShortcut(KeyCode.F9);
+        if (shortcut.MainKey == KeyCode.None)
+        {
+            return false;
+        }
+
+        bool triggered = false;
+        try
+        {
+            if (shortcut.IsDown())
+            {
+                triggered = true;
+            }
+        }
+        catch
+        {
+            // Fall through to New Input System check
+        }
+
+        if (!triggered && !shortcut.Modifiers.Any())
+        {
+            triggered = IsKeyCodePressedThisFrameNewInput(shortcut.MainKey);
+        }
+
+        if (triggered)
+        {
+            _lastToggleFrame = Time.frameCount;
+            return true;
+        }
+
+        return false;
+    }
+
+    [HideFromIl2Cpp]
+    private static bool CheckEscapePressed()
+    {
+        try
+        {
+            if (Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Fallback to UnityInput
+        }
+
+        try
+        {
+            return UnityInput.Current != null && UnityInput.Current.GetKeyDown(KeyCode.Escape);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void PollHotkeyCapture()
+    {
+        if (_capturingHotkeyEntry == null)
+        {
+            return;
+        }
+
+        if (CheckEscapePressed())
+        {
+            _capturingHotkeyEntry = null;
+            RefreshEntireModalView();
+            return;
+        }
+
+        KeyCode[] candidateKeys =
+        {
+            KeyCode.F1, KeyCode.F2, KeyCode.F3, KeyCode.F4,
+            KeyCode.F5, KeyCode.F6, KeyCode.F7, KeyCode.F8,
+            KeyCode.F9, KeyCode.F10, KeyCode.F11, KeyCode.F12,
+            KeyCode.Insert, KeyCode.Delete, KeyCode.Home, KeyCode.End,
+            KeyCode.PageUp, KeyCode.PageDown, KeyCode.BackQuote,
+        };
+
+        foreach (KeyCode kc in candidateKeys)
+        {
+            bool down = false;
+            try
+            {
+                down = (UnityInput.Current != null && UnityInput.Current.GetKeyDown(kc)) ||
+                       IsKeyCodePressedThisFrameNewInput(kc);
+            }
+            catch
+            {
+                // Ignore key check failure
+            }
+
+            if (down)
+            {
+                _capturingHotkeyEntry.Value = kc.ToString();
+                _capturingHotkeyEntry = null;
+                _lastToggleFrame = Time.frameCount;
+                RefreshEntireModalView();
+                return;
+            }
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private static bool IsKeyCodePressedThisFrameNewInput(KeyCode kc)
+    {
+        Keyboard? kb = Keyboard.current;
+        if (kb == null)
+        {
+            return false;
+        }
+
+        return kc switch
+        {
+            KeyCode.F1 => kb.f1Key.wasPressedThisFrame,
+            KeyCode.F2 => kb.f2Key.wasPressedThisFrame,
+            KeyCode.F3 => kb.f3Key.wasPressedThisFrame,
+            KeyCode.F4 => kb.f4Key.wasPressedThisFrame,
+            KeyCode.F5 => kb.f5Key.wasPressedThisFrame,
+            KeyCode.F6 => kb.f6Key.wasPressedThisFrame,
+            KeyCode.F7 => kb.f7Key.wasPressedThisFrame,
+            KeyCode.F8 => kb.f8Key.wasPressedThisFrame,
+            KeyCode.F9 => kb.f9Key.wasPressedThisFrame,
+            KeyCode.F10 => kb.f10Key.wasPressedThisFrame,
+            KeyCode.F11 => kb.f11Key.wasPressedThisFrame,
+            KeyCode.F12 => kb.f12Key.wasPressedThisFrame,
+            KeyCode.Insert => kb.insertKey.wasPressedThisFrame,
+            KeyCode.Delete => kb.deleteKey.wasPressedThisFrame,
+            KeyCode.Home => kb.homeKey.wasPressedThisFrame,
+            KeyCode.End => kb.endKey.wasPressedThisFrame,
+            KeyCode.PageUp => kb.pageUpKey.wasPressedThisFrame,
+            KeyCode.PageDown => kb.pageDownKey.wasPressedThisFrame,
+            KeyCode.BackQuote => kb.backquoteKey.wasPressedThisFrame,
+            _ => false,
+        };
+    }
+}
