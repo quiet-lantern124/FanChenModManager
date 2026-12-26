@@ -25,6 +25,7 @@ public static class WorkshopSelfAutoUpdater
 {
     public const string SelfMarkerFileName = "fanchen_manager_self.json";
     public const string InstalledVersionFileName = "installed_self_version.txt";
+    public const string PendingPatcherUpgradeFileName = "pending_patcher_upgrade.txt";
     public const string DefaultInitialSelfVersion = "1.0.0";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -54,6 +55,76 @@ public static class WorkshopSelfAutoUpdater
     public static string GetInstalledSelfVersionFilePath(string gameDir)
     {
         return Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager", InstalledVersionFileName);
+    }
+
+    public static string GetPendingPatcherUpgradeFilePath(string gameDir)
+    {
+        return Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager", PendingPatcherUpgradeFileName);
+    }
+
+    public static string ReadPendingPatcherUpgradeVersion(string? gameDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir))
+        {
+            return "";
+        }
+        try
+        {
+            string path = GetPendingPatcherUpgradeFilePath(gameDir!);
+            if (!File.Exists(path))
+            {
+                return "";
+            }
+            return StandaloneJsonHelper.DecodeTextBytes(File.ReadAllBytes(path)).Trim();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    public static void WritePendingPatcherUpgradeVersion(string? gameDir, string version)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || string.IsNullOrWhiteSpace(version))
+        {
+            return;
+        }
+        try
+        {
+            string path = GetPendingPatcherUpgradeFilePath(gameDir!);
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, version.Trim() + "\n", Utf8NoBom);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            // Never fail caller due to pending patcher marker write
+        }
+    }
+
+    public static void ClearPendingPatcherUpgradeVersion(string? gameDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir))
+        {
+            return;
+        }
+        try
+        {
+            string path = GetPendingPatcherUpgradeFilePath(gameDir!);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best effort cleanup
+        }
     }
 
     public static string ReadInstalledSelfVersion(string? gameDir)
@@ -236,16 +307,6 @@ public static class WorkshopSelfAutoUpdater
             result.PreviousVersion = installedVersion;
             result.SourceDirectory = bestPkgDir;
 
-            int cmp = string.IsNullOrWhiteSpace(installedVersion)
-                ? 1
-                : CompareVersions(bestVersion, installedVersion);
-
-            if (cmp < 0)
-            {
-                result.Message = $"Installed version '{installedVersion}' is newer than Workshop version '{bestVersion}'.";
-                return result;
-            }
-
             string srcInGame = Path.Combine(bestPrebuiltDir!, "plugins", "FanChenModManager.InGame", "FanChenModManager.InGame.dll");
             string srcPatcher = Path.Combine(bestPrebuiltDir!, "patchers", "FanChenModManager.Patcher", "FanChenModManager.Patcher.dll");
             string srcHelperDir = Path.Combine(bestPrebuiltDir!, "helper");
@@ -256,16 +317,49 @@ public static class WorkshopSelfAutoUpdater
             string dstHelperDir = Path.Combine(gameDir!, "BepInEx", "cache", "FanChenRestartHelper");
             string dstRules = Path.Combine(gameDir!, "BepInEx", "cache", "FanChenModManager", "rules.json");
 
+            int cmp;
+            if (string.IsNullOrWhiteSpace(installedVersion))
+            {
+                cmp = File.Exists(dstInGame)
+                    ? CompareVersions(bestVersion, DefaultInitialSelfVersion)
+                    : 1;
+            }
+            else
+            {
+                cmp = CompareVersions(bestVersion, installedVersion);
+            }
+
+            if (cmp < 0)
+            {
+                result.Message = $"Installed version '{installedVersion}' is newer than Workshop version '{bestVersion}'.";
+                return result;
+            }
+
+            string pendingPatcherVer = ReadPendingPatcherUpgradeVersion(gameDir);
+            bool pendingPatcherMatches = !string.IsNullOrWhiteSpace(pendingPatcherVer) &&
+                                         CompareVersions(pendingPatcherVer, bestVersion) == 0;
+
             if (cmp == 0)
             {
-                bool anyHashDiff =
-                    (File.Exists(srcInGame) && !FilesEqualBySizeAndSha256(srcInGame, dstInGame)) ||
-                    (File.Exists(srcRules) && !FilesEqualBySizeAndSha256(srcRules, dstRules)) ||
-                    (!isInProcessPreloader && File.Exists(srcPatcher) && !FilesEqualBySizeAndSha256(srcPatcher, dstPatcher)) ||
-                    HasHelperHashDiff(srcHelperDir, dstHelperDir);
+                bool patcherNeedsSync =
+                    !isInProcessPreloader &&
+                    File.Exists(srcPatcher) &&
+                    (pendingPatcherMatches
+                        ? !FilesEqualBySizeAndSha256(srcPatcher, dstPatcher)
+                        : ShouldUpdateFileForSameVersion(srcPatcher, dstPatcher));
 
-                if (!anyHashDiff)
+                bool anyEligibleUpdate =
+                    ShouldUpdateFileForSameVersion(srcInGame, dstInGame) ||
+                    ShouldUpdateFileForSameVersion(srcRules, dstRules) ||
+                    patcherNeedsSync ||
+                    HasEligibleHelperUpdateForSameVersion(srcHelperDir, dstHelperDir);
+
+                if (!anyEligibleUpdate)
                 {
+                    if (!isInProcessPreloader && pendingPatcherMatches)
+                    {
+                        ClearPendingPatcherUpgradeVersion(gameDir);
+                    }
                     result.NewVersion = bestVersion;
                     result.Message = $"Already up to date at version {bestVersion}.";
                     return result;
@@ -273,13 +367,13 @@ public static class WorkshopSelfAutoUpdater
             }
 
             // 1. Update FanChenModManager.InGame.dll (100% unlocked during Preloader before Chainloader runs!)
-            if (File.Exists(srcInGame))
+            bool shouldUpdateInGame = cmp > 0
+                ? (File.Exists(srcInGame) && !FilesEqualBySizeAndSha256(srcInGame, dstInGame))
+                : ShouldUpdateFileForSameVersion(srcInGame, dstInGame);
+            if (shouldUpdateInGame && TryCopyFileSafely(srcInGame, dstInGame, logWarn))
             {
-                if (TryCopyFileSafely(srcInGame, dstInGame, logWarn))
-                {
-                    result.UpdatedFiles.Add("FanChenModManager.InGame.dll");
-                    RemoveDisabledTwinsSafely(dstInGame);
-                }
+                result.UpdatedFiles.Add("FanChenModManager.InGame.dll");
+                RemoveDisabledTwinsSafely(dstInGame);
             }
 
             // 2. Update FanChenRestartHelper.* in BepInEx/cache/FanChenRestartHelper/
@@ -296,7 +390,10 @@ public static class WorkshopSelfAutoUpdater
                             continue;
                         }
                         string dstItem = Path.Combine(dstHelperDir, fname);
-                        if (!FilesEqualBySizeAndSha256(item, dstItem) && TryCopyFileSafely(item, dstItem, logWarn))
+                        bool shouldUpdateItem = cmp > 0
+                            ? !FilesEqualBySizeAndSha256(item, dstItem)
+                            : ShouldUpdateFileForSameVersion(item, dstItem);
+                        if (shouldUpdateItem && TryCopyFileSafely(item, dstItem, logWarn))
                         {
                             result.UpdatedFiles.Add($"helper/{fname}");
                         }
@@ -309,20 +406,40 @@ public static class WorkshopSelfAutoUpdater
             }
 
             // 3. Update cached rules.json in BepInEx/cache/FanChenModManager/rules.json
-            if (File.Exists(srcRules))
+            bool shouldUpdateRules = cmp > 0
+                ? (File.Exists(srcRules) && !FilesEqualBySizeAndSha256(srcRules, dstRules))
+                : ShouldUpdateFileForSameVersion(srcRules, dstRules);
+            if (shouldUpdateRules && TryCopyFileSafely(srcRules, dstRules, logWarn))
             {
-                if (!FilesEqualBySizeAndSha256(srcRules, dstRules) && TryCopyFileSafely(srcRules, dstRules, logWarn))
-                {
-                    result.UpdatedFiles.Add("rules.json");
-                }
+                result.UpdatedFiles.Add("rules.json");
             }
 
-            // 4. Update FanChenModManager.Patcher.dll when out-of-process (not locked by Preloader itself)
-            if (!isInProcessPreloader && File.Exists(srcPatcher))
+            // 4. Update FanChenModManager.Patcher.dll when out-of-process (not locked by Preloader itself),
+            //    or record pending_patcher_upgrade.txt during in-process Preloader version upgrades.
+            if (isInProcessPreloader)
             {
-                if (!FilesEqualBySizeAndSha256(srcPatcher, dstPatcher) && TryCopyFileSafely(srcPatcher, dstPatcher, logWarn))
+                if (cmp > 0)
                 {
-                    result.UpdatedFiles.Add("FanChenModManager.Patcher.dll");
+                    WritePendingPatcherUpgradeVersion(gameDir, bestVersion);
+                }
+            }
+            else if (File.Exists(srcPatcher))
+            {
+                bool shouldUpdatePatcher = (cmp > 0 || pendingPatcherMatches)
+                    ? !FilesEqualBySizeAndSha256(srcPatcher, dstPatcher)
+                    : ShouldUpdateFileForSameVersion(srcPatcher, dstPatcher);
+
+                if (shouldUpdatePatcher)
+                {
+                    if (TryCopyFileSafely(srcPatcher, dstPatcher, logWarn))
+                    {
+                        result.UpdatedFiles.Add("FanChenModManager.Patcher.dll");
+                        ClearPendingPatcherUpgradeVersion(gameDir);
+                    }
+                }
+                else if (cmp > 0 || pendingPatcherMatches)
+                {
+                    ClearPendingPatcherUpgradeVersion(gameDir);
                 }
             }
 
@@ -422,15 +539,37 @@ public static class WorkshopSelfAutoUpdater
         return null;
     }
 
-    private static bool HasHelperHashDiff(string srcHelperDir, string dstHelperDir)
+    private static bool ShouldUpdateFileForSameVersion(string srcPath, string dstPath)
+    {
+        if (!File.Exists(srcPath))
+        {
+            return false;
+        }
+        if (!File.Exists(dstPath))
+        {
+            return true;
+        }
+        try
+        {
+            DateTime srcMtime = File.GetLastWriteTimeUtc(srcPath);
+            DateTime dstMtime = File.GetLastWriteTimeUtc(dstPath);
+            if (srcMtime <= dstMtime.AddSeconds(2))
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return !FilesEqualBySizeAndSha256(srcPath, dstPath);
+    }
+
+    private static bool HasEligibleHelperUpdateForSameVersion(string srcHelperDir, string dstHelperDir)
     {
         if (!Directory.Exists(srcHelperDir))
         {
             return false;
-        }
-        if (!Directory.Exists(dstHelperDir))
-        {
-            return true;
         }
         try
         {
@@ -442,7 +581,7 @@ public static class WorkshopSelfAutoUpdater
                     continue;
                 }
                 string dstFile = Path.Combine(dstHelperDir, fname);
-                if (!FilesEqualBySizeAndSha256(srcFile, dstFile))
+                if (ShouldUpdateFileForSameVersion(srcFile, dstFile))
                 {
                     return true;
                 }

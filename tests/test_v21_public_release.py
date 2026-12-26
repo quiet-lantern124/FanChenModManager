@@ -1212,24 +1212,72 @@ Assert(!mods.Any(m => m.Id.Contains("fanchen_self", StringComparison.OrdinalIgno
 Assert(!mods.Any(m => m.Name.Contains("DECOY", StringComparison.OrdinalIgnoreCase)), "C# scanner read decoy mod.json inside self package!");
 Assert(mods.Any(m => m.Id == "3837637669"), "C# scanner missed real Workshop mod 3837637669!");
 
-// B. Preloader boot (PendingOpsApplier.ApplyIfPending with NO pending_ops.json) upgrades InGame.dll, helper, & rules.json
+string selfMarker = Path.Combine(workshopDir, "3899999999", "fanchen_manager_self.json");
+string origMarker = File.ReadAllText(selfMarker);
+string srcInGamePath = Path.Combine(workshopDir, "3899999999", "fanchen_mm", "prebuilt", "plugins", "FanChenModManager.InGame", "FanChenModManager.InGame.dll");
+string dstInGamePath = Path.Combine(gameDir, "BepInEx", "plugins", "FanChenModManager.InGame", "FanChenModManager.InGame.dll");
+string dstPatcherPath = Path.Combine(gameDir, "BepInEx", "patchers", "FanChenModManager.Patcher", "FanChenModManager.Patcher.dll");
+string pendingPatcherPath = Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager", "pending_patcher_upgrade.txt");
+byte[] origV110InGame = File.ReadAllBytes(srcInGamePath);
+
+// A1. #150 Regression: same-version (1.0.0) STALE older Workshop copy must NEVER roll back a newer local 1.0.0 InGame.dll!
+try
+{
+    DateTime nowUtc = DateTime.UtcNow;
+    File.WriteAllText(selfMarker, "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"1.0.0\"}");
+    byte[] freshLocalBytes = System.Text.Encoding.UTF8.GetBytes("MZ-FRESH-LOCAL-GITHUB-1_0_0-INGAME");
+    byte[] staleWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-STALE-OLD-WORKSHOP-1_0_0-INGAME");
+    File.WriteAllBytes(dstInGamePath, freshLocalBytes);
+    File.WriteAllBytes(srcInGamePath, staleWsBytes);
+    File.SetLastWriteTimeUtc(dstInGamePath, nowUtc);
+    File.SetLastWriteTimeUtc(srcInGamePath, nowUtc.AddHours(-2));
+    // Also backdate workshop helper/rules so stale 1.0.0 doesn't touch anything
+    foreach (string f in Directory.GetFiles(Path.Combine(workshopDir, "3899999999"), "*", SearchOption.AllDirectories))
+    {
+        File.SetLastWriteTimeUtc(f, nowUtc.AddHours(-2));
+    }
+
+    var staleBootRes = PendingOpsApplier.ApplyIfPending(gameDir);
+    Assert(staleBootRes.Ok, "PendingOpsApplier failed during stale 1.0.0 check");
+    Assert(File.ReadAllBytes(dstInGamePath).SequenceEqual(freshLocalBytes),
+        "REGRESSION #150: Stale older 1.0.0 Workshop package rolled back newer local 1.0.0 InGame.dll!");
+
+    // A2. Same-version (1.0.0) strictly NEWER (+60s) Workshop hotfix DOES update InGame.dll
+    byte[] hotfixWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-HOTFIX-NEWER-WORKSHOP-1_0_0-INGAME");
+    File.WriteAllBytes(srcInGamePath, hotfixWsBytes);
+    File.SetLastWriteTimeUtc(srcInGamePath, nowUtc.AddSeconds(60));
+    var hotfixBootRes = PendingOpsApplier.ApplyIfPending(gameDir);
+    Assert(hotfixBootRes.Ok, "PendingOpsApplier failed during newer 1.0.0 hotfix check");
+    Assert(File.ReadAllBytes(dstInGamePath).SequenceEqual(hotfixWsBytes),
+        "Newer (+60s) 1.0.0 Workshop hotfix failed to update InGame.dll!");
+}
+finally
+{
+    File.WriteAllText(selfMarker, origMarker);
+    File.WriteAllBytes(srcInGamePath, origV110InGame);
+}
+
+// B. Preloader boot (PendingOpsApplier.ApplyIfPending with NO pending_ops.json) upgrades 1.0.0 -> 1.1.0 & writes pending_patcher_upgrade.txt
 var bootRes = PendingOpsApplier.ApplyIfPending(gameDir);
 Assert(bootRes.Ok, "PendingOpsApplier.ApplyIfPending failed");
 Assert(WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir) == "1.1.0",
     "Expected installed_self_version.txt == 1.1.0, got: " + WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir));
+Assert(File.Exists(pendingPatcherPath) && File.ReadAllText(pendingPatcherPath).Trim() == "1.1.0",
+    "Expected pending_patcher_upgrade.txt == 1.1.0 after in-process Preloader upgrade");
 
-// C. Out-of-process TryAutoUpdateFromWorkshop(isInProcessPreloader: false) also syncs Patcher.dll on SHA256 diff at 1.1.0
+// C. Out-of-process TryAutoUpdateFromWorkshop(isInProcessPreloader: false) syncs Patcher.dll via pending_patcher_upgrade.txt
+// even when dstPatcher has a newer mtime, and removes pending_patcher_upgrade.txt once synced!
+File.SetLastWriteTimeUtc(dstPatcherPath, DateTime.UtcNow.AddMinutes(5));
 var oopRes = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: false);
 Assert(oopRes.Checked && oopRes.Updated, "Expected out-of-process Patcher.dll sync to report Updated=true: " + oopRes.Message);
 Assert(oopRes.UpdatedFiles.Contains("FanChenModManager.Patcher.dll"), "Expected Patcher.dll in UpdatedFiles");
+Assert(!File.Exists(pendingPatcherPath), "pending_patcher_upgrade.txt must be deleted after Patcher.dll catches up");
 
 // D. Second call when all hashes match is a clean no-op
 var noopRes = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: false);
 Assert(noopRes.Checked && !noopRes.Updated, "Expected idempotent no-op when already at 1.1.0 with identical SHA256");
 
 // E. Downgrade protection: older Workshop version 0.9.0 must NEVER overwrite installed 1.1.0
-string selfMarker = Path.Combine(workshopDir, "3899999999", "fanchen_manager_self.json");
-string origMarker = File.ReadAllText(selfMarker);
 try
 {
     File.WriteAllText(selfMarker, "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"0.9.0\"}");
