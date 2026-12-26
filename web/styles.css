@@ -2047,6 +2047,36 @@ code {
   background: #FEFCE8;
 }
 
+.cfg-entry-row.is-focused {
+  background: var(--amber-soft);
+  box-shadow: inset 3px 0 0 #D97706;
+}
+
+.cfg-focus-banner {
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-focus-banner-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--amber-text);
+  line-height: 1.45;
+}
+
+.cfg-focus-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 .cfg-entry-head {
   display: flex;
   align-items: center;

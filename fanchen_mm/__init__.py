@@ -1,8 +1,8 @@
-"""凡尘模组盒子 (FanChenModManager) v2.1 — Core Engine & Steam Workshop Package."""
+"""凡尘模组盒子 (FanChenModManager) v1.0.0 — Core Engine & Steam Workshop Package."""
 
 from __future__ import annotations
 
-__version__ = "2.1.0"
+__version__ = "1.0.0"
 
 from .backups import create_backup, delete_backup, list_backups, restore_backup
 from .config_editor import (

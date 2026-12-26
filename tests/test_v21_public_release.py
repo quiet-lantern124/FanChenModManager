@@ -171,7 +171,7 @@ class TestV21FirstPublicRelease(unittest.TestCase):
     # 1. 4th Mod Archetype `bepinex_payload` (`3837637669` 言灵) Across Python & Pure C#
     # ------------------------------------------------------------------
     def test_python_and_csharp_bepinex_payload_3837637669_end_to_end(self) -> None:
-        self.assertEqual(fanchen_mm.__version__, "2.1.0")
+        self.assertEqual(fanchen_mm.__version__, "1.0.0")
         helper_dll = PREBUILT_DIR / "helper" / "FanChenRestartHelper.dll"
 
         # Part A: Python scanner, Payload/Framework donor extraction, clean deploy, config preservation, & zip import
@@ -1292,6 +1292,209 @@ Console.WriteLine("WORKSHOP_SELF_SKIP_AND_AUTOUPDATE_CSHARP_OK");
                 load_state(paths),
             )
             self.assertFalse(dirty_after["is_dirty"], f"Unexpected dirty state after v1.1.0 sync: {dirty_after}")
+
+    # ------------------------------------------------------------------
+    # 8. Unified v1.0.0 Branding & Smart Hotkey `.cfg` Focus/Pinning Across Python, C#, & Web (#141)
+    # ------------------------------------------------------------------
+    def test_v100_unified_version_and_hotkey_conflict_cfg_pinning_python_csharp_ui(self) -> None:
+        from fanchen_mm.server import APP_VERSION
+
+        # 8a. Unified 1.0.0 / v1.0.0 version strings across Python, C# .csproj, Plugin.cs, ModManagerModalHost.cs, Web, & README
+        self.assertEqual(fanchen_mm.__version__, "1.0.0")
+        self.assertEqual(APP_VERSION, "1.0.0")
+
+        plugin_cs = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Plugin.cs").read_text(encoding="utf-8")
+        self.assertIn('PluginVersion = "1.0.0"', plugin_cs)
+
+        modal_cs = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "UI" / "ModManagerModalHost.cs").read_text(encoding="utf-8")
+        self.assertIn('"凡尘模组盒子 v1.0.0"', modal_cs)
+        self.assertNotIn("凡尘模组盒子 v2.0", modal_cs)
+        self.assertNotIn("v2.0.0", modal_cs)
+
+        for csproj_rel in (
+            "FanChenModManager.InGame/FanChenModManager.InGame.csproj",
+            "FanChenModManager.Patcher/FanChenModManager.Patcher.csproj",
+            "FanChenRestartHelper/FanChenRestartHelper.csproj",
+        ):
+            csproj_txt = (INGAME_SRC_DIR / csproj_rel).read_text(encoding="utf-8")
+            self.assertIn("<Version>1.0.0</Version>", csproj_txt, f"{csproj_rel} must declare <Version>1.0.0</Version>")
+
+        index_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("v1.0.0", index_html)
+        self.assertNotIn("v2.0.0", index_html)
+        self.assertNotIn("v2.1.0", index_html)
+
+        readme_md = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("v1.0.0", readme_md.splitlines()[0])
+        self.assertNotIn("v2.0", readme_md)
+        self.assertNotIn("2.0.0", readme_md)
+        self.assertNotIn("2.1.0", readme_md)
+
+        # 8b. Verify In-Game ModManagerModalHost.cs & Desktop web/app.js ScrollRect top-reset + Smart Hotkey Pinning buttons
+        for token in (
+            "_cfgFocusSection",
+            "_cfgFocusKey",
+            "_cfgFocusHotkey",
+            "FindFocusedCfgEntry",
+            "verticalNormalizedPosition = 1f",
+            "改为 F10",
+            "改为 F11",
+            "设为 None 禁用",
+            "显示全部参数",
+        ):
+            self.assertIn(token, modal_cs, f"ModManagerModalHost.cs missing #141 hotkey pinning / top-reset token: {token}")
+
+        web_js = (PROJECT_ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        for token in ("findFocusedCfgEntry", "cfg_section", "cfg_key", "改为 F10", "改为 F11", "设为 None 禁用", "显示全部参数"):
+            self.assertIn(token, web_js, f"web/app.js missing #141 desktop hotkey pinning token: {token}")
+
+        # 8c. End-to-End Runtime Verification: Python conflicts.py & C# StandaloneConflictEngine pinpoint
+        # `org.a1indextts.mod.cfg` `[SpeechInput] -> ToggleHotkey = F8`, and auto-clear after rebinding to `F10` / `None`
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_hotkey_pin_") as tmp_str:
+            _populate_yanling_payload_mod(ws.workshop_dir, "3837637669")
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+
+            # Create a realistic long org.a1indextts.mod.cfg with [SpeechInput] ToggleHotkey = F8 near top
+            # and [VoiceCompletion] at bottom (mirroring the real 65-setting mod config!)
+            cfg_path = ws.game_dir / "BepInEx" / "config" / "org.a1indextts.mod.cfg"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            long_cfg_lines = [
+                "[SpeechInput]",
+                "Enabled = false",
+                "## 语音输入开关热键",
+                "ToggleHotkey = F8",
+                "",
+                "[VoiceCompletion]",
+            ] + [f"Option{i:02d} = value_{i}" for i in range(60)] + ["JsonObject = {}", "Thinking = false", ""]
+            cfg_path.write_text("\n".join(long_cfg_lines), encoding="utf-8")
+
+            state = load_state(paths)
+            state["enabled_mods"]["3817030666"] = True
+            state["enabled_mods"]["3837637669"] = True
+            save_state(paths, state)
+
+            rules = load_rules(paths=paths)
+            mods = scan_all_mods(paths, state=state, rules=rules)
+            py_conflicts = [c.to_dict() for c in analyze_conflicts(mods, paths, rules)]
+            py_hk = next((c for c in py_conflicts if c.get("id") == "hotkey:F8"), None)
+            self.assertIsNotNone(py_hk, f"Python conflicts.py missed hotkey:F8 conflict: {py_conflicts}")
+            assert py_hk is not None
+            py_fix = py_hk.get("auto_fix") or {}
+            py_params = py_fix.get("params") or {}
+            self.assertEqual(py_fix.get("kind"), "open_cfg_hotkey")
+            self.assertEqual(py_params.get("cfg_file"), "org.a1indextts.mod.cfg")
+            self.assertEqual(py_params.get("cfg_section"), "SpeechInput")
+            self.assertEqual(py_params.get("cfg_key"), "ToggleHotkey")
+            self.assertEqual(py_params.get("hotkey"), "F8")
+            self.assertIn("[SpeechInput]", py_hk.get("description", ""))
+            self.assertIn("ToggleHotkey", py_hk.get("description", ""))
+
+            # C# StandaloneConflictEngine runtime verification via x64 .NET 6 harness
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "HotkeyPinHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            program_cs = r"""using System;
+using System.IO;
+using System.Linq;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("HOTKEY_PIN_HARNESS ASSERT FAILED: " + msg);
+}
+
+string gameDir = args[0];
+string workshopDir = args[1];
+string appDataDir = args[2];
+string dataDir = args[3];
+
+var sp = StandalonePaths.FromGameRoot(gameDir, appDataDir, workshopDir, null, dataDir);
+var mods = StandaloneModScanner.ScanAllMods(sp);
+var conflicts = StandaloneConflictEngine.AnalyzeConflicts(mods, sp);
+var hk = conflicts.FirstOrDefault(c => c.Id == "hotkey:F8");
+Assert(hk != null, "C# StandaloneConflictEngine missed hotkey:F8");
+Assert(hk!.AutoFix != null && hk.AutoFix.Kind == "open_cfg_hotkey", "Expected open_cfg_hotkey AutoFix");
+Assert(string.Equals(hk.AutoFix!.CfgFile, "org.a1indextts.mod.cfg", StringComparison.OrdinalIgnoreCase),
+    "Expected CfgFile org.a1indextts.mod.cfg, got: " + hk.AutoFix.CfgFile);
+Assert(hk.AutoFix.CfgSection == "SpeechInput", "Expected CfgSection SpeechInput, got: " + hk.AutoFix.CfgSection);
+Assert(hk.AutoFix.CfgKey == "ToggleHotkey", "Expected CfgKey ToggleHotkey, got: " + hk.AutoFix.CfgKey);
+Assert(hk.AutoFix.Hotkey == "F8", "Expected Hotkey F8, got: " + hk.AutoFix.Hotkey);
+Assert(hk.AutoFix.Params != null && hk.AutoFix.Params["cfg_key"] == "ToggleHotkey", "Params missing cfg_key");
+Assert(hk.Description.Contains("[SpeechInput]") && hk.Description.Contains("ToggleHotkey"),
+    "Description must name [SpeechInput] & ToggleHotkey: " + hk.Description);
+
+// Rebind ToggleHotkey = F10 -> conflict MUST clear automatically!
+string cfgFile = Path.Combine(gameDir, "BepInEx", "config", "org.a1indextts.mod.cfg");
+string origCfg = File.ReadAllText(cfgFile);
+File.WriteAllText(cfgFile, origCfg.Replace("ToggleHotkey = F8", "ToggleHotkey = F10"));
+var afterF10 = StandaloneConflictEngine.AnalyzeConflicts(StandaloneModScanner.ScanAllMods(sp), sp);
+Assert(!afterF10.Any(c => c.Id == "hotkey:F8"), "hotkey:F8 should clear after rebinding ToggleHotkey = F10");
+
+// Rebind ToggleHotkey = None -> conflict MUST also stay cleared!
+File.WriteAllText(cfgFile, origCfg.Replace("ToggleHotkey = F8", "ToggleHotkey = None"));
+var afterNone = StandaloneConflictEngine.AnalyzeConflicts(StandaloneModScanner.ScanAllMods(sp), sp);
+Assert(!afterNone.Any(c => c.Id == "hotkey:F8"), "hotkey:F8 should clear after setting ToggleHotkey = None");
+
+Console.WriteLine("CSHARP_HOTKEY_CFG_PIN_AND_CLEAR_OK");
+"""
+            (tmp_dir / "Program.cs").write_text(program_cs, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "HotkeyPinHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(ws.game_dir),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"C# HotkeyPinHarness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("CSHARP_HOTKEY_CFG_PIN_AND_CLEAR_OK", proc.stdout)
+
+            # Verify Python conflicts.py ALSO clears hotkey:F8 now that ToggleHotkey = None!
+            py_after_none = [c.to_dict() for c in analyze_conflicts(scan_all_mods(paths, state=state, rules=rules), paths, rules)]
+            self.assertFalse(
+                any(c.get("id") == "hotkey:F8" for c in py_after_none),
+                f"Python conflicts.py should clear hotkey:F8 after setting ToggleHotkey = None: {py_after_none}",
+            )
 
 
 if __name__ == "__main__":

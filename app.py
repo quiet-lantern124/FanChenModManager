@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point for 凡尘模组盒子 (FanChenModManager v2.0)."""
+"""Entry point for 凡尘模组盒子 (FanChenModManager v1.0.0)."""
 
 from __future__ import annotations
 

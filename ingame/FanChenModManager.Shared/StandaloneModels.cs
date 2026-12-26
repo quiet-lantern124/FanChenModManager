@@ -549,6 +549,10 @@ public sealed class StandaloneAutoFix
     public string Section { get; set; } = "";
     public string Key { get; set; } = "";
     public string Value { get; set; } = "";
+    public string CfgFile { get; set; } = "";
+    public string CfgSection { get; set; } = "";
+    public string CfgKey { get; set; } = "";
+    public string Hotkey { get; set; } = "";
     public string ModId { get; set; } = "";
     public string KeepModId { get; set; } = "";
     public List<string> DisableModIds { get; set; } = new();
@@ -556,14 +560,31 @@ public sealed class StandaloneAutoFix
     public string TargetSubdir { get; set; } = "";
     public string TrimmedUrl { get; set; } = "";
     public string TargetKey { get; set; } = "";
+    public Dictionary<string, string> Params { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public JsonObject ToJsonObject()
     {
         var p = new JsonObject();
-        if (!string.IsNullOrEmpty(File)) p["file"] = File;
-        if (!string.IsNullOrEmpty(Section)) p["section"] = Section;
-        if (!string.IsNullOrEmpty(Key)) p["key"] = Key;
+        foreach (var kv in Params)
+        {
+            if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+            {
+                p[kv.Key] = kv.Value;
+            }
+        }
+
+        string effFile = !string.IsNullOrEmpty(File) ? File : CfgFile;
+        string effSection = !string.IsNullOrEmpty(Section) ? Section : CfgSection;
+        string effKey = !string.IsNullOrEmpty(Key) ? Key : CfgKey;
+
+        if (!string.IsNullOrEmpty(effFile)) p["file"] = effFile;
+        if (!string.IsNullOrEmpty(CfgFile)) p["cfg_file"] = CfgFile;
+        if (!string.IsNullOrEmpty(effSection)) p["section"] = effSection;
+        if (!string.IsNullOrEmpty(CfgSection)) p["cfg_section"] = CfgSection;
+        if (!string.IsNullOrEmpty(effKey)) p["key"] = effKey;
+        if (!string.IsNullOrEmpty(CfgKey)) p["cfg_key"] = CfgKey;
         if (!string.IsNullOrEmpty(Value)) p["value"] = Value;
+        if (!string.IsNullOrEmpty(Hotkey)) p["hotkey"] = Hotkey;
         if (!string.IsNullOrEmpty(ModId)) p["mod_id"] = ModId;
         if (!string.IsNullOrEmpty(KeepModId)) p["keep_mod_id"] = KeepModId;
         if (DisableModIds.Count > 0) p["disable_mod_ids"] = StandaloneJsonHelper.ToJsonArray(DisableModIds);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -10,6 +11,136 @@ from urllib.parse import urlparse
 from .models import ConflictItem, ModInfo
 from .paths import AppPaths, get_game_status
 from .scanner import CODE_MOD_TYPES, is_shared_contract, load_rules
+
+_HOTKEY_KEY_TOKENS = ("hotkey", "shortcut", "keycode", "togglekey", "menukey", "keybind")
+_HOTKEY_SPLIT_RE = re.compile(r"[\s+,|]+")
+
+
+def _parse_cfg_key_values(cfg_path: Path) -> list[tuple[str, str, str]]:
+    """Return ordered list of (section, key, value) from a BepInEx .cfg file."""
+    entries: list[tuple[str, str, str]] = []
+    if not cfg_path.is_file():
+        return entries
+    current_section = ""
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current_section = line[1:-1].strip()
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                key_s = k.strip()
+                if key_s:
+                    entries.append((current_section, key_s, v.strip()))
+    except OSError:
+        return entries
+    return entries
+
+
+def _collect_mod_cfg_paths(
+    mod: ModInfo,
+    config_dir: Optional[Path],
+    rules: dict[str, Any],
+) -> list[Path]:
+    """Resolve existing on-disk .cfg files belonging to a mod under BepInEx/config/."""
+    if config_dir is None or not config_dir.is_dir():
+        return []
+    found: list[Path] = []
+    seen_low: set[str] = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if p is not None and p.is_file() and p.name.lower() != "bepinex.cfg":
+            low = p.name.lower()
+            if low not in seen_low:
+                seen_low.add(low)
+                found.append(p)
+
+    for cname in mod.cfg_files:
+        _add(_find_cfg_ci(config_dir, str(cname)))
+
+    known_mods = rules.get("known_mods")
+    if mod.rule_id and isinstance(known_mods, dict):
+        entry = known_mods.get(mod.rule_id)
+        if isinstance(entry, dict):
+            for cname in entry.get("cfg_files", []):
+                _add(_find_cfg_ci(config_dir, str(cname)))
+
+    if mod.bepinex_guid:
+        _add(_find_cfg_ci(config_dir, f"{mod.bepinex_guid}.cfg"))
+
+    tokens = [
+        tok.lower()
+        for tok in (*mod.plugin_dirs, *(Path(d).stem for d in mod.dll_files))
+        if tok and len(tok) >= 3
+    ]
+    if tokens:
+        try:
+            for item in sorted(config_dir.glob("*.cfg"), key=lambda p: p.name.lower()):
+                stem_low = item.stem.lower()
+                if any(tok == stem_low or tok in stem_low for tok in tokens):
+                    _add(item)
+        except OSError:
+            pass
+
+    return found
+
+
+def _locate_mod_hotkey_in_cfgs(
+    mod: ModInfo,
+    hotkey: str,
+    config_dir: Optional[Path],
+    rules: dict[str, Any],
+) -> tuple[Optional[tuple[int, str, str, str, str]], bool]:
+    """Scan mod's .cfg files for a conflicting hotkey entry.
+
+    Returns (best_match, rebound_away_from_hotkey) where:
+    - best_match is (rank, cfg_filename, section, key, value) if found (rank 0 best), else None
+    - rebound_away_from_hotkey is True when the mod's .cfg has explicit Hotkey/Shortcut key(s)
+      on disk and NONE of them still match `hotkey` (meaning user already changed/disabled it).
+    """
+    hk_upper = hotkey.strip().upper()
+    cfg_paths = _collect_mod_cfg_paths(mod, config_dir, rules)
+    if not cfg_paths:
+        return None, False
+
+    best_match: Optional[tuple[int, str, str, str, str]] = None
+    saw_any_hotkey_key = False
+    saw_matching_value = False
+
+    for cfg_path in cfg_paths:
+        for section, key, val in _parse_cfg_key_values(cfg_path):
+            key_low = key.lower()
+            val_upper = val.upper()
+            tokens = [t for t in _HOTKEY_SPLIT_RE.split(val_upper) if t]
+            is_hotkey_key = any(tok in key_low for tok in _HOTKEY_KEY_TOKENS)
+            exact_val = val_upper == hk_upper
+            token_val = hk_upper in tokens
+
+            if is_hotkey_key:
+                saw_any_hotkey_key = True
+            if exact_val or token_val:
+                saw_matching_value = True
+
+            rank: Optional[int] = None
+            if is_hotkey_key and exact_val:
+                rank = 0
+            elif is_hotkey_key and token_val:
+                rank = 1
+            elif exact_val:
+                rank = 2
+            elif is_hotkey_key:
+                rank = 3
+
+            if rank is not None:
+                cand = (rank, cfg_path.name, section, key, val)
+                if best_match is None or cand[0] < best_match[0]:
+                    best_match = cand
+
+    rebound_away = saw_any_hotkey_key and (not saw_matching_value)
+    return best_match, rebound_away
 
 
 def _read_bepinex_cfg_value(cfg_path: Path, section: str, key: str) -> Optional[str]:
@@ -330,18 +461,39 @@ def analyze_conflicts(
                     )
                 )
 
-    # 2c. Hotkey collisions
+    # 2c. Hotkey collisions (with exact on-disk .cfg [Section] -> Key lookup)
     hotkey_map: dict[str, list[ModInfo]] = {}
     for mod in enabled_mods:
         for hk in mod.hotkeys:
             norm_hk = str(hk).strip().upper()
-            if norm_hk:
-                hotkey_map.setdefault(norm_hk, []).append(mod)
+            if not norm_hk:
+                continue
+            # If this mod's .cfg on disk explicitly defines Hotkey/Shortcut keys and none still
+            # use `norm_hk` (user already rebound to e.g. F10 or None), skip this default hotkey.
+            _match, rebound_away = _locate_mod_hotkey_in_cfgs(mod, norm_hk, config_dir, resolved_rules)
+            if rebound_away:
+                continue
+            hotkey_map.setdefault(norm_hk, []).append(mod)
 
     for hk, hk_mods in sorted(hotkey_map.items()):
         if len(hk_mods) >= 2:
             mod_names = [m.name for m in hk_mods]
-            cfg_mod = next((m for m in hk_mods if m.cfg_files), hk_mods[0])
+            best_hit: Optional[tuple[int, ModInfo, str, str, str, str]] = None
+            for cand_mod in hk_mods:
+                m_hit, _ = _locate_mod_hotkey_in_cfgs(cand_mod, hk, config_dir, resolved_rules)
+                if m_hit is not None:
+                    rank, cname, csec, ckey, cval = m_hit
+                    if best_hit is None or rank < best_hit[0]:
+                        best_hit = (rank, cand_mod, cname, csec, ckey, cval)
+
+            if best_hit is not None:
+                _, cfg_mod, cfg_file, cfg_section, cfg_key, _cfg_val = best_hit
+            else:
+                cfg_mod = next((m for m in hk_mods if m.cfg_files), hk_mods[0])
+                cfg_file = cfg_mod.cfg_files[0] if cfg_mod.cfg_files else ""
+                cfg_section = ""
+                cfg_key = ""
+
             fix_obj = {
                 "fix_id": f"open_cfg_hotkey:{hk}",
                 "kind": "open_cfg_hotkey",
@@ -349,23 +501,46 @@ def analyze_conflicts(
                 "params": {
                     "mod_id": cfg_mod.id,
                     "mod_name": cfg_mod.name,
-                    "file": cfg_mod.cfg_files[0] if cfg_mod.cfg_files else "",
+                    "file": cfg_file,
+                    "cfg_file": cfg_file,
+                    "cfg_section": cfg_section,
+                    "cfg_key": cfg_key,
                     "hotkey": hk,
                 },
             }
+
+            if cfg_file and cfg_section and cfg_key:
+                desc = (
+                    f"已启用的功能扩展「{'、'.join(mod_names)}」均绑定了快捷键 `{hk}`，"
+                    f"游戏中按键时会同时触发。可在 {cfg_file} 的 [{cfg_section}] -> {cfg_key} 修改为其他按键或设为 None。"
+                )
+                remed = (
+                    f"点击「修改快捷键」将直接定位到 {cfg_file} 的 [{cfg_section}] -> {cfg_key}，"
+                    "一键改为其他空闲按键或设为 None 禁用。"
+                )
+            else:
+                desc = (
+                    f"已启用的功能扩展「{'、'.join(mod_names)}」默认绑定了同一快捷键 `{hk}`，"
+                    "游戏中按键时会同时弹出多个面板。"
+                )
+                remed = f"点击「修改快捷键」在参数配置面板中将其中一个扩展的 `{hk}` 改为其他空闲按键或设为 None。"
+
             conflicts.append(
                 ConflictItem(
                     id=f"hotkey:{hk}",
                     category="rule_conflict",
                     severity="warning",
                     title=f"快捷键冲突：{hk}",
-                    description=(
-                        f"已启用的功能扩展「{'、'.join(mod_names)}」默认绑定了同一快捷键 `{hk}`，"
-                        "游戏中按键时会同时弹出多个面板。"
-                    ),
-                    remediation=f"点击「修改快捷键」在参数配置面板中将其中一个扩展的 `{hk}` 改为其他空闲按键。",
+                    description=desc,
+                    remediation=remed,
                     affected_mods=[m.id for m in hk_mods],
-                    details={"hotkey": hk, "mod_names": mod_names},
+                    details={
+                        "hotkey": hk,
+                        "mod_names": mod_names,
+                        "cfg_file": cfg_file,
+                        "cfg_section": cfg_section,
+                        "cfg_key": cfg_key,
+                    },
                     auto_fix=fix_obj,
                     auto_fixes=[fix_obj],
                 )

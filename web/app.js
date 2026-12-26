@@ -82,6 +82,7 @@
     cfgDraft: {},
     cfgSearch: "",
     cfgHighlightKey: null,
+    cfgFocus: null,
     activeHotkeyCaptureCleanup: null,
 
     // Logs & Preferences
@@ -705,7 +706,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "2.0.0";
+    const ver = st.version || "1.0.0";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // Header Profile Switcher
@@ -1078,17 +1079,37 @@
     }
   }
 
+  function normalizeCfgFocus(focusOrKey) {
+    if (!focusOrKey) return null;
+    if (typeof focusOrKey === "string") {
+      const k = focusOrKey.trim();
+      return k ? { file: "", section: "", key: k, hotkey: k, focusedOnly: true } : null;
+    }
+    if (typeof focusOrKey === "object") {
+      return {
+        file: String(focusOrKey.file || focusOrKey.cfg_file || "").trim(),
+        section: String(focusOrKey.section || focusOrKey.cfg_section || "").trim(),
+        key: String(focusOrKey.key || focusOrKey.cfg_key || "").trim(),
+        hotkey: String(focusOrKey.hotkey || "").trim(),
+        focusedOnly: focusOrKey.focusedOnly !== false,
+      };
+    }
+    return null;
+  }
+
   function closeDrawer() {
     cleanupHotkeyListener();
     state.drawerOpen = false;
     state.drawerModId = null;
     state.drawerStandaloneCfg = null;
+    state.cfgFocus = null;
+    state.cfgHighlightKey = null;
     $("inspector-drawer").classList.add("hidden");
     $("inspector-backdrop").classList.add("hidden");
     renderMods();
   }
 
-  function openModDrawer(modId, preferredTab = "overview", highlightCfgKey = null) {
+  function openModDrawer(modId, preferredTab = "overview", highlightCfgOrFocus = null) {
     const mod = findModByKey(modId);
     if (!mod) return;
 
@@ -1097,7 +1118,8 @@
     state.drawerOpen = true;
     state.drawerModId = mod.id;
     state.drawerStandaloneCfg = null;
-    state.cfgHighlightKey = highlightCfgKey;
+    state.cfgFocus = normalizeCfgFocus(highlightCfgOrFocus);
+    state.cfgHighlightKey = state.cfgFocus ? (state.cfgFocus.key || state.cfgFocus.hotkey || null) : null;
 
     const hasCfg = Array.isArray(mod.cfg_files) && mod.cfg_files.length > 0;
     const showCfgTab = hasCfg || isCodeMod(mod);
@@ -1116,14 +1138,15 @@
     renderMods();
   }
 
-  function openStandaloneCfgDrawer(fileName, ownerLabel = "全局配置") {
+  function openStandaloneCfgDrawer(fileName, ownerLabel = "全局配置", highlightCfgOrFocus = null) {
     if (state.wsDrawerOpen) closeWorkshopDrawer();
     cleanupHotkeyListener();
     state.drawerOpen = true;
     state.drawerModId = null;
     state.drawerStandaloneCfg = { file: fileName, ownerLabel };
     state.drawerTab = "config";
-    state.cfgHighlightKey = null;
+    state.cfgFocus = normalizeCfgFocus(highlightCfgOrFocus);
+    state.cfgHighlightKey = state.cfgFocus ? (state.cfgFocus.key || state.cfgFocus.hotkey || null) : null;
 
     $("inspector-backdrop").classList.remove("hidden");
     $("inspector-drawer").classList.remove("hidden");
@@ -1240,7 +1263,8 @@
     if (tabName === "overview") {
       renderDrawerOverviewTab(mod);
     } else if (tabName === "config") {
-      loadAndRenderCfgEditor(mod.cfg_files || [], mod.id);
+      const preferredFile = state.cfgFocus && state.cfgFocus.file ? state.cfgFocus.file : null;
+      loadAndRenderCfgEditor(mod.cfg_files || [], mod.id, preferredFile);
     } else if (tabName === "npcs") {
       renderDrawerNpcsTab(mod);
     }
@@ -1494,7 +1518,9 @@
     }
 
     state.cfgFilesForDrawer = files;
-    const targetFile = selectedFile && files.includes(selectedFile) ? selectedFile : files[0];
+    const targetFile = selectedFile
+      ? (files.find((f) => String(f).toLowerCase() === String(selectedFile).toLowerCase()) || files[0])
+      : files[0];
     state.cfgCurrentFile = targetFile;
     state.cfgDraft = {};
     state.cfgSearch = "";
@@ -1507,6 +1533,8 @@
       const detail = await api(`/api/configs/detail?file=${fParam}${mParam}`);
       state.cfgDetail = detail;
       renderCfgEditorDom(modId);
+      const drawerBody = $("inspector-drawer").querySelector(".drawer-body");
+      if (drawerBody) drawerBody.scrollTop = 0;
     } catch (err) {
       panel.innerHTML = `<div class="empty-state-compact">读取配置文件失败：${escapeHtml(err.message)}</div>`;
     }
@@ -1516,6 +1544,50 @@
     return `${section}:::${key}`;
   }
 
+  function findFocusedCfgEntry(sections, focus) {
+    if (!focus || !Array.isArray(sections) || !sections.length) return null;
+    const secLow = String(focus.section || "").toLowerCase();
+    const keyLow = String(focus.key || "").toLowerCase();
+    const hkLow = String(focus.hotkey || "").toLowerCase();
+
+    const flat = [];
+    for (const sec of sections) {
+      const secName = sec.name || "General";
+      for (const entry of sec.entries || []) {
+        flat.push({ section: secName, entry, widget: inferCfgWidget(entry) });
+      }
+    }
+
+    if (secLow && keyLow) {
+      const exact = flat.find(
+        (x) => x.section.toLowerCase() === secLow && String(x.entry.key || "").toLowerCase() === keyLow
+      );
+      if (exact) return exact;
+    }
+    if (keyLow) {
+      const byKey = flat.find((x) => String(x.entry.key || "").toLowerCase() === keyLow);
+      if (byKey) return byKey;
+    }
+    if (hkLow) {
+      const byHotkeyVal = flat.find(
+        (x) =>
+          String(x.entry.value ?? "").trim().toLowerCase() === hkLow &&
+          (x.widget === "hotkey" || /hotkey|shortcut|keybind|key$/i.test(String(x.entry.key || "")))
+      );
+      if (byHotkeyVal) return byHotkeyVal;
+
+      const byExactVal = flat.find((x) => String(x.entry.value ?? "").trim().toLowerCase() === hkLow);
+      if (byExactVal) return byExactVal;
+    }
+    if (keyLow || hkLow) {
+      const byKeyHint = flat.find(
+        (x) => x.widget === "hotkey" || /hotkey|shortcut/i.test(String(x.entry.key || ""))
+      );
+      if (byKeyHint) return byKeyHint;
+    }
+    return null;
+  }
+
   function renderCfgEditorDom(modId = null) {
     const panel = $("dpanel-config");
     const detail = state.cfgDetail || {};
@@ -1523,6 +1595,10 @@
     const writable = detail.writable !== false;
     const files = state.cfgFilesForDrawer || [];
     const query = state.cfgSearch.trim().toLowerCase();
+
+    const focusedMatch = findFocusedCfgEntry(sections, state.cfgFocus);
+    const focusedEntryId = focusedMatch ? makeCfgEntryId(focusedMatch.section, focusedMatch.entry.key) : null;
+    const isFilteringToFocused = Boolean(focusedMatch && state.cfgFocus && state.cfgFocus.focusedOnly && !query);
 
     const fileSelectorHtml = files.length > 1
       ? `<select data-cfg-file-select>
@@ -1536,10 +1612,41 @@
            当前展示源包默认配置预览，点击顶部「应用变更」写入游戏目录后即可修改保存。
          </div>`;
 
+    let focusBannerHtml = "";
+    if (focusedMatch) {
+      const fSec = focusedMatch.section;
+      const fKey = focusedMatch.entry.key;
+      const fVal = Object.prototype.hasOwnProperty.call(state.cfgDraft, focusedEntryId)
+        ? state.cfgDraft[focusedEntryId]
+        : String(focusedMatch.entry.value ?? "");
+      const quickBtns = writable
+        ? `
+            <button type="button" class="btn btn-sm btn-primary-soft" data-cfg-quick-hotkey="F10" data-sec="${escapeHtml(fSec)}" data-key="${escapeHtml(fKey)}">改为 F10</button>
+            <button type="button" class="btn btn-sm btn-primary-soft" data-cfg-quick-hotkey="F11" data-sec="${escapeHtml(fSec)}" data-key="${escapeHtml(fKey)}">改为 F11</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-cfg-quick-hotkey="None" data-sec="${escapeHtml(fSec)}" data-key="${escapeHtml(fKey)}">设为 None 禁用</button>
+          `
+        : "";
+      focusBannerHtml = `
+        <div class="cfg-focus-banner">
+          <div class="cfg-focus-banner-title">已定位冲突快捷键：[${escapeHtml(fSec)}] ${escapeHtml(fKey)}（当前：${escapeHtml(fVal || "未绑定")}）</div>
+          <div class="cfg-focus-banner-actions">
+            ${quickBtns}
+            <button type="button" class="btn btn-sm btn-ghost" data-cfg-toggle-focus-filter>
+              ${isFilteringToFocused ? "显示全部参数" : "仅看冲突项"}
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
     const sectionsHtml = sections
       .map((sec) => {
         const secName = sec.name || "General";
         const entries = (sec.entries || []).filter((e) => {
+          const eid = makeCfgEntryId(secName, e.key);
+          if (isFilteringToFocused) {
+            return eid === focusedEntryId;
+          }
           if (!query) return true;
           const blob = `${secName} ${e.key || ""} ${e.description || ""} ${e.value || ""}`.toLowerCase();
           return blob.includes(query);
@@ -1553,6 +1660,7 @@
               ? state.cfgDraft[entryId]
               : String(entry.value ?? "");
             const isModified = String(currentVal) !== String(entry.value ?? "");
+            const isFocused = Boolean(focusedEntryId && entryId === focusedEntryId);
             const hasDefault = entry.default_value !== null && entry.default_value !== undefined && String(entry.default_value) !== "";
             const differsFromDefault = hasDefault && String(currentVal) !== String(entry.default_value);
             const widget = inferCfgWidget(entry);
@@ -1654,7 +1762,7 @@
               : "";
 
             return `
-              <div class="cfg-entry-row ${isModified ? "is-modified" : ""}" data-entry-row="${escapeHtml(entryId)}" data-entry-val="${escapeHtml(currentVal)}" data-entry-widget="${escapeHtml(widget)}">
+              <div class="cfg-entry-row ${isModified ? "is-modified" : ""} ${isFocused ? "is-focused" : ""}" data-entry-row="${escapeHtml(entryId)}" data-entry-val="${escapeHtml(currentVal)}" data-entry-widget="${escapeHtml(widget)}">
                 <div class="cfg-entry-head">
                   <span class="cfg-key-name">${escapeHtml(entry.key)}</span>
                   <div class="cfg-entry-actions">
@@ -1694,6 +1802,7 @@
         </div>
       </div>
       ${readonlyNotice}
+      ${focusBannerHtml}
       <div data-cfg-sections-wrap>
         ${sectionsHtml || `<div class="empty-state-compact">未找到匹配的配置项</div>`}
       </div>
@@ -1703,14 +1812,21 @@
     if (state.cfgHighlightKey) {
       const targetNeedle = String(state.cfgHighlightKey).toLowerCase();
       state.cfgHighlightKey = null;
-      const rows = panel.querySelectorAll("[data-entry-row]");
-      for (const r of rows) {
-        const rowIdLow = String(r.dataset.entryRow || "").toLowerCase();
-        const rowValLow = String(r.dataset.entryVal || "").toLowerCase();
-        if (rowIdLow.includes(targetNeedle) || (r.dataset.entryWidget === "hotkey" && rowValLow.includes(targetNeedle))) {
-          r.scrollIntoView({ behavior: "smooth", block: "center" });
-          r.classList.add("is-modified");
-          break;
+      const focusedRow = focusedEntryId
+        ? panel.querySelector(`[data-entry-row="${CSS.escape(focusedEntryId)}"]`)
+        : null;
+      if (focusedRow) {
+        focusedRow.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else {
+        const rows = panel.querySelectorAll("[data-entry-row]");
+        for (const r of rows) {
+          const rowIdLow = String(r.dataset.entryRow || "").toLowerCase();
+          const rowValLow = String(r.dataset.entryVal || "").toLowerCase();
+          if (rowIdLow.includes(targetNeedle) || (r.dataset.entryWidget === "hotkey" && rowValLow.includes(targetNeedle))) {
+            r.scrollIntoView({ behavior: "smooth", block: "center" });
+            r.classList.add("is-focused");
+            break;
+          }
         }
       }
     }
@@ -3166,16 +3282,24 @@
   async function handleAutoFixConflict(conflictId, fixId, fixKind, params = {}) {
     if (fixKind === "open_cfg_hotkey" || fixKind === "open_cfg") {
       const modId = params.mod_id || "";
-      const keyName = params.key || params.hotkey || "";
-      const fileName = params.file || "";
+      const fileName = params.cfg_file || params.file || "";
+      const sectionName = params.cfg_section || params.section || "";
+      const keyName = params.cfg_key || params.key || "";
+      const hotkeyVal = params.hotkey || "";
+      const focusObj = {
+        file: fileName,
+        section: sectionName,
+        key: keyName,
+        hotkey: hotkeyVal,
+        focusedOnly: true,
+      };
       if (modId && findModByKey(modId)) {
         switchTab("mods");
-        openModDrawer(modId, "config", keyName);
+        openModDrawer(modId, "config", focusObj);
         return;
       }
       if (fileName) {
-        openStandaloneCfgDrawer(fileName, "快捷键配置");
-        state.cfgHighlightKey = keyName;
+        openStandaloneCfgDrawer(fileName, "快捷键配置", focusObj);
         return;
       }
     }
@@ -4170,6 +4294,21 @@
     $("dpanel-config").addEventListener("click", (e) => {
       const saveBtn = e.target.closest("[data-cfg-save-btn]");
       if (saveBtn) {
+        saveCurrentCfgChanges();
+        return;
+      }
+
+      const toggleFocusBtn = e.target.closest("[data-cfg-toggle-focus-filter]");
+      if (toggleFocusBtn && state.cfgFocus) {
+        state.cfgFocus.focusedOnly = !state.cfgFocus.focusedOnly;
+        renderCfgEditorDom(state.drawerModId);
+        return;
+      }
+
+      const quickHkBtn = e.target.closest("[data-cfg-quick-hotkey]");
+      if (quickHkBtn) {
+        const nextVal = quickHkBtn.dataset.cfgQuickHotkey;
+        updateCfgDraftValue(quickHkBtn.dataset.sec, quickHkBtn.dataset.key, nextVal);
         saveCurrentCfgChanges();
         return;
       }

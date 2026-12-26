@@ -92,7 +92,7 @@ public sealed class WorkshopThumbnailCache
             };
             client.DefaultRequestHeaders.TryAddWithoutValidation(
                 "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FanChenModManager/2.1");
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FanChenModManager/1.0");
             return client;
         }, LazyThreadSafetyMode.ExecutionAndPublication);
     }

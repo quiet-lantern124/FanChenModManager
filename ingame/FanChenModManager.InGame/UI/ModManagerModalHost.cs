@@ -17,7 +17,7 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.UI;
 
 /// <summary>
-/// v2.0 Flagship In-Game Mod Manager UI Host:
+/// v1.0.0 Flagship In-Game Mod Manager UI Host:
 /// Authentic 《不问凡尘》 Left-Sidebar 6-Section Workspace (172px fixed rail + spacious content area),
 /// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, Save Vault, and AI Config.
 /// Zero special Unicode dingbat glyphs; strict zero-stretch LayoutElement constraints on every control.
@@ -104,6 +104,12 @@ public sealed class ModManagerModalHost : MonoBehaviour
     private string? _selectedCfgFilePath;
     private BepInExCfgDocument? _activeCfgDoc;
     private CfgEntryModel? _capturingHotkeyEntry;
+    private string? _cfgFocusSection;
+    private string? _cfgFocusKey;
+    private string? _cfgFocusHotkey;
+    private bool _cfgFilterFocusedOnly;
+    private ScrollRect? _cfgEntriesScrollRect;
+    private bool _cfgNeedsTopScrollReset;
 
     // Section 4 (冲突与诊断) state
     private bool _showBepInExLogViewer;
@@ -211,6 +217,21 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 }
 
                 UpdateModalHeaderDrag();
+
+                if (_cfgNeedsTopScrollReset)
+                {
+                    _cfgNeedsTopScrollReset = false;
+                    if (_cfgEntriesScrollRect != null && !_cfgEntriesScrollRect.WasCollected)
+                    {
+                        Canvas.ForceUpdateCanvases();
+                        if (_cfgEntriesScrollRect.content != null && !_cfgEntriesScrollRect.content.WasCollected)
+                        {
+                            LayoutRebuilder.ForceRebuildLayoutImmediate(_cfgEntriesScrollRect.content);
+                            _cfgEntriesScrollRect.content.anchoredPosition = Vector2.zero;
+                        }
+                        _cfgEntriesScrollRect.verticalNormalizedPosition = 1f;
+                    }
+                }
 
                 if (_activeSectionIndex == 1 && _liveProgressTrackers.Count > 0 && Time.unscaledTime >= _nextWorkshopProgressTick)
                 {
@@ -524,7 +545,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         TextMeshProUGUI brandTitle = UguiFactory.CreateText(
             "BrandTitle",
             headerBar.transform,
-            "凡尘模组盒子 v2.0",
+            "凡尘模组盒子 v1.0.0",
             InkGoldTheme.FontModalTitle,
             InkGoldTheme.TextGold,
             TextAlignmentOptions.MidlineLeft,
@@ -920,6 +941,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
     private void RefreshEntireModalView()
     {
         _liveProgressTrackers.Clear();
+        _cfgEntriesScrollRect = null;
         RefreshChromeSidebarAndFooter();
 
         if (_sectionWorkspaceContainer == null)
@@ -1573,6 +1595,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
                     height: 32f,
                     onClick: () =>
                     {
+                        ClearCfgHotkeyFocus();
                         _selectedCfgFilePath = targetCfg;
                         _activeCfgDoc = BepInExCfgDocument.Load(targetCfg);
                         SwitchSection(3);
@@ -1694,7 +1717,11 @@ public sealed class ModManagerModalHost : MonoBehaviour
             "展开大屏编辑",
             width: 128f,
             height: 32f,
-            onClick: () => SwitchSection(3));
+            onClick: () =>
+            {
+                ClearCfgHotkeyFocus();
+                SwitchSection(3);
+            });
 
         int shown = 0;
         foreach (CfgSectionModel sec in doc.Sections)
@@ -2756,6 +2783,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 activeState: selected,
                 onClick: () =>
                 {
+                    ClearCfgHotkeyFocus();
                     _selectedCfgFilePath = path;
                     _activeCfgDoc = BepInExCfgDocument.Load(path);
                     RefreshEntireModalView();
@@ -2825,6 +2853,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
                         Plugin.Instance?.ReloadOwnConfig();
                         ApplyUiScaleFromConfig();
                     }
+                    InGameStateStore.Instance.ReloadAll();
                     ShowToast($"已保存 {_activeCfgDoc.FileName}");
                     RefreshEntireModalView();
                 }
@@ -2832,28 +2861,257 @@ public sealed class ModManagerModalHost : MonoBehaviour
 
         CreateHorizontalDivider(rightFill.transform);
 
-        var (_, entriesContent) = UguiFactory.CreateVerticalScrollView("CfgEntriesScroll", rightFill.transform, spacing: 8f, padLeft: 14, padRight: 14, padTop: 12, padBottom: 14);
+        var (entriesScroll, entriesContent) = UguiFactory.CreateVerticalScrollView("CfgEntriesScroll", rightFill.transform, spacing: 8f, padLeft: 14, padRight: 14, padTop: 12, padBottom: 14);
+        _cfgEntriesScrollRect = entriesScroll;
 
-        foreach (CfgSectionModel section in _activeCfgDoc.Sections)
+        CfgEntryModel? focusedEntry = (_cfgFilterFocusedOnly ||
+                                       !string.IsNullOrWhiteSpace(_cfgFocusKey) ||
+                                       !string.IsNullOrWhiteSpace(_cfgFocusHotkey))
+            ? FindFocusedCfgEntry(_activeCfgDoc, _cfgFocusSection, _cfgFocusKey, _cfgFocusHotkey)
+            : null;
+
+        if (focusedEntry != null)
         {
-            TextMeshProUGUI secHead = UguiFactory.CreateText(
-                $"Sec_{section.Name}",
-                entriesContent,
-                $"[{section.Name}]",
-                InkGoldTheme.FontCardTitle,
-                InkGoldTheme.TextGold,
-                bold: true);
-            UguiFactory.SetLayout(secHead.gameObject, preferredHeight: 30f, minHeight: 30f);
+            BuildFocusedHotkeyBanner(entriesContent, _activeCfgDoc, focusedEntry);
+            BuildCfgEntryRow(entriesContent, focusedEntry, forceHighlight: true);
+        }
 
-            foreach (CfgEntryModel entry in section.Entries)
+        if (!_cfgFilterFocusedOnly || focusedEntry == null)
+        {
+            if (focusedEntry != null)
             {
-                BuildCfgEntryRow(entriesContent, entry);
+                CreateHorizontalDivider(entriesContent);
+            }
+
+            foreach (CfgSectionModel section in _activeCfgDoc.Sections)
+            {
+                TextMeshProUGUI secHead = UguiFactory.CreateText(
+                    $"Sec_{section.Name}",
+                    entriesContent,
+                    $"[{section.Name}]",
+                    InkGoldTheme.FontCardTitle,
+                    InkGoldTheme.TextGold,
+                    bold: true);
+                UguiFactory.SetLayout(secHead.gameObject, preferredHeight: 30f, minHeight: 30f);
+
+                foreach (CfgEntryModel entry in section.Entries)
+                {
+                    if (ReferenceEquals(entry, focusedEntry))
+                    {
+                        continue;
+                    }
+                    BuildCfgEntryRow(entriesContent, entry);
+                }
             }
         }
+
+        // Always reset ScrollRect cleanly to top so long .cfg files (65+ settings) never open at the bottom
+        Canvas.ForceUpdateCanvases();
+        LayoutRebuilder.ForceRebuildLayoutImmediate(entriesContent);
+        entriesContent.anchoredPosition = Vector2.zero;
+        entriesScroll.verticalNormalizedPosition = 1f;
+        _cfgNeedsTopScrollReset = true;
     }
 
     [HideFromIl2Cpp]
-    private void BuildCfgEntryRow(RectTransform parent, CfgEntryModel entry)
+    private void ClearCfgHotkeyFocus()
+    {
+        _cfgFocusSection = null;
+        _cfgFocusKey = null;
+        _cfgFocusHotkey = null;
+        _cfgFilterFocusedOnly = false;
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildFocusedHotkeyBanner(RectTransform parent, BepInExCfgDocument doc, CfgEntryModel entry)
+    {
+        var (bannerRoot, _, bannerFill) = UguiFactory.CreateFramedBox(
+            "HotkeyFocusBanner",
+            parent,
+            InkGoldTheme.AmberFill,
+            InkGoldTheme.CardBorderGold,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        UguiFactory.SetLayout(bannerRoot.gameObject, preferredHeight: 92f, minHeight: 92f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(bannerFill.gameObject, spacing: 8f, padLeft: 14, padRight: 14, padTop: 10, padBottom: 10, expandWidth: true, expandHeight: false);
+
+        RectTransform topRow = UguiFactory.CreateRect("BannerTopRow", bannerFill.transform);
+        UguiFactory.SetLayout(topRow.gameObject, preferredHeight: 30f, minHeight: 30f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(topRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        UguiFactory.CreateStatusDot("BannerDot", topRow, InkGoldTheme.AmberText, diameter: 8f);
+        string currentVal = string.IsNullOrWhiteSpace(entry.Value) ? "未设置" : entry.Value.Trim();
+        TextMeshProUGUI bannerTitle = UguiFactory.CreateText(
+            "BannerTitle",
+            topRow,
+            $"已定位冲突快捷键：[{entry.Section}] {entry.Key}（当前：{currentVal}）",
+            InkGoldTheme.FontBody,
+            InkGoldTheme.AmberText,
+            bold: true);
+        UguiFactory.SetLayout(bannerTitle.gameObject, preferredHeight: 28f, flexibleWidth: 1f, flexibleHeight: 0f);
+
+        UguiFactory.CreateOutlinedButton(
+            "ShowAllCfgParamsBtn",
+            topRow,
+            _cfgFilterFocusedOnly ? "显示全部参数" : "清除定位",
+            width: 124f,
+            height: 30f,
+            onClick: () =>
+            {
+                ClearCfgHotkeyFocus();
+                RefreshEntireModalView();
+            });
+
+        RectTransform quickRow = UguiFactory.CreateRect("QuickRebindRow", bannerFill.transform);
+        UguiFactory.SetLayout(quickRow.gameObject, preferredHeight: 34f, minHeight: 34f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(quickRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI quickHint = UguiFactory.CreateText(
+            "QuickRebindHint",
+            quickRow,
+            "快捷改键：",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextPrimary,
+            bold: true);
+        UguiFactory.SetLayout(quickHint.gameObject, preferredWidth: 82f, minWidth: 82f, preferredHeight: 28f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        UguiFactory.CreateOutlinedButton(
+            "QuickRebindF10Btn",
+            quickRow,
+            "改为 F10",
+            width: 102f,
+            height: 32f,
+            primaryGold: true,
+            onClick: () => ApplyQuickHotkeyChangeAndSave(doc, entry, "F10"));
+
+        UguiFactory.CreateOutlinedButton(
+            "QuickRebindF11Btn",
+            quickRow,
+            "改为 F11",
+            width: 102f,
+            height: 32f,
+            onClick: () => ApplyQuickHotkeyChangeAndSave(doc, entry, "F11"));
+
+        UguiFactory.CreateOutlinedButton(
+            "QuickRebindNoneBtn",
+            quickRow,
+            "设为 None 禁用",
+            width: 144f,
+            height: 32f,
+            onClick: () => ApplyQuickHotkeyChangeAndSave(doc, entry, "None"));
+    }
+
+    [HideFromIl2Cpp]
+    private void ApplyQuickHotkeyChangeAndSave(BepInExCfgDocument doc, CfgEntryModel entry, string newValue)
+    {
+        entry.Value = newValue;
+        if (doc.Save())
+        {
+            if (doc.FileName.Equals("com.fanchen.modmanager.ingame.cfg", StringComparison.OrdinalIgnoreCase))
+            {
+                Plugin.Instance?.ReloadOwnConfig();
+                ApplyUiScaleFromConfig();
+            }
+            InGameStateStore.Instance.ReloadAll();
+            ShowToast($"已将 [{entry.Section}] {entry.Key} 改为 {newValue} 并保存，冲突诊断已刷新");
+        }
+        else
+        {
+            ShowToast($"保存 {doc.FileName} 失败，请检查文件权限", isWarning: true);
+        }
+        RefreshEntireModalView();
+    }
+
+    [HideFromIl2Cpp]
+    private static bool IsHotkeyLikeEntry(CfgEntryModel entry)
+    {
+        if (entry.Widget == CfgWidgetKind.Hotkey)
+        {
+            return true;
+        }
+        string k = entry.Key ?? "";
+        return k.Contains("Hotkey", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("Shortcut", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("KeyCode", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("ToggleKey", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [HideFromIl2Cpp]
+    private static CfgEntryModel? FindFocusedCfgEntry(
+        BepInExCfgDocument doc,
+        string? focusSection,
+        string? focusKey,
+        string? focusHotkey)
+    {
+        string sec = (focusSection ?? "").Trim();
+        string key = (focusKey ?? "").Trim();
+        string hk = (focusHotkey ?? "").Trim();
+
+        if (!string.IsNullOrEmpty(key))
+        {
+            if (!string.IsNullOrEmpty(sec))
+            {
+                foreach (CfgSectionModel s in doc.Sections)
+                {
+                    if (!s.Name.Equals(sec, StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (CfgEntryModel e in s.Entries)
+                    {
+                        if (e.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) return e;
+                    }
+                }
+            }
+
+            foreach (CfgSectionModel s in doc.Sections)
+            {
+                foreach (CfgEntryModel e in s.Entries)
+                {
+                    if (e.Key.Equals(key, StringComparison.OrdinalIgnoreCase)) return e;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(hk))
+        {
+            foreach (CfgSectionModel s in doc.Sections)
+            {
+                foreach (CfgEntryModel e in s.Entries)
+                {
+                    if (IsHotkeyLikeEntry(e) && e.Value.Trim().Equals(hk, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return e;
+                    }
+                }
+            }
+
+            foreach (CfgSectionModel s in doc.Sections)
+            {
+                foreach (CfgEntryModel e in s.Entries)
+                {
+                    if (e.Value.Trim().Equals(hk, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return e;
+                    }
+                }
+            }
+        }
+
+        foreach (CfgSectionModel s in doc.Sections)
+        {
+            foreach (CfgEntryModel e in s.Entries)
+            {
+                if (IsHotkeyLikeEntry(e))
+                {
+                    return e;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    [HideFromIl2Cpp]
+    private void BuildCfgEntryRow(RectTransform parent, CfgEntryModel entry, bool forceHighlight = false)
     {
         bool hasDesc = !string.IsNullOrWhiteSpace(entry.Description);
         float rowHeight = hasDesc ? 64f : 50f;
@@ -2861,8 +3119,8 @@ public sealed class ModManagerModalHost : MonoBehaviour
         var (rowRoot, _, rowFill) = UguiFactory.CreateFramedBox(
             $"Entry_{entry.Section}_{entry.Key}",
             parent,
-            InkGoldTheme.CardNormal,
-            entry.IsModified ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
+            forceHighlight ? InkGoldTheme.CardSelected : InkGoldTheme.CardNormal,
+            (forceHighlight || entry.IsModified) ? InkGoldTheme.CardBorderGold : InkGoldTheme.CardBorderSubtle,
             borderThickness: 1f,
             raycastTarget: false,
             rounded: true);
@@ -3192,8 +3450,42 @@ public sealed class ModManagerModalHost : MonoBehaviour
                                         _selectedCfgFilePath = targetCfg;
                                         _activeCfgDoc = BepInExCfgDocument.Load(targetCfg);
                                     }
+
+                                    string focusSec = FirstNonEmpty(
+                                        capturedFix.CfgSection,
+                                        capturedFix.Section,
+                                        TryGetParam(capturedFix.Params, "cfg_section"),
+                                        TryGetParam(capturedFix.Params, "section"));
+                                    string focusKey = FirstNonEmpty(
+                                        capturedFix.CfgKey,
+                                        capturedFix.Key,
+                                        TryGetParam(capturedFix.Params, "cfg_key"),
+                                        TryGetParam(capturedFix.Params, "key"));
+                                    string focusHk = FirstNonEmpty(
+                                        capturedFix.Hotkey,
+                                        TryGetParam(capturedFix.Params, "hotkey"),
+                                        capturedConflict.Id.StartsWith("hotkey:", StringComparison.OrdinalIgnoreCase)
+                                            ? capturedConflict.Id.Substring("hotkey:".Length).Trim()
+                                            : "");
+
+                                    _cfgFocusSection = string.IsNullOrEmpty(focusSec) ? null : focusSec;
+                                    _cfgFocusKey = string.IsNullOrEmpty(focusKey) ? null : focusKey;
+                                    _cfgFocusHotkey = string.IsNullOrEmpty(focusHk) ? null : focusHk;
+                                    _cfgFilterFocusedOnly = fixKind.Equals("open_cfg_hotkey", StringComparison.OrdinalIgnoreCase);
+
+                                    CfgEntryModel? matched = _activeCfgDoc != null
+                                        ? FindFocusedCfgEntry(_activeCfgDoc, _cfgFocusSection, _cfgFocusKey, _cfgFocusHotkey)
+                                        : null;
+                                    if (matched != null)
+                                    {
+                                        _cfgFocusSection = matched.Section;
+                                        _cfgFocusKey = matched.Key;
+                                    }
+
                                     SwitchSection(3);
-                                    ShowToast("已定位至参数配置，请点击对应按键项重新绑定快捷键");
+                                    ShowToast(matched != null
+                                        ? $"已定位冲突快捷键：[{matched.Section}] {matched.Key}（当前：{matched.Value}），可一键改键"
+                                        : "已定位至参数配置，请点击对应按键项重新绑定快捷键");
                                     return;
                                 }
 
@@ -3920,15 +4212,44 @@ public sealed class ModManagerModalHost : MonoBehaviour
     }
 
     [HideFromIl2Cpp]
+    private static string FirstNonEmpty(params string?[] candidates)
+    {
+        foreach (string? c in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(c))
+            {
+                return c!.Trim();
+            }
+        }
+        return "";
+    }
+
+    [HideFromIl2Cpp]
+    private static string? TryGetParam(Dictionary<string, string>? dict, string key)
+    {
+        if (dict != null && dict.TryGetValue(key, out string? val) && !string.IsNullOrWhiteSpace(val))
+        {
+            return val;
+        }
+        return null;
+    }
+
+    [HideFromIl2Cpp]
     private static string? ResolveCfgPathForAutoFix(
         StandaloneAutoFix fix,
         StandaloneConflictRecord conflict,
         InGameStateStore store)
     {
         List<(string FilePath, string FriendlyTitle)> available = store.ListAvailableCfgFiles();
-        if (!string.IsNullOrWhiteSpace(fix.File))
+        string cfgFileHint = FirstNonEmpty(
+            fix.CfgFile,
+            fix.File,
+            TryGetParam(fix.Params, "cfg_file"),
+            TryGetParam(fix.Params, "file"));
+
+        if (!string.IsNullOrWhiteSpace(cfgFileHint))
         {
-            string cleanName = Path.GetFileName(fix.File);
+            string cleanName = Path.GetFileName(cfgFileHint);
             var directHit = available.FirstOrDefault(x =>
                 Path.GetFileName(x.FilePath).Equals(cleanName, StringComparison.OrdinalIgnoreCase));
             if (!string.IsNullOrEmpty(directHit.FilePath))

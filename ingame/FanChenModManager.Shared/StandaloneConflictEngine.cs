@@ -259,6 +259,10 @@ public static class StandaloneConflictEngine
                 {
                     continue;
                 }
+                if (IsHotkeyExplicitlyReboundAwayInCfg(configDir, mod, normHk))
+                {
+                    continue;
+                }
                 if (!hotkeyMap.TryGetValue(normHk, out var list))
                 {
                     list = new List<StandaloneModRecord>();
@@ -276,24 +280,67 @@ public static class StandaloneConflictEngine
             }
             string hk = kv.Key;
             List<StandaloneModRecord> hkMods = kv.Value;
-            StandaloneModRecord cfgMod = hkMods.FirstOrDefault(m => m.CfgFiles.Count > 0) ?? hkMods[0];
+
+            HotkeyCfgMatch? located = LocateHotkeyInModConfigs(configDir, hkMods, hk);
+            StandaloneModRecord cfgMod = located?.Mod ?? hkMods.FirstOrDefault(m => m.CfgFiles.Count > 0) ?? hkMods[0];
+            string cfgFile = located?.CfgFile ?? cfgMod.CfgFiles.FirstOrDefault() ?? "";
+            string cfgSection = located?.CfgSection ?? "";
+            string cfgKey = located?.CfgKey ?? "";
+
+            var fixParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["mod_id"] = cfgMod.Id,
+                ["hotkey"] = hk,
+            };
+            if (!string.IsNullOrEmpty(cfgFile))
+            {
+                fixParams["file"] = cfgFile;
+                fixParams["cfg_file"] = cfgFile;
+            }
+            if (!string.IsNullOrEmpty(cfgSection))
+            {
+                fixParams["section"] = cfgSection;
+                fixParams["cfg_section"] = cfgSection;
+            }
+            if (!string.IsNullOrEmpty(cfgKey))
+            {
+                fixParams["key"] = cfgKey;
+                fixParams["cfg_key"] = cfgKey;
+            }
+
             var fix = new StandaloneAutoFix
             {
                 FixId = $"open_cfg_hotkey:{hk}",
                 Kind = "open_cfg_hotkey",
                 Label = "修改快捷键",
                 ModId = cfgMod.Id,
-                File = cfgMod.CfgFiles.FirstOrDefault() ?? "",
+                File = cfgFile,
+                Section = cfgSection,
+                Key = cfgKey,
                 Value = hk,
+                CfgFile = cfgFile,
+                CfgSection = cfgSection,
+                CfgKey = cfgKey,
+                Hotkey = hk,
+                Params = fixParams,
             };
+
+            string description = (!string.IsNullOrEmpty(cfgFile) && !string.IsNullOrEmpty(cfgSection) && !string.IsNullOrEmpty(cfgKey))
+                ? $"已启用的功能扩展「{string.Join("、", hkMods.Select(m => m.Name))}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。可在 {cfgFile} 的 [{cfgSection}] -> {cfgKey} 修改为其他按键或设为 None。"
+                : $"已启用的功能扩展「{string.Join("、", hkMods.Select(m => m.Name))}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。";
+
+            string remediation = (!string.IsNullOrEmpty(cfgFile) && !string.IsNullOrEmpty(cfgSection) && !string.IsNullOrEmpty(cfgKey))
+                ? $"点击「修改快捷键」将直接定位至 {cfgFile} 的 [{cfgSection}] -> {cfgKey}，可改为其他空闲按键或设为 None。"
+                : $"点击「修改快捷键」在参数配置面板中将其中一个扩展的 {hk} 改为其他空闲按键或设为 None。";
+
             conflicts.Add(new StandaloneConflictRecord
             {
                 Id = $"hotkey:{hk}",
                 Category = "rule_conflict",
                 Severity = "warning",
                 Title = $"快捷键冲突：{hk}",
-                Description = $"已启用的功能扩展「{string.Join("、", hkMods.Select(m => m.Name))}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。",
-                Remediation = $"点击「修改快捷键」在参数配置面板中将其中一个扩展的 {hk} 改为其他空闲按键。",
+                Description = description,
+                Remediation = remediation,
                 AffectedMods = hkMods.Select(m => m.Id).ToList(),
                 AutoFix = fix,
                 AutoFixes = new List<StandaloneAutoFix> { fix },
@@ -1229,6 +1276,264 @@ public static class StandaloneConflictEngine
             }
         }
         return false;
+    }
+
+    private sealed class HotkeyCfgMatch
+    {
+        public StandaloneModRecord Mod { get; init; } = null!;
+        public string CfgFile { get; init; } = "";
+        public string CfgSection { get; init; } = "";
+        public string CfgKey { get; init; } = "";
+        public int PriorityTier { get; init; }
+    }
+
+    private static bool IsHotkeyLikeKeyName(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+        string k = key.Trim();
+        return k.Contains("hotkey", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("shortcut", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("keybind", StringComparison.OrdinalIgnoreCase) ||
+               k.EndsWith("key", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ValueMatchesHotkeyToken(string value, string targetHotkey)
+    {
+        if (string.IsNullOrWhiteSpace(value) || string.IsNullOrWhiteSpace(targetHotkey))
+        {
+            return false;
+        }
+        string trimmed = value.Trim();
+        if (trimmed.Equals(targetHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        string[] tokens = trimmed.Split(new[] { '+', ',', ' ', '\t', '|' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string tok in tokens)
+        {
+            if (tok.Trim().Equals(targetHotkey, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<string> ResolveModCfgPathsOnDisk(string? configDir, StandaloneModRecord mod)
+    {
+        var results = new List<string>();
+        if (string.IsNullOrWhiteSpace(configDir) || !Directory.Exists(configDir))
+        {
+            return results;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddIfFound(string? fname)
+        {
+            if (string.IsNullOrWhiteSpace(fname))
+            {
+                return;
+            }
+            string? hit = FindCfgCaseInsensitive(configDir!, fname!);
+            if (!string.IsNullOrEmpty(hit) && seen.Add(hit!))
+            {
+                results.Add(hit!);
+            }
+        }
+
+        foreach (string cf in mod.CfgFiles)
+        {
+            AddIfFound(cf);
+        }
+        if (!string.IsNullOrWhiteSpace(mod.BepInExGuid))
+        {
+            AddIfFound($"{mod.BepInExGuid}.cfg");
+        }
+
+        try
+        {
+            var matchTokens = new List<string>();
+            matchTokens.AddRange(mod.PluginDirs);
+            if (!string.IsNullOrWhiteSpace(mod.RuleId))
+            {
+                matchTokens.Add(mod.RuleId!);
+            }
+            foreach (string dll in mod.DllFiles)
+            {
+                string stem = Path.GetFileNameWithoutExtension(StandaloneNpcAndRulesDb.StripDisabledSuffix(dll));
+                if (!string.IsNullOrWhiteSpace(stem))
+                {
+                    matchTokens.Add(stem);
+                }
+            }
+
+            foreach (string path in Directory.GetFiles(configDir!, "*.cfg"))
+            {
+                string fname = Path.GetFileName(path);
+                if (fname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase) ||
+                    fname.Equals("com.fanchen.modmanager.ingame.cfg", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string stem = Path.GetFileNameWithoutExtension(fname);
+                if (matchTokens.Any(tok => !string.IsNullOrWhiteSpace(tok) &&
+                    (stem.Equals(tok, StringComparison.OrdinalIgnoreCase) ||
+                     stem.Contains(tok, StringComparison.OrdinalIgnoreCase))))
+                {
+                    if (seen.Add(path))
+                    {
+                        results.Add(path);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore directory enumeration failure
+        }
+
+        return results;
+    }
+
+    private static bool IsHotkeyExplicitlyReboundAwayInCfg(string? configDir, StandaloneModRecord mod, string targetHotkey)
+    {
+        List<string> cfgPaths = ResolveModCfgPathsOnDisk(configDir, mod);
+        if (cfgPaths.Count == 0)
+        {
+            return false;
+        }
+
+        bool sawAnyHotkeyKey = false;
+        bool sawTargetHotkey = false;
+
+        foreach (string cfgPath in cfgPaths)
+        {
+            try
+            {
+                string text = StandaloneJsonHelper.DecodeTextBytes(File.ReadAllBytes(cfgPath));
+                foreach (string rawLine in text.Split('\n'))
+                {
+                    string line = rawLine.Trim();
+                    if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal) || line.StartsWith(";", StringComparison.Ordinal) || line.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        continue;
+                    }
+                    string k = line.Substring(0, eq).Trim();
+                    string v = line.Substring(eq + 1).Trim();
+                    if (IsHotkeyLikeKeyName(k))
+                    {
+                        sawAnyHotkeyKey = true;
+                        if (ValueMatchesHotkeyToken(v, targetHotkey))
+                        {
+                            sawTargetHotkey = true;
+                        }
+                    }
+                    else if (ValueMatchesHotkeyToken(v, targetHotkey))
+                    {
+                        sawTargetHotkey = true;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable cfg
+            }
+        }
+
+        return sawAnyHotkeyKey && !sawTargetHotkey;
+    }
+
+    private static HotkeyCfgMatch? LocateHotkeyInModConfigs(
+        string? configDir,
+        IReadOnlyList<StandaloneModRecord> hkMods,
+        string targetHotkey)
+    {
+        if (string.IsNullOrWhiteSpace(configDir) || !Directory.Exists(configDir))
+        {
+            return null;
+        }
+
+        HotkeyCfgMatch? best = null;
+
+        foreach (StandaloneModRecord mod in hkMods)
+        {
+            foreach (string cfgPath in ResolveModCfgPathsOnDisk(configDir, mod))
+            {
+                string cfgName = Path.GetFileName(cfgPath);
+                string currentSection = "General";
+                try
+                {
+                    string text = StandaloneJsonHelper.DecodeTextBytes(File.ReadAllBytes(cfgPath));
+                    foreach (string rawLine in text.Split('\n'))
+                    {
+                        string line = rawLine.Trim();
+                        if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal) || line.StartsWith(";", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        if (line.StartsWith("[", StringComparison.Ordinal) && line.EndsWith("]", StringComparison.Ordinal))
+                        {
+                            currentSection = line.Substring(1, line.Length - 2).Trim();
+                            continue;
+                        }
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0)
+                        {
+                            continue;
+                        }
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+
+                        bool keyIsHotkey = IsHotkeyLikeKeyName(k);
+                        bool valMatchesHk = ValueMatchesHotkeyToken(v, targetHotkey);
+
+                        int tier = 0;
+                        if (keyIsHotkey && valMatchesHk)
+                        {
+                            tier = 1;
+                        }
+                        else if (valMatchesHk)
+                        {
+                            tier = 2;
+                        }
+                        else if (keyIsHotkey && (k.Contains("hotkey", StringComparison.OrdinalIgnoreCase) || k.Contains("shortcut", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            tier = 3;
+                        }
+
+                        if (tier > 0 && (best == null || tier < best.PriorityTier))
+                        {
+                            best = new HotkeyCfgMatch
+                            {
+                                Mod = mod,
+                                CfgFile = cfgName,
+                                CfgSection = currentSection,
+                                CfgKey = k,
+                                PriorityTier = tier,
+                            };
+                            if (tier == 1)
+                            {
+                                return best;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed cfg
+                }
+            }
+        }
+
+        return best;
     }
 
     private static bool IsYanLingMod(StandaloneModRecord mod)

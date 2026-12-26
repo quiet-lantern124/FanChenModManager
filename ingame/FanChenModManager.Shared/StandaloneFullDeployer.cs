@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 namespace FanChenModManager.Shared;
 
 /// <summary>
-/// Full native C# deployment engine for FanChenModManager v2.0.
+/// Full native C# deployment engine for FanChenModManager v1.0.0.
 /// Extracts bepinex_zip (GB18030/UTF-8), deploys bepinex_mirror/direct while stripping bundled BepInEx core,
 /// protects shared *.Contracts.dll/*.Abstractions.dll with reference counting, copies UI skin PNGs & companion GUI tools,
 /// synthesizes AppData/Mods/_fanchen_override (schemaVersion 5, priority 9999) cleanly without stale files,

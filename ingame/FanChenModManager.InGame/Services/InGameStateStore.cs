@@ -22,7 +22,7 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v2.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.0.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, and StandaloneSaveAndAiService.
 /// Keeps 100% two-way file parity with Desktop Python while operating 100% standalone when Desktop is closed.
 /// </summary>
