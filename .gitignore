@@ -2,7 +2,9 @@
 data/
 dist/
 
-# Local-only maintainer Steam Workshop publishing scripts
+# Local-only maintainer Steam Workshop publishing scripts & local AI handover notes
+AGENTS.md
+DEVLOG.local.md
 上传到Steam创意工坊.bat
 tools/publish_steam_workshop.ps1
 tools/build_workshop_kit.py
