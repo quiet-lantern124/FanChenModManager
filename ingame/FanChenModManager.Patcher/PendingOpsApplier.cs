@@ -155,6 +155,15 @@ public static class PendingOpsApplier
             logWarn: logWarn);
     }
 
+    public static PendingOpsResult ApplyIfPending(
+        string gameRootPath,
+        string? bepinexConfigDir = null,
+        Action<string>? logInfo = null,
+        Action<string>? logWarn = null)
+    {
+        return ApplyForGameRoot(gameRootPath, bepinexConfigDir, logInfo, logWarn);
+    }
+
     public static PendingOpsResult ApplyForGameRoot(
         string gameRootPath,
         string? bepinexConfigDir = null,
@@ -226,6 +235,19 @@ public static class PendingOpsApplier
         Action<string>? logWarn)
     {
         var result = new PendingOpsResult();
+
+        // Seamless Steam Workshop self-auto-update on every Preloader boot BEFORE Chainloader loads plugins/
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(
+                gameDir: gameDir,
+                workshopDir: workshopDir,
+                bridgeJsonPath: null,
+                isInProcessPreloader: true,
+                logInfo: m => Info(result, logInfo, m),
+                logWarn: m => Warn(result, logWarn, m));
+        }
+
         var candidatePendingFiles = new List<string>();
 
         if (!string.IsNullOrWhiteSpace(primaryPendingPath) && File.Exists(primaryPendingPath))

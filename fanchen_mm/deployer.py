@@ -20,6 +20,7 @@ from typing import Any, Iterator, Optional
 from .models import DeployResult, ModInfo, ProfileInfo
 from .paths import (
     AppPaths,
+    DEFAULT_RULES_PATH,
     GAME_APP_ID,
     GAME_EXE_NAME,
     PREBUILT_BASELINE_DIR,
@@ -36,9 +37,11 @@ from .paths import (
 )
 from .scanner import (
     CODE_MOD_TYPES,
+    SELF_PACKAGE_MARKER_FILENAME,
     _decode_zip_name,
     _find_child_ci,
     get_ugc_overlaps,
+    is_manager_self_package,
     is_shared_contract,
     load_rules,
     mirror_workshop_meta_cache_to_game_dir,
@@ -48,6 +51,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
+_DEFAULT_SELF_RELEASE_VERSION = "1.0.0"
 
 _BASELINE_ROOT_FILES = {
     "winhttp.dll",
@@ -277,6 +281,101 @@ def write_pending_ops(
 # Milestone 2 In-Game Bridge Status, Toggle, Bridge Config & Catalog Export
 # ---------------------------------------------------------------------------
 
+def _parse_self_version_tuple(ver_str: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver_str or ""))]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums) if nums else (0,)
+
+
+def _read_self_marker_version(folder: Optional[Path]) -> Optional[str]:
+    if folder is None or not folder.is_dir():
+        return None
+    marker = folder / SELF_PACKAGE_MARKER_FILENAME
+    if not marker.is_file():
+        hit = _find_child_ci(folder, SELF_PACKAGE_MARKER_FILENAME)
+        marker = hit if (hit is not None and hit.is_file()) else marker
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            ver = str(data.get("version") or "").strip()
+            if ver:
+                return ver
+    except (OSError, json.JSONDecodeError):
+        pass
+    return _DEFAULT_SELF_RELEASE_VERSION
+
+
+def _resolve_local_self_version() -> str:
+    return _read_self_marker_version(PROJECT_ROOT) or _DEFAULT_SELF_RELEASE_VERSION
+
+
+def _read_installed_self_version(game_dir: Optional[Path]) -> Optional[str]:
+    if game_dir is None or not game_dir.is_dir():
+        return None
+    ver_file = game_dir / "BepInEx" / "cache" / "FanChenModManager" / "installed_self_version.txt"
+    if not ver_file.is_file():
+        return None
+    try:
+        val = ver_file.read_text(encoding="utf-8-sig").strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def _resolve_effective_prebuilt_source(
+    paths: Optional[AppPaths],
+    explicit_prebuilt_dir: Optional[Path] = None,
+) -> tuple[Path, str, Optional[Path]]:
+    """Return (effective_prebuilt_dir, self_version_str, optional_newer_rules_path).
+
+    If a subscribed Workshop folder contains `fanchen_manager_self.json` with a higher
+    `version` than local `PREBUILT_DIR` AND ready `prebuilt/` binaries, prefer the newer
+    Workshop prebuilt directory so Desktop & Preloader self-updates never fight or downgrade.
+    """
+    local_ver = _resolve_local_self_version()
+    if explicit_prebuilt_dir is not None:
+        return (explicit_prebuilt_dir, local_ver, None)
+
+    best_dir = PREBUILT_DIR
+    best_ver = local_ver
+    best_tuple = _parse_self_version_tuple(local_ver)
+    best_rules: Optional[Path] = None
+
+    if paths is not None and paths.workshop_dir is not None and paths.workshop_dir.is_dir():
+        try:
+            ws_children = sorted(
+                [p for p in paths.workshop_dir.iterdir() if p.is_dir()],
+                key=lambda p: p.name,
+            )
+        except OSError:
+            ws_children = []
+
+        for child in ws_children:
+            if not is_manager_self_package(child):
+                continue
+            ws_ver = _read_self_marker_version(child)
+            if not ws_ver:
+                continue
+            ws_tuple = _parse_self_version_tuple(ws_ver)
+            if ws_tuple <= best_tuple:
+                continue
+            for cand_pb in (child / "fanchen_mm" / "prebuilt", child / "prebuilt"):
+                if cand_pb.is_dir() and check_ingame_prebuilt_ready(cand_pb):
+                    best_dir = cand_pb
+                    best_ver = ws_ver
+                    best_tuple = ws_tuple
+                    r_cand = child / "rules" / "rules.json"
+                    if not r_cand.is_file():
+                        r_cand = child / "rules.json"
+                    best_rules = r_cand if r_cand.is_file() else None
+                    break
+
+    return (best_dir, best_ver, best_rules)
+
+
 def get_ingame_bridge_status(
     paths: AppPaths,
     state: Optional[dict[str, Any]] = None,
@@ -285,15 +384,18 @@ def get_ingame_bridge_status(
     st = state if isinstance(state, dict) else load_state(paths)
     game_st = get_game_status(paths)
     enabled = bool(st.get("enable_ingame_ui", True))
+    eff_prebuilt, eff_self_ver, _ = _resolve_effective_prebuilt_source(paths)
     with _scoped_game_dir(paths.game_dir):
         running = is_game_running()
     return {
         "ok": True,
-        "prebuilt_ready": bool(game_st.get("ingame_bridge_prebuilt_ready")),
+        "prebuilt_ready": bool(game_st.get("ingame_bridge_prebuilt_ready")) or check_ingame_prebuilt_ready(eff_prebuilt),
         "installed": bool(game_st.get("ingame_bridge_installed")),
         "patcher_installed": bool(game_st.get("ingame_bridge_patcher_installed")),
         "helper_installed": bool(game_st.get("ingame_bridge_helper_installed")),
-        "outdated": bool(check_ingame_bridge_outdated(paths.game_dir, prebuilt_dir=PREBUILT_DIR)),
+        "outdated": bool(check_ingame_bridge_outdated(paths.game_dir, prebuilt_dir=eff_prebuilt)),
+        "self_version": eff_self_ver,
+        "installed_self_version": _read_installed_self_version(paths.game_dir),
         "enabled": enabled,
         "hotkey": "F9",
         "entry_mode": "标题主菜单「模组盒子」按钮 + F9 快捷键",
@@ -458,19 +560,25 @@ def _sync_ingame_bridge_binaries(
     enable_ingame_ui: bool,
     prebuilt_dir: Optional[Path] = None,
 ) -> bool:
-    """Deploy or remove the 3 managed M2 C# bridge components in game_dir."""
+    """Deploy or remove the 3 managed M2 C# bridge components in game_dir + installed_self_version.txt."""
     if paths.game_dir is None or not paths.game_dir.is_dir():
         return False
 
-    base_prebuilt = prebuilt_dir if prebuilt_dir is not None else PREBUILT_DIR
+    base_prebuilt, eff_self_ver, ws_rules_path = _resolve_effective_prebuilt_source(
+        paths, explicit_prebuilt_dir=prebuilt_dir
+    )
     patcher_target_dir = paths.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher"
     ingame_target_dir = paths.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame"
     helper_target_dir = paths.game_dir / "BepInEx" / "cache" / "FanChenRestartHelper"
+    self_cache_dir = paths.game_dir / "BepInEx" / "cache" / "FanChenModManager"
+    installed_ver_file = self_cache_dir / "installed_self_version.txt"
 
     if not enable_ingame_ui:
         for d in (patcher_target_dir, ingame_target_dir, helper_target_dir):
             if d.is_dir():
                 shutil.rmtree(d)
+        if installed_ver_file.is_file():
+            installed_ver_file.unlink(missing_ok=True)
         return False
 
     src_patcher = base_prebuilt / PREBUILT_PATCHER_REL
@@ -505,7 +613,21 @@ def _sync_ingame_bridge_binaries(
             shutil.copy2(item, helper_target_dir / item.name)
             deployed_any = True
 
-    return (ingame_target_dir / "FanChenModManager.InGame.dll").is_file() or deployed_any
+    is_ready_in_game = (ingame_target_dir / "FanChenModManager.InGame.dll").is_file() or deployed_any
+    if is_ready_in_game:
+        try:
+            self_cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_ver = installed_ver_file.with_suffix(".txt.tmp")
+            tmp_ver.write_text(f"{eff_self_ver}\n", encoding="utf-8")
+            os.replace(tmp_ver, installed_ver_file)
+
+            rules_src = ws_rules_path if (ws_rules_path is not None and ws_rules_path.is_file()) else DEFAULT_RULES_PATH
+            if rules_src.is_file():
+                shutil.copy2(rules_src, self_cache_dir / "rules.json")
+        except OSError:
+            pass
+
+    return is_ready_in_game
 
 
 # ---------------------------------------------------------------------------
@@ -622,12 +744,13 @@ def compute_dirty_state(
 
     # Check Milestone 2 In-Game UI bridge state vs deployed state
     game_st = get_game_status(paths)
+    eff_prebuilt, _, _ = _resolve_effective_prebuilt_source(paths)
     want_ingame = bool(resolved_state.get("enable_ingame_ui", True))
     installed_ingame = bool(game_st.get("ingame_bridge_installed"))
-    prebuilt_ready = bool(game_st.get("ingame_bridge_prebuilt_ready"))
+    prebuilt_ready = bool(game_st.get("ingame_bridge_prebuilt_ready")) or check_ingame_prebuilt_ready(eff_prebuilt)
     ingame_configured = bool(resolved_state.get("ingame_ui_configured"))
     applied_bridge = manifest.get("ingame_bridge_state")
-    bridge_outdated = check_ingame_bridge_outdated(paths.game_dir, prebuilt_dir=PREBUILT_DIR)
+    bridge_outdated = check_ingame_bridge_outdated(paths.game_dir, prebuilt_dir=eff_prebuilt)
 
     if (not want_ingame) and installed_ingame:
         reasons.append("待移除游戏内标题页面板")
@@ -900,6 +1023,14 @@ def _resolve_donor_source(donor_path: Path) -> tuple[str, Path]:
     if donor_path.is_dir():
         if _is_valid_baseline_dir(donor_path):
             return ("dir", donor_path)
+
+        for self_base_rel in (
+            Path("fanchen_mm") / "prebuilt" / "bepinex_baseline",
+            Path("prebuilt") / "bepinex_baseline",
+        ):
+            self_base = donor_path / self_base_rel
+            if _is_valid_baseline_dir(self_base):
+                return ("dir", self_base)
 
         payload_dir = _find_child_ci(donor_path, "Payload")
         if payload_dir is not None and payload_dir.is_dir():

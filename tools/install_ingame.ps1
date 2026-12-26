@@ -511,6 +511,18 @@ function Invoke-Install([string]$TargetGameDir, [string]$TargetWorkshopDir) {
     }
     Copy-Item -LiteralPath $srcRules -Destination (Join-Path $dstCacheDir "rules.json") -Force
 
+    $selfVer = "1.0.0"
+    $selfManifestPath = Join-Path $RepoRoot "fanchen_manager_self.json"
+    if (Test-Path -LiteralPath $selfManifestPath -PathType Leaf) {
+        try {
+            $selfObj = [System.IO.File]::ReadAllText($selfManifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($null -ne $selfObj -and (-not [string]::IsNullOrWhiteSpace([string]$selfObj.version))) {
+                $selfVer = ([string]$selfObj.version).Trim()
+            }
+        } catch {}
+    }
+    [System.IO.File]::WriteAllText((Join-Path $dstCacheDir "installed_self_version.txt"), ($selfVer + "`r`n"), $Utf8NoBom)
+
     $appdataDir = Join-Path $env:USERPROFILE "AppData\LocalLow\Nuverse\WorldApart"
     $dataDir = Join-Path $RepoRoot "data"
     $pyExe = Find-OptionalPythonExe
@@ -557,9 +569,11 @@ function Invoke-Check([string]$TargetGameDir, [string]$TargetWorkshopDir) {
     $helperOk = Test-Path -LiteralPath (Join-Path $TargetGameDir "BepInEx\cache\FanChenRestartHelper\FanChenRestartHelper.dll") -PathType Leaf
     $rulesOk = Test-Path -LiteralPath (Join-Path $TargetGameDir "BepInEx\cache\FanChenModManager\rules.json") -PathType Leaf
     $bridgeOk = Test-Path -LiteralPath (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.bridge.json") -PathType Leaf
+    $verFile = Join-Path $TargetGameDir "BepInEx\cache\FanChenModManager\installed_self_version.txt"
+    $verText = if (Test-Path -LiteralPath $verFile -PathType Leaf) { ([System.IO.File]::ReadAllText($verFile, [System.Text.Encoding]::UTF8)).Trim() } else { "未记录" }
 
     Write-Host ("  BepInEx 6 运行底座:      " + $(if ($bepOk) { "已就绪" } else { "未安装 / 不完整" })) -ForegroundColor $(if ($bepOk) { "Green" } else { "Yellow" })
-    Write-Host ("  游戏内面板 (InGame):     " + $(if ($inGameOk) { "已安装" } else { "未安装" })) -ForegroundColor $(if ($inGameOk) { "Green" } else { "Yellow" })
+    Write-Host ("  游戏内面板 (InGame):     " + $(if ($inGameOk) { "已安装 (v$verText)" } else { "未安装" })) -ForegroundColor $(if ($inGameOk) { "Green" } else { "Yellow" })
     Write-Host ("  启动期补丁器 (Patcher):  " + $(if ($patcherOk) { "已安装" } else { "未安装" })) -ForegroundColor $(if ($patcherOk) { "Green" } else { "Yellow" })
     Write-Host ("  无感重启助手 (Helper):   " + $(if ($helperOk) { "已安装" } else { "未安装" })) -ForegroundColor $(if ($helperOk) { "Green" } else { "Yellow" })
     Write-Host ("  社区规则库与桥接配置:    " + $(if ($rulesOk -and $bridgeOk) { "已同步" } else { "未同步" })) -ForegroundColor $(if ($rulesOk -and $bridgeOk) { "Green" } else { "Yellow" })

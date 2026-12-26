@@ -104,6 +104,17 @@ _REMARK_NAME_RE = re.compile(r"(新增|测试|主线|支线|路线|备用|废弃
 _TARGET_KEY_RE = re.compile(r"^spaces/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
 _STEAMID64_RE = re.compile(r"^\d{15,20}$")
 _WORKSHOP_META_CACHE_LOCK = threading.RLock()
+SELF_PACKAGE_MARKER_FILENAME = "fanchen_manager_self.json"
+
+
+def is_manager_self_package(folder: Optional[Path]) -> bool:
+    """Return True when folder is FanChenModManager's own Steam Workshop / release self-package."""
+    if folder is None or not folder.is_dir():
+        return False
+    if (folder / SELF_PACKAGE_MARKER_FILENAME).is_file():
+        return True
+    hit = _find_child_ci(folder, SELF_PACKAGE_MARKER_FILENAME)
+    return hit is not None and hit.is_file()
 
 
 def is_numeric_steamid(value: Any) -> bool:
@@ -394,23 +405,28 @@ def load_rules(
         except (OSError, json.JSONDecodeError):
             rules = {}
 
-    # RimPy-style dual-track support: check Workshop for a pure-JSON rules DB update.
+    # RimPy-style dual-track support: check Workshop for a pure-JSON rules DB update
+    # (or newer rules/rules.json shipped inside FanChenModManager's own Workshop self-package).
     if paths is not None and paths.workshop_dir is not None and paths.workshop_dir.is_dir():
         base_ver = str(rules.get("version", ""))
         try:
             for child in paths.workshop_dir.iterdir():
                 if not child.is_dir():
                     continue
-                cand = child / "rules.json"
+                is_self_pkg = is_manager_self_package(child)
+                cand = (child / "rules" / "rules.json") if is_self_pkg else (child / "rules.json")
+                if is_self_pkg and not cand.is_file():
+                    cand = child / "rules.json"
                 if not cand.is_file():
                     continue
-                has_binary = any(
-                    f.suffix.lower() in {".exe", ".dll", ".bat", ".ps1", ".cmd"}
-                    for f in child.rglob("*")
-                    if f.is_file()
-                )
-                if has_binary:
-                    continue
+                if not is_self_pkg:
+                    has_binary = any(
+                        f.suffix.lower() in {".exe", ".dll", ".bat", ".ps1", ".cmd"}
+                        for f in child.rglob("*")
+                        if f.is_file()
+                    )
+                    if has_binary:
+                        continue
                 try:
                     data = json.loads(cand.read_text(encoding="utf-8-sig"))
                 except (OSError, json.JSONDecodeError):
@@ -2257,6 +2273,8 @@ def scan_all_mods(
         except OSError:
             workshop_dirs = []
         for mod_dir in workshop_dirs:
+            if is_manager_self_package(mod_dir):
+                continue
             mod = _scan_mod_directory(
                 mod_dir,
                 resolved_rules,
@@ -2279,6 +2297,8 @@ def scan_all_mods(
         except OSError:
             local_dirs = []
         for ldir in local_dirs:
+            if is_manager_self_package(ldir):
+                continue
             mod = _scan_mod_directory(
                 ldir,
                 resolved_rules,
@@ -2307,6 +2327,8 @@ def scan_all_mods(
             except OSError:
                 app_dirs = []
             for adir in app_dirs:
+                if is_manager_self_package(adir):
+                    continue
                 mod = _scan_mod_directory(
                     adir,
                     resolved_rules,

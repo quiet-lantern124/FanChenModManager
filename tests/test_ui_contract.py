@@ -6,6 +6,7 @@ import json
 import py_compile
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -208,10 +209,13 @@ class TestUIContractAndHygiene(unittest.TestCase):
             p
             for p in PROJECT_ROOT.rglob("*.py")
             if "__pycache__" not in p.parts
+            and p.relative_to(PROJECT_ROOT).parts[0] not in {"dist", "data", ".git"}
         ]
         self.assertGreaterEqual(len(py_files), 10)
-        for py_file in py_files:
-            py_compile.compile(str(py_file), doraise=True)
+        with tempfile.TemporaryDirectory(prefix="fanchen_pycompile_") as tmp_dir:
+            for idx, py_file in enumerate(py_files):
+                cfile = Path(tmp_dir) / f"chk_{idx}.pyc"
+                py_compile.compile(str(py_file), cfile=str(cfile), doraise=True)
 
 
 if __name__ == "__main__":

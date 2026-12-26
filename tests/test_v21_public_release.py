@@ -66,6 +66,9 @@ from tests.test_v2_workshop_and_standalone import (
 DIST_DIR = PROJECT_ROOT / "dist"
 FULL_RELEASE_ZIP = DIST_DIR / "FanChenModManager_v1.0.0_首发完整版.zip"
 PLUGIN_ONLY_ZIP = DIST_DIR / "FanChenModManager_v1.0.0_BepInEx纯插件包.zip"
+WORKSHOP_CONTENT_DIR = DIST_DIR / "workshop_content"
+WORKSHOP_BBCODE_FILE = DIST_DIR / "workshop_description_bbcode.txt"
+WORKSHOP_PREVIEW_JPG = DIST_DIR / "workshop_preview.jpg"
 SYNTHETIC_TEST_MOCK_KEY = b"AQ.00000000_MOCK_API_KEY_00000000"
 
 
@@ -654,8 +657,8 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
     # 5. `.bat` Safety, Release Zips Zero-Leak Privacy Audit, & Extracted `一键安装到游戏.bat` Zero-Donor E2E
     # ------------------------------------------------------------------
     def test_one_click_installer_bat_safety_and_release_zips_zero_leak_e2e(self) -> None:
-        # 5a. Windows .bat CRLF / No-BOM / ASCII header / pause safety audit on BOTH root batch launchers
-        for bat_name in ("一键安装到游戏.bat", "启动凡尘模组盒子.bat"):
+        # 5a. Windows .bat CRLF / No-BOM / ASCII header / pause safety audit on ALL THREE root batch launchers
+        for bat_name in ("一键安装到游戏.bat", "启动凡尘模组盒子.bat", "上传到Steam创意工坊.bat"):
             bat_path = PROJECT_ROOT / bat_name
             self.assertTrue(bat_path.is_file(), f"Missing {bat_name}")
             raw = bat_path.read_bytes()
@@ -671,6 +674,23 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
 
         launcher_text = (PROJECT_ROOT / "启动凡尘模组盒子.bat").read_text(encoding="utf-8")
         self.assertIn("一键安装到游戏.bat", launcher_text)
+
+        # Real cmd.exe /c headless self-check on 上传到Steam创意工坊.bat -CheckOnly
+        proc_pub_chk = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(PROJECT_ROOT / "上传到Steam创意工坊.bat"), "-CheckOnly"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc_pub_chk.returncode,
+            0,
+            f"上传到Steam创意工坊.bat -CheckOnly failed:\nSTDOUT:{proc_pub_chk.stdout}\nSTDERR:{proc_pub_chk.stderr}",
+        )
+        self.assertIn("自检通过", proc_pub_chk.stdout)
 
         # 5b. Independent Verifier Zero-Leak Privacy & Hygiene Audit on BOTH release .zip packages in dist/
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
@@ -805,6 +825,9 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
             self.assertTrue((clean_game / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").is_file())
             self.assertTrue((clean_game / "BepInEx" / "cache" / "FanChenRestartHelper" / "FanChenRestartHelper.dll").is_file())
             self.assertTrue((clean_game / "BepInEx" / "cache" / "FanChenModManager" / "rules.json").is_file())
+            installed_ver_file = clean_game / "BepInEx" / "cache" / "FanChenModManager" / "installed_self_version.txt"
+            self.assertTrue(installed_ver_file.is_file(), "install_ingame.ps1 must write installed_self_version.txt")
+            self.assertEqual(installed_ver_file.read_text(encoding="utf-8-sig").strip(), "1.0.0")
             installed_bridge = json.loads(
                 (clean_game / "BepInEx" / "config" / "FanChenModManager.bridge.json").read_text(encoding="utf-8")
             )
@@ -860,6 +883,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
             self.assertFalse((clean_game / "BepInEx" / "plugins" / "FanChenModManager.InGame").exists())
             self.assertFalse((clean_game / "BepInEx" / "patchers" / "FanChenModManager.Patcher").exists())
             self.assertFalse((clean_game / "BepInEx" / "cache" / "FanChenRestartHelper").exists())
+            self.assertFalse((clean_game / "BepInEx" / "cache" / "FanChenModManager").exists())
             self.assertFalse((clean_game / "BepInEx" / "config" / "FanChenModManager.bridge.json").exists())
             self.assertTrue(third_party_dll.is_file(), "Uninstall MUST preserve user's other BepInEx plugins!")
             self.assertTrue((clean_game / "BepInEx" / "core" / "BepInEx.Unity.IL2CPP.dll").is_file())
@@ -947,6 +971,322 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
 
         self.assertGreaterEqual(scanned_count, 55, f"Expected >=55 tracked repo files, scanned {scanned_count}")
         self.assertEqual(violations, [], "Forensic repo privacy/secret audit failed:\n  - " + "\n  - ".join(violations))
+
+        # 3) Walk EVERY staged file in dist/workshop_content/ + workshop_description_bbcode.txt + workshop_preview.jpg (#131/#132)
+        self.assertTrue(WORKSHOP_CONTENT_DIR.is_dir(), f"Missing {WORKSHOP_CONTENT_DIR}")
+        self_marker = WORKSHOP_CONTENT_DIR / "fanchen_manager_self.json"
+        self.assertTrue(self_marker.is_file(), "dist/workshop_content/fanchen_manager_self.json missing")
+        marker_data = json.loads(self_marker.read_text(encoding="utf-8"))
+        self.assertTrue(marker_data.get("self_package"))
+        self.assertEqual(marker_data.get("app"), "FanChenModManager")
+        self.assertEqual(marker_data.get("version"), "1.0.0")
+        self.assertTrue((WORKSHOP_CONTENT_DIR / "使用说明.txt").is_file())
+        self.assertTrue((WORKSHOP_CONTENT_DIR / "一键安装到游戏.bat").is_file())
+        self.assertTrue((WORKSHOP_CONTENT_DIR / "启动凡尘模组盒子.bat").is_file())
+        self.assertTrue(
+            (WORKSHOP_CONTENT_DIR / "fanchen_mm" / "prebuilt" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").is_file()
+        )
+        self.assertTrue((WORKSHOP_CONTENT_DIR / "fanchen_mm" / "prebuilt" / "bepinex_baseline" / "winhttp.dll").is_file())
+
+        self.assertTrue(WORKSHOP_BBCODE_FILE.is_file(), f"Missing {WORKSHOP_BBCODE_FILE}")
+        bbcode_txt = WORKSHOP_BBCODE_FILE.read_text(encoding="utf-8")
+        self.assertNotIn('"', bbcode_txt, "workshop_description_bbcode.txt must contain zero raw double-quotes for VDF safety")
+        self.assertIn("[h1]", bbcode_txt)
+        self.assertIn("https://github.com/quiet-lantern124/FanChenModManager", bbcode_txt)
+
+        self.assertTrue(WORKSHOP_PREVIEW_JPG.is_file(), f"Missing {WORKSHOP_PREVIEW_JPG}")
+        preview_sz = WORKSHOP_PREVIEW_JPG.stat().st_size
+        self.assertGreater(preview_sz, 10_000)
+        self.assertLess(preview_sz, 1_000_000, "SteamCMD workshop preview image MUST be < 1,000,000 bytes")
+
+        ws_forbidden_frags = (
+            "data/config.json",
+            "data/manager_state.json",
+            "data/deploy_manifest.json",
+            "data/pending_ops.json",
+            "data/workshop_meta_cache.json",
+            "data/ingame_catalog.json",
+            "data/backups",
+            "storagev1",
+            ".ref_cache",
+            "__pycache__",
+            "bepinex/interop/",
+            "logoutput.log",
+            *(tok.lower() for tok in dynamic_tokens),
+        )
+        strict_text_exts = {".json", ".cfg", ".ini", ".bat", ".cmd", ".ps1", ".md", ".txt", ".html", ".css", ".js"}
+
+        ws_files: list[tuple[str, Path]] = [
+            (p.relative_to(WORKSHOP_CONTENT_DIR).as_posix(), p)
+            for p in WORKSHOP_CONTENT_DIR.rglob("*")
+            if p.is_file()
+        ]
+        self.assertGreaterEqual(len(ws_files), 300, f"Expected >=300 staged files in dist/workshop_content, got {len(ws_files)}")
+        ws_files.append(("dist/workshop_description_bbcode.txt", WORKSHOP_BBCODE_FILE))
+        ws_files.append(("dist/workshop_preview.jpg", WORKSHOP_PREVIEW_JPG))
+
+        ws_violations: list[str] = []
+        for rel_norm, fp in ws_files:
+            low = rel_norm.lower()
+            for frag in ws_forbidden_frags:
+                if frag in low:
+                    ws_violations.append(f"Forbidden path `{rel_norm}` matched `{frag}`")
+            if low.endswith(".pdb"):
+                ws_violations.append(f"Debug symbol .pdb leaked in workshop kit: `{rel_norm}`")
+
+            raw = fp.read_bytes()
+            if low.endswith(".bat"):
+                if raw.startswith(b"\xef\xbb\xbf") or b"\r\n" not in raw or raw.replace(b"\r\n", b"").count(b"\n") != 0:
+                    ws_violations.append(f"Non-CRLF or BOM .bat in workshop kit: `{rel_norm}`")
+
+            mpdb_streams = _extract_embedded_mpdb_streams(raw)
+            if "fanchenmodmanager" in low and low.endswith((".dll", ".exe")) and mpdb_streams:
+                ws_violations.append(f"Embedded MPDB stream leaked in `{rel_norm}`")
+
+            for blob in (raw, *mpdb_streams):
+                blob_low = blob.lower()
+                for tok in dynamic_tokens:
+                    if tok.lower().encode("utf-8") in blob_low or tok.lower().encode("utf-16le") in blob_low:
+                        ws_violations.append(f"Machine fingerprint `{tok}` in workshop kit `{rel_norm}`")
+                for sre in secret_regexes:
+                    if sre.search(blob):
+                        ws_violations.append(f"Secret token matched in workshop kit `{rel_norm}`")
+
+            if fp.suffix.lower() in strict_text_exts:
+                for pref in (b"AQ.", b"AIza", b"sk-"):
+                    if pref in raw:
+                        ws_violations.append(f"Secret prefix `{pref!r}` in workshop kit `{rel_norm}`")
+                txt = raw.decode("utf-8-sig", errors="replace")
+                for word in FORBIDDEN_AUDIENCE_WORDS:
+                    if word in txt:
+                        ws_violations.append(f"Forbidden audience word `{word}` in workshop kit `{rel_norm}`")
+
+        self.assertEqual(ws_violations, [], "Workshop kit forensic audit failed:\n  - " + "\n  - ".join(ws_violations))
+
+    # ------------------------------------------------------------------
+    # 7. Workshop Self-Package Skip (`fanchen_manager_self.json`) & Seamless Preloader Self-Auto-Update (#131)
+    # ------------------------------------------------------------------
+    def test_workshop_self_package_skip_and_preloader_self_auto_update_e2e(self) -> None:
+        from fanchen_mm.deployer import get_ingame_bridge_status
+
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_self_upd_cs_") as tmp_str:
+            _populate_yanling_payload_mod(ws.workshop_dir, "3837637669")
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+
+            # Deploy baseline & initial v1.0.0 bridge binaries via Python deploy_mods
+            init_rules = load_rules(paths=paths)
+            init_state = load_state(paths)
+            init_mods = scan_all_mods(paths, state=init_state, rules=init_rules)
+            dep_init = deploy_mods(paths, init_mods, init_state, install_bepinex_if_missing=True)
+            self.assertTrue(dep_init.success, dep_init.to_dict())
+
+            ver_stamp = ws.game_dir / "BepInEx" / "cache" / "FanChenModManager" / "installed_self_version.txt"
+            self.assertTrue(ver_stamp.is_file(), "Python deploy_mods must write installed_self_version.txt")
+            self.assertEqual(ver_stamp.read_text(encoding="utf-8-sig").strip(), "1.0.0")
+
+            # Seed FanChenModManager's own subscribed Steam Workshop folder (`3899999999`) + local/appdata decoys!
+            # Include decoy `mod.json` + `spaces/` + `.dll` inside `3899999999` to prove `fanchen_manager_self.json`
+            # short-circuits BEFORE any native_ugc or bepinex_* classification can trigger!
+            self_ws_dir = ws.workshop_dir / "3899999999"
+            self_pb_dir = self_ws_dir / "fanchen_mm" / "prebuilt"
+            (self_pb_dir / "plugins" / "FanChenModManager.InGame").mkdir(parents=True, exist_ok=True)
+            (self_pb_dir / "patchers" / "FanChenModManager.Patcher").mkdir(parents=True, exist_ok=True)
+            (self_pb_dir / "helper").mkdir(parents=True, exist_ok=True)
+            (self_ws_dir / "rules").mkdir(parents=True, exist_ok=True)
+            (self_ws_dir / "spaces" / "10005" / "npc_100000").mkdir(parents=True, exist_ok=True)
+            (self_ws_dir / "mod.json").write_text('{"name":"DECOY_MUST_NEVER_SCAN_AS_UGC"}', encoding="utf-8")
+            (self_ws_dir / "一键安装到游戏.bat").write_bytes(b"@echo off\r\n")
+
+            v110_ingame_bytes = b"MZ-FANCHEN-INGAME-DLL-UPGRADED-V1_1_0-PAYLOAD"
+            v110_patcher_bytes = b"MZ-FANCHEN-PATCHER-DLL-UPGRADED-V1_1_0-PAYLOAD"
+            v110_helper_dll_bytes = b"MZ-FANCHEN-HELPER-DLL-UPGRADED-V1_1_0-PAYLOAD"
+            v110_helper_exe_bytes = b"MZ-FANCHEN-HELPER-EXE-UPGRADED-V1_1_0-PAYLOAD"
+            v110_helper_rt_bytes = b'{"runtimeOptions":{"tfm":"net6.0"}}\n'
+            base_rules_obj = json.loads((PROJECT_ROOT / "rules" / "rules.json").read_text(encoding="utf-8"))
+            base_rules_obj["schema_version_note"] = "workshop_hot_updated_v1_1_0"
+            v110_rules_bytes = (json.dumps(base_rules_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+            (self_ws_dir / "fanchen_manager_self.json").write_text(
+                json.dumps({"self_package": True, "app": "FanChenModManager", "version": "1.1.0"}, indent=2),
+                encoding="utf-8",
+            )
+            (self_pb_dir / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").write_bytes(v110_ingame_bytes)
+            (self_pb_dir / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").write_bytes(v110_patcher_bytes)
+            (self_pb_dir / "helper" / "FanChenRestartHelper.dll").write_bytes(v110_helper_dll_bytes)
+            (self_pb_dir / "helper" / "FanChenRestartHelper.exe").write_bytes(v110_helper_exe_bytes)
+            (self_pb_dir / "helper" / "FanChenRestartHelper.runtimeconfig.json").write_bytes(v110_helper_rt_bytes)
+            (self_ws_dir / "rules" / "rules.json").write_bytes(v110_rules_bytes)
+
+            # Also seed self-package markers in local_mods and appdata/Mods to verify full coverage
+            for extra_self in (
+                ws.manager_data_dir / "local_mods" / "fanchen_self_local",
+                ws.appdata_dir / "Mods" / "fanchen_self_appdata",
+            ):
+                extra_self.mkdir(parents=True, exist_ok=True)
+                (extra_self / "fanchen_manager_self.json").write_text('{"self_package":true,"version":"1.0.0"}', encoding="utf-8")
+                (extra_self / "mod.json").write_text('{"name":"DECOY_SELF"}', encoding="utf-8")
+
+            # 1) Python scan_all_mods MUST completely skip 3899999999 & local/appdata self packages!
+            py_mods = scan_all_mods(paths, state=load_state(paths), rules=load_rules(paths=paths))
+            py_ids = {m.id for m in py_mods}
+            py_names = {m.name for m in py_mods}
+            self.assertNotIn("3899999999", py_ids, f"Python scanner listed self Workshop package as user mod: {py_ids}")
+            self.assertFalse(any("fanchen_self" in mid for mid in py_ids), f"Python scanner listed local/appdata self package: {py_ids}")
+            self.assertNotIn("DECOY_MUST_NEVER_SCAN_AS_UGC", py_names)
+            self.assertIn("3837637669", py_ids, "Real Workshop mods must still be discovered normally")
+
+            # Seed older v1.0.0 bytes in game_dir so we can observe Preloader & Standalone self-upgrade to v1.1.0
+            dst_ingame = ws.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll"
+            dst_patcher = ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+            dst_helper = ws.game_dir / "BepInEx" / "cache" / "FanChenRestartHelper" / "FanChenRestartHelper.dll"
+            dst_rules = ws.game_dir / "BepInEx" / "cache" / "FanChenModManager" / "rules.json"
+            dst_ingame.write_bytes(b"MZ-OLD-V1_0_0-INGAME")
+            dst_patcher.write_bytes(b"MZ-OLD-V1_0_0-PATCHER")
+            dst_helper.write_bytes(b"MZ-OLD-V1_0_0-HELPER")
+            dst_rules.write_text('{"schema_version":1}', encoding="utf-8")
+            ver_stamp.write_text("1.0.0\n", encoding="utf-8")
+            write_bridge_config(paths)
+            # Ensure NO pending_ops.json exists — Preloader self-update MUST run on every normal game boot!
+            (ws.manager_data_dir / "pending_ops.json").unlink(missing_ok=True)
+            (ws.game_dir / "BepInEx" / "config" / "FanChenModManager.pending_ops.json").unlink(missing_ok=True)
+
+            # 2) Compile & execute x64 .NET 6 harness testing C# StandaloneModScanner + PendingOpsApplier + WorkshopSelfAutoUpdater
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "SelfUpdateHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            program_cs = r"""using System;
+using System.IO;
+using System.Linq;
+using FanChenModManager.Patcher;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("SELF_UPDATE_HARNESS ASSERT FAILED: " + msg);
+}
+
+string gameDir = args[0];
+string workshopDir = args[1];
+string appDataDir = args[2];
+string dataDir = args[3];
+
+// A. StandaloneModScanner MUST skip 3899999999 & local/appdata self packages
+var sp = StandalonePaths.FromGameRoot(gameDir, appDataDir, workshopDir, null, dataDir);
+var mods = StandaloneModScanner.ScanAllMods(sp);
+Assert(!mods.Any(m => m.Id == "3899999999"), "C# StandaloneModScanner listed 3899999999 self package!");
+Assert(!mods.Any(m => m.Id.Contains("fanchen_self", StringComparison.OrdinalIgnoreCase)), "C# scanner listed local/appdata self package!");
+Assert(!mods.Any(m => m.Name.Contains("DECOY", StringComparison.OrdinalIgnoreCase)), "C# scanner read decoy mod.json inside self package!");
+Assert(mods.Any(m => m.Id == "3837637669"), "C# scanner missed real Workshop mod 3837637669!");
+
+// B. Preloader boot (PendingOpsApplier.ApplyIfPending with NO pending_ops.json) upgrades InGame.dll, helper, & rules.json
+var bootRes = PendingOpsApplier.ApplyIfPending(gameDir);
+Assert(bootRes.Ok, "PendingOpsApplier.ApplyIfPending failed");
+Assert(WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir) == "1.1.0",
+    "Expected installed_self_version.txt == 1.1.0, got: " + WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir));
+
+// C. Out-of-process TryAutoUpdateFromWorkshop(isInProcessPreloader: false) also syncs Patcher.dll on SHA256 diff at 1.1.0
+var oopRes = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: false);
+Assert(oopRes.Checked && oopRes.Updated, "Expected out-of-process Patcher.dll sync to report Updated=true: " + oopRes.Message);
+Assert(oopRes.UpdatedFiles.Contains("FanChenModManager.Patcher.dll"), "Expected Patcher.dll in UpdatedFiles");
+
+// D. Second call when all hashes match is a clean no-op
+var noopRes = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: false);
+Assert(noopRes.Checked && !noopRes.Updated, "Expected idempotent no-op when already at 1.1.0 with identical SHA256");
+
+// E. Downgrade protection: older Workshop version 0.9.0 must NEVER overwrite installed 1.1.0
+string selfMarker = Path.Combine(workshopDir, "3899999999", "fanchen_manager_self.json");
+string origMarker = File.ReadAllText(selfMarker);
+try
+{
+    File.WriteAllText(selfMarker, "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"0.9.0\"}");
+    var downRes = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: false);
+    Assert(downRes.Checked && !downRes.Updated, "Older Workshop 0.9.0 must NOT downgrade installed 1.1.0!");
+    Assert(WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir) == "1.1.0", "Version stamp must stay 1.1.0");
+}
+finally
+{
+    File.WriteAllText(selfMarker, origMarker);
+}
+
+Console.WriteLine("WORKSHOP_SELF_SKIP_AND_AUTOUPDATE_CSHARP_OK");
+"""
+            (tmp_dir / "Program.cs").write_text(program_cs, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "SelfUpdateHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(ws.game_dir),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"SelfUpdate C# harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("WORKSHOP_SELF_SKIP_AND_AUTOUPDATE_CSHARP_OK", proc.stdout)
+
+            # Verify disk contents after C# Preloader + out-of-process self-update
+            self.assertEqual(dst_ingame.read_bytes(), v110_ingame_bytes)
+            self.assertEqual(dst_patcher.read_bytes(), v110_patcher_bytes)
+            self.assertEqual(dst_helper.read_bytes(), v110_helper_dll_bytes)
+            self.assertEqual(dst_rules.read_bytes(), v110_rules_bytes)
+            self.assertEqual(ver_stamp.read_text(encoding="utf-8-sig").strip(), "1.1.0")
+
+            # 3) Python desktop manager alignment: resolves effective prebuilt from v1.1.0 Workshop self-package
+            # so it reports outdated=False and NEVER downgrades Preloader's auto-updated v1.1.0 DLLs!
+            bridge_st = get_ingame_bridge_status(paths)
+            self.assertEqual(bridge_st["self_version"], "1.1.0")
+            self.assertEqual(bridge_st["installed_self_version"], "1.1.0")
+            self.assertFalse(bridge_st["outdated"], f"Desktop Python falsely flagged v1.1.0 Workshop binaries as outdated: {bridge_st}")
+
+            # Refresh manifest via deploy_mods and verify v1.1.0 binaries remain intact (not overwritten by local v1.0.0 PREBUILT_DIR)
+            dep_sync = deploy_mods(paths, scan_all_mods(paths, state=load_state(paths), rules=load_rules(paths=paths)), load_state(paths))
+            self.assertTrue(dep_sync.success, dep_sync.to_dict())
+            self.assertEqual(dst_ingame.read_bytes(), v110_ingame_bytes, "Python deploy_mods downgraded v1.1.0 Workshop InGame.dll!")
+            self.assertEqual(dst_patcher.read_bytes(), v110_patcher_bytes, "Python deploy_mods downgraded v1.1.0 Workshop Patcher.dll!")
+            dirty_after = compute_dirty_state(
+                paths,
+                scan_all_mods(paths, state=load_state(paths), rules=load_rules(paths=paths)),
+                load_state(paths),
+            )
+            self.assertFalse(dirty_after["is_dirty"], f"Unexpected dirty state after v1.1.0 sync: {dirty_after}")
 
 
 if __name__ == "__main__":

@@ -133,7 +133,8 @@ public static class StandaloneModScanner
             foreach (string modDir in wsDirs)
             {
                 string folderName = Path.GetFileName(modDir);
-                if (string.IsNullOrWhiteSpace(folderName))
+                if (string.IsNullOrWhiteSpace(folderName) ||
+                    WorkshopSelfAutoUpdater.IsManagerSelfPackageDirectory(modDir))
                 {
                     continue;
                 }
@@ -166,7 +167,8 @@ public static class StandaloneModScanner
             foreach (string ldir in localDirs)
             {
                 string slug = Path.GetFileName(ldir);
-                if (string.IsNullOrWhiteSpace(slug))
+                if (string.IsNullOrWhiteSpace(slug) ||
+                    WorkshopSelfAutoUpdater.IsManagerSelfPackageDirectory(ldir))
                 {
                     continue;
                 }
@@ -203,7 +205,8 @@ public static class StandaloneModScanner
                     string folder = Path.GetFileName(adir);
                     if (string.IsNullOrWhiteSpace(folder) ||
                         ManagedOverrideDirs.Contains(folder) ||
-                        folder.StartsWith("_fanchen_", StringComparison.OrdinalIgnoreCase))
+                        folder.StartsWith("_fanchen_", StringComparison.OrdinalIgnoreCase) ||
+                        WorkshopSelfAutoUpdater.IsManagerSelfPackageDirectory(adir))
                     {
                         continue;
                     }

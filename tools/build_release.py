@@ -195,6 +195,18 @@ _STRICT_CONFIG_DOC_SECRET_PREFIXES = (
     b"sk-",
 )
 
+# Copywriting guardrail: zero patronizing / audience-labeling words in packaged text
+_FORBIDDEN_AUDIENCE_WORDS = (
+    "轻度用户",
+    "重度用户",
+    "普通用户",
+    "新手",
+    "小白",
+    "高玩",
+    "专家模式",
+    "傻瓜式",
+)
+
 
 def _is_clean_baseline_relpath(rel_posix: str) -> bool:
     norm = rel_posix.replace("\\", "/").lstrip("/")
@@ -395,6 +407,7 @@ def build_full_release_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str
         "一键安装到游戏.bat",
         "启动凡尘模组盒子.bat",
         "README.md",
+        "LICENSE",
         "app.py",
         "tools/install_ingame.ps1",
         "rules/rules.json",
@@ -406,6 +419,8 @@ def build_full_release_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str
     ):
         src = PROJECT_ROOT / Path(rel)
         if not src.is_file():
+            if rel == "LICENSE":
+                continue
             raise FileNotFoundError(f"发布包缺少必要文件: {src}")
         files_to_pack.append((src, f"{root_prefix}/{rel}"))
 
@@ -454,6 +469,104 @@ def build_plugin_only_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str]
     return count
 
 
+def _audit_single_entry(
+    norm_name: str,
+    raw: bytes,
+    dynamic_personal_tokens: list[str],
+    dynamic_path_tokens_low: tuple[str, ...],
+) -> list[str]:
+    """Audit a single relative path and its raw bytes (including embedded MPDB decompression)."""
+    violations: list[str] = []
+    low_name = norm_name.lower()
+
+    for bad_tok in (*_FORBIDDEN_PATH_TOKENS, *dynamic_path_tokens_low):
+        if bad_tok and bad_tok in low_name:
+            violations.append(f"禁止归档路径 `{norm_name}` (命中规则 `{bad_tok}`)")
+    if low_name.endswith(".pdb"):
+        violations.append(f"禁止归档调试符号文件 `{norm_name}` (.pdb)")
+
+    ext = Path(norm_name).suffix.lower()
+    base_name_low = Path(norm_name).name.lower()
+
+    payloads_to_scan: list[tuple[str, bytes]] = [("raw", raw)]
+    if ext in {".dll", ".exe"}:
+        mpdb_streams = _extract_embedded_mpdb_streams(raw)
+        if mpdb_streams and base_name_low.startswith("fanchen"):
+            violations.append(
+                f"自编译组件 `{norm_name}` 仍内嵌 MPDB 调试符号流（应启用 <DebugType>none</DebugType>）"
+            )
+        for idx, stream_bytes in enumerate(mpdb_streams):
+            payloads_to_scan.append((f"mpdb[{idx}]", stream_bytes))
+
+    for layer_label, buf in payloads_to_scan:
+        buf_low = buf.lower()
+        for p_str in dynamic_personal_tokens:
+            p_low_utf8 = p_str.lower().encode("utf-8")
+            p_utf16 = p_str.encode("utf-16le")
+            p_low_utf16 = p_str.lower().encode("utf-16le")
+            if p_low_utf8 in buf_low or p_utf16 in buf or p_low_utf16 in buf:
+                violations.append(f"本机环境路径特征泄露 `{p_str}` 位于 `{norm_name}` ({layer_label})")
+
+        for secret_re in _REAL_SECRET_REGEXES:
+            m = secret_re.search(buf)
+            if m:
+                snippet = m.group(0).decode("latin1", errors="replace")
+                violations.append(f"疑似密钥泄露 `{snippet[:10]}...` 位于 `{norm_name}` ({layer_label})")
+
+    if ext in {".json", ".cfg", ".ini", ".bat", ".cmd", ".ps1", ".md", ".txt", ".html", ".css", ".js"}:
+        for pref in _STRICT_CONFIG_DOC_SECRET_PREFIXES:
+            if pref in raw:
+                violations.append(
+                    f"配置/文档文件 `{norm_name}` 出现疑似密钥前缀 `{pref.decode('ascii')}`"
+                )
+        text_decoded = raw.decode("utf-8-sig", errors="replace")
+        for fw in _FORBIDDEN_AUDIENCE_WORDS:
+            if fw in text_decoded:
+                violations.append(f"文案禁用受众词 `{fw}` 位于 `{norm_name}`")
+
+    if ext in {".bat", ".cmd"}:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            violations.append(f"批处理 `{norm_name}` 含 UTF-8 BOM")
+        if b"\r\n" not in raw or b"\n" in raw.replace(b"\r\n", b""):
+            violations.append(f"批处理 `{norm_name}` 含非 CRLF 换行")
+
+    return violations
+
+
+def audit_release_directory(dir_path: Path) -> dict[str, int]:
+    """Run strict Zero-Leak Privacy & Hygiene Audit over every file inside a staged release/workshop directory."""
+    if not dir_path.is_dir():
+        raise FileNotFoundError(f"未找到待审计的发布目录: {dir_path}")
+
+    violations: list[str] = []
+    entry_count = 0
+    total_bytes = 0
+    dynamic_personal_tokens = _compute_dynamic_personal_tokens()
+    dynamic_path_tokens_low = tuple(t.lower().replace("\\", "/") for t in dynamic_personal_tokens)
+
+    for root, _dirs, files in os.walk(dir_path):
+        for fname in sorted(files):
+            fpath = Path(root) / fname
+            rel_posix = fpath.relative_to(dir_path).as_posix()
+            raw = fpath.read_bytes()
+            entry_count += 1
+            total_bytes += len(raw)
+            violations.extend(
+                _audit_single_entry(
+                    rel_posix,
+                    raw,
+                    dynamic_personal_tokens,
+                    dynamic_path_tokens_low,
+                )
+            )
+
+    if violations:
+        joined = "\n  - ".join(violations)
+        raise AssertionError(f"[{dir_path.name}] 目录隐私与安全审计未通过:\n  - {joined}")
+
+    return {"entries": entry_count, "uncompressed_bytes": total_bytes}
+
+
 def audit_release_zip(zip_path: Path) -> dict[str, int]:
     """Run strict Zero-Leak Privacy & Hygiene Audit over every archive entry, raw bytes & embedded MPDB streams."""
     if not zip_path.is_file():
@@ -470,67 +583,23 @@ def audit_release_zip(zip_path: Path) -> dict[str, int]:
             norm_name = info.filename.replace("\\", "/")
             low_name = norm_name.lower()
 
-            for bad_tok in (*_FORBIDDEN_PATH_TOKENS, *dynamic_path_tokens_low):
-                if bad_tok and bad_tok in low_name:
-                    violations.append(f"禁止归档路径 `{norm_name}` (命中规则 `{bad_tok}`)")
-            if low_name.endswith(".pdb"):
-                violations.append(f"禁止归档调试符号文件 `{norm_name}` (.pdb)")
-
             if info.is_dir():
+                for bad_tok in (*_FORBIDDEN_PATH_TOKENS, *dynamic_path_tokens_low):
+                    if bad_tok and bad_tok in low_name:
+                        violations.append(f"禁止归档路径 `{norm_name}` (命中规则 `{bad_tok}`)")
                 continue
 
             entry_count += 1
             raw = zf.read(info)
             total_uncompressed += len(raw)
-            ext = Path(norm_name).suffix.lower()
-            base_name_low = Path(norm_name).name.lower()
-
-            # Collect raw byte buffer + any zlib-decompressed embedded MPDB Portable PDB streams
-            payloads_to_scan: list[tuple[str, bytes]] = [("raw", raw)]
-            if ext in {".dll", ".exe"}:
-                mpdb_streams = _extract_embedded_mpdb_streams(raw)
-                if mpdb_streams and base_name_low.startswith("fanchen"):
-                    violations.append(
-                        f"自编译组件 `{norm_name}` 仍内嵌 MPDB 调试符号流（应启用 <DebugType>none</DebugType>）"
-                    )
-                for idx, stream_bytes in enumerate(mpdb_streams):
-                    payloads_to_scan.append((f"mpdb[{idx}]", stream_bytes))
-
-            for layer_label, buf in payloads_to_scan:
-                buf_low = buf.lower()
-                # 1. Check dynamic personal username/workspace tokens in case-insensitive UTF-8 & UTF-16LE
-                for p_str in dynamic_personal_tokens:
-                    p_low_utf8 = p_str.lower().encode("utf-8")
-                    p_utf16 = p_str.encode("utf-16le")
-                    p_low_utf16 = p_str.lower().encode("utf-16le")
-                    if p_low_utf8 in buf_low or p_utf16 in buf or p_low_utf16 in buf:
-                        violations.append(
-                            f"本机环境路径特征泄露 `{p_str}` 位于 `{norm_name}` ({layer_label})"
-                        )
-
-                # 2. Check real API key regexes across ALL payloads
-                for secret_re in _REAL_SECRET_REGEXES:
-                    m = secret_re.search(buf)
-                    if m:
-                        snippet = m.group(0).decode("latin1", errors="replace")
-                        violations.append(
-                            f"疑似密钥泄露 `{snippet[:10]}...` 位于 `{norm_name}` ({layer_label})"
-                        )
-
-            # 3. In non-code config/doc/script files, even raw prefixes `AQ.` / `AIza` / `sk-` are forbidden
-            if ext in {".json", ".cfg", ".ini", ".bat", ".cmd", ".ps1", ".md", ".txt", ".html", ".css", ".js"}:
-                for pref in _STRICT_CONFIG_DOC_SECRET_PREFIXES:
-                    if pref in raw:
-                        violations.append(
-                            f"配置/文档文件 `{norm_name}` 出现疑似密钥前缀 `{pref.decode('ascii')}`"
-                        )
-
-            # 4. Verify .bat files inside archive remain strict CRLF without BOM
-            if ext in {".bat", ".cmd"}:
-                if raw.startswith(b"\xef\xbb\xbf"):
-                    violations.append(f"归档内批处理 `{norm_name}` 含 UTF-8 BOM")
-                if b"\r\n" not in raw or b"\n" in raw.replace(b"\r\n", b""):
-                    violations.append(f"归档内批处理 `{norm_name}` 含非 CRLF 换行")
+            violations.extend(
+                _audit_single_entry(
+                    norm_name,
+                    raw,
+                    dynamic_personal_tokens,
+                    dynamic_path_tokens_low,
+                )
+            )
 
     if violations:
         joined = "\n  - ".join(violations)

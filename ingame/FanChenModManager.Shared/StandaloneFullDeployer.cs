@@ -320,6 +320,11 @@ public static class StandaloneFullDeployer
 
         if (operations.Count == 0 && pendingFiles.Count == 0 && !forceReextract)
         {
+            WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(
+                paths,
+                isInProcessPreloader: false,
+                logInfo: logInfo,
+                logWarn: logWarn);
             // Still ensure catalog & bridge are fresh on disk
             ExportInGameCatalog(paths, state, rules, syncToGameDir: true);
             return new StandaloneDeployResult
@@ -2014,6 +2019,24 @@ public static class StandaloneFullDeployer
         }
 
         bool installed = File.Exists(destInGameDll);
+        if (installed)
+        {
+            string localSelfVersion = ReadLocalSelfVersion(paths);
+            string existingInstalledVer = WorkshopSelfAutoUpdater.ReadInstalledSelfVersion(gameDir);
+            if (string.IsNullOrWhiteSpace(existingInstalledVer) ||
+                WorkshopSelfAutoUpdater.CompareVersions(localSelfVersion, existingInstalledVer) >= 0)
+            {
+                WorkshopSelfAutoUpdater.WriteInstalledSelfVersion(gameDir, localSelfVersion);
+            }
+
+            // If a subscribed Steam Workshop self-package has a strictly newer version, let it upgrade seamlessly
+            WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(
+                paths,
+                isInProcessPreloader: false,
+                logInfo: logInfo);
+            installed = File.Exists(destInGameDll);
+        }
+
         manifest["ingame_bridge_state"] = new JsonObject
         {
             ["enabled"] = true,
@@ -2023,6 +2046,21 @@ public static class StandaloneFullDeployer
         {
             logInfo?.Invoke("Synced In-Game Title-Screen Bridge binaries.");
         }
+    }
+
+    private static string ReadLocalSelfVersion(StandalonePaths paths)
+    {
+        if (!string.IsNullOrWhiteSpace(paths.ManagerRoot))
+        {
+            string selfJson = Path.Combine(paths.ManagerRoot!, WorkshopSelfAutoUpdater.SelfMarkerFileName);
+            JsonObject? obj = StandaloneJsonHelper.TryParseJsonObjectFile(selfJson);
+            string? ver = StandaloneJsonHelper.GetString(obj, "version");
+            if (!string.IsNullOrWhiteSpace(ver))
+            {
+                return ver!.Trim();
+            }
+        }
+        return WorkshopSelfAutoUpdater.DefaultInitialSelfVersion;
     }
 
     private static string? ResolvePrebuiltDirectory(StandalonePaths paths)
