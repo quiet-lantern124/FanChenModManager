@@ -38,14 +38,61 @@ public static class StandaloneFullDeployer
     private static readonly HashSet<string> IgnoredInstallerRootFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "安装.bat",
+        "install.bat",
         "install.ps1",
         "卸载.bat",
+        "uninstall.bat",
         "uninstall.ps1",
         "component.txt",
         "一键安装.bat",
         "一键修复.bat",
         "安装到bepinex.bat",
         "changelog.txt",
+        "fanchen_manager_self.json",
+    };
+
+    private static readonly HashSet<string> TopLevelClutterDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "source",
+        "src",
+        ".git",
+        ".github",
+        "docs",
+        "licenses",
+    };
+
+    private static readonly HashSet<string> TopLevelClutterExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".md",
+        ".csproj",
+        ".sln",
+        ".pdb",
+        ".cs",
+    };
+
+    private static readonly string[] TopLevelClutterDocPrefixes =
+    {
+        "license",
+        "readme",
+        "changelog",
+        "third_party_notices",
+    };
+
+    private static readonly string[] TopLevelClutterMediaPrefixes =
+    {
+        "preview.",
+        "cover.",
+        "icon.",
+    };
+
+    private static readonly EnumerationOptions FingerprintEnumOptions = new()
+    {
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
     };
 
     private static readonly string[] ZipUiSkinPatterns =
@@ -125,6 +172,25 @@ public static class StandaloneFullDeployer
                             string desc = StandaloneJsonHelper.GetString(opItem, "description") ?? "";
                             SaveProfileInStateObject(state, profName, enabledIds, desc);
                             appliedCount++;
+                        }
+                        break;
+                    }
+
+                    case "delete_profile":
+                    {
+                        string profName = (StandaloneJsonHelper.GetString(opItem, "profile_name")
+                                           ?? StandaloneJsonHelper.GetString(opItem, "name")
+                                           ?? "").Trim();
+                        if (!string.IsNullOrEmpty(profName))
+                        {
+                            if (DeleteProfileInStateObject(state, profName, out string delMsg))
+                            {
+                                appliedCount++;
+                            }
+                            else
+                            {
+                                opWarnings.Add(delMsg);
+                            }
                         }
                         break;
                     }
@@ -465,15 +531,18 @@ public static class StandaloneFullDeployer
                     {
                         AddContractRef(contractRefs, result.ProtectedContracts, contract, mod.Id);
                     }
-                    if (deployedManifestMods[mod.Id] is not JsonObject)
+                    JsonObject entryObj = deployedManifestMods[mod.Id] as JsonObject ?? new JsonObject
                     {
-                        deployedManifestMods[mod.Id] = new JsonObject
-                        {
-                            ["mod_type"] = mod.ModType,
-                            ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
-                            ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
-                        };
+                        ["mod_type"] = mod.ModType,
+                        ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
+                        ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
+                    };
+                    string? fastFp = ComputeModSourceFingerprint(mod);
+                    if (!string.IsNullOrEmpty(fastFp))
+                    {
+                        entryObj["source_fingerprint"] = fastFp;
                     }
+                    deployedManifestMods[mod.Id] = entryObj;
                     result.DeployedMods.Add(mod.Id);
                     logInfo?.Invoke($"Enabled deployed code mod '{mod.Name}' ({mod.Id}).");
                     continue;
@@ -526,13 +595,19 @@ public static class StandaloneFullDeployer
                     AddContractRef(contractRefs, result.ProtectedContracts, contract, mod.Id);
                 }
 
-                deployedManifestMods[mod.Id] = new JsonObject
+                var manifestEntry = new JsonObject
                 {
                     ["mod_type"] = mod.ModType,
                     ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
                     ["files"] = StandaloneJsonHelper.ToJsonArray(filesCopied),
                     ["contracts"] = StandaloneJsonHelper.ToJsonArray(contractsCopied),
                 };
+                string? deployedFp = ComputeModSourceFingerprint(mod);
+                if (!string.IsNullOrEmpty(deployedFp))
+                {
+                    manifestEntry["source_fingerprint"] = deployedFp;
+                }
+                deployedManifestMods[mod.Id] = manifestEntry;
                 result.DeployedMods.Add(mod.Id);
             }
             else
@@ -738,6 +813,28 @@ public static class StandaloneFullDeployer
         return rec;
     }
 
+    public static bool TrySaveProfile(
+        StandalonePaths paths,
+        string name,
+        IReadOnlyList<string> enabledIds,
+        string description,
+        out StandaloneProfileRecord? saved,
+        out string message)
+    {
+        saved = null;
+        try
+        {
+            saved = SaveProfile(paths, name, enabledIds, description);
+            message = $"已保存配置方案「{saved.Name}」。";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            return false;
+        }
+    }
+
     public static JsonObject ApplyProfile(StandalonePaths paths, string name)
     {
         paths.FillFallbacks();
@@ -752,23 +849,11 @@ public static class StandaloneFullDeployer
     {
         paths.FillFallbacks();
         JsonObject state = StandaloneModScanner.LoadStateOrDefault(paths);
-        if (state["profiles"] is not JsonObject profs || profs[name] is not JsonObject target)
+        if (!DeleteProfileInStateObject(state, name, out message))
         {
-            message = $"配置方案「{name}」不存在。";
             return false;
-        }
-        if (StandaloneJsonHelper.GetBool(target, "builtin", false))
-        {
-            message = $"内置方案「{name}」不可删除。";
-            return false;
-        }
-        profs.Remove(name);
-        if (string.Equals(StandaloneJsonHelper.GetString(state, "active_profile"), name, StringComparison.Ordinal))
-        {
-            state["active_profile"] = "默认方案";
         }
         StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveStatePath, state);
-        message = $"已删除配置方案「{name}」。";
         return true;
     }
 
@@ -1125,6 +1210,9 @@ public static class StandaloneFullDeployer
         JsonObject disabledUgcRecords = manifest["disabled_ugc_mods"] is JsonObject du
             ? (JsonObject)JsonNode.Parse(du.ToJsonString())!
             : new JsonObject();
+        JsonObject ugcSourceFingerprints = manifest["ugc_source_fingerprints"] is JsonObject existingUgcFp
+            ? (JsonObject)JsonNode.Parse(existingUgcFp.ToJsonString())!
+            : new JsonObject();
 
         foreach (StandaloneModRecord mod in ugcMods)
         {
@@ -1139,6 +1227,11 @@ public static class StandaloneFullDeployer
                 mod.Enabled = true;
                 mod.Deployed = true;
                 mod.IsUgcDisabledOnDisk = false;
+                string? ugcFp = ComputeModSourceFingerprint(mod);
+                if (!string.IsNullOrEmpty(ugcFp))
+                {
+                    ugcSourceFingerprints[mod.Id] = ugcFp;
+                }
             }
             else
             {
@@ -1158,6 +1251,7 @@ public static class StandaloneFullDeployer
                         ["disabled_at"] = StandaloneJsonHelper.NowIsoUtc(),
                     };
                 }
+                ugcSourceFingerprints.Remove(mod.Id);
                 mod.Enabled = false;
                 mod.Deployed = false;
                 mod.IsUgcDisabledOnDisk = true;
@@ -1165,6 +1259,7 @@ public static class StandaloneFullDeployer
         }
 
         manifest["disabled_ugc_mods"] = disabledUgcRecords;
+        manifest["ugc_source_fingerprints"] = ugcSourceFingerprints;
         int slots = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
         result.UgcOverrideSlots = slots;
         if (slots > 0)
@@ -1188,21 +1283,38 @@ public static class StandaloneFullDeployer
             return (deployedFiles, new List<string>());
         }
 
+        bool isDirectMod = mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase);
+        bool hasRootBepInEx = isDirectMod && FindChildDirCaseInsensitive(sourceRoot, "BepInEx") != null;
+        bool looseDirectMode = isDirectMod && !hasRootBepInEx;
+        string defaultDirectSubdir = DeriveDirectPluginSubdir(mod, sourceRoot);
+
         foreach (string srcFile in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
         {
-            string rel = Path.GetRelativePath(sourceRoot, srcFile).Replace('\\', '/');
+            string rawRel = Path.GetRelativePath(sourceRoot, srcFile).Replace('\\', '/');
             string fname = Path.GetFileName(srcFile);
 
-            if (mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase) &&
-                !rel.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase))
+            if (IsBaselineRelPath(rawRel))
             {
-                if (rules.IsSharedContract(fname))
+                result.StrippedBepInExFiles++;
+                continue;
+            }
+            if (isDirectMod && IsTopLevelClutterRelPath(rawRel))
+            {
+                continue;
+            }
+
+            string rel = rawRel;
+            if (isDirectMod && !rel.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!rel.Contains('/') && rules.IsSharedContract(fname))
                 {
                     rel = $"BepInEx/plugins/{fname}";
                 }
-                else if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                else if (looseDirectMode || fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                 {
-                    string subdir = mod.PluginDirs.Count > 0 ? mod.PluginDirs[0] : Path.GetFileNameWithoutExtension(fname);
+                    string subdir = !string.IsNullOrWhiteSpace(defaultDirectSubdir)
+                        ? defaultDirectSubdir
+                        : Path.GetFileNameWithoutExtension(fname);
                     rel = $"BepInEx/plugins/{subdir}/{rel}";
                 }
             }
@@ -1857,6 +1969,8 @@ public static class StandaloneFullDeployer
                 "HideManagerGameObject = true\n\n" +
                 "[IL2CPP]\n" +
                 $"UnityBaseLibrariesSource = {unityLibsZip}\n\n" +
+                "[Logging.Console]\n" +
+                "Enabled = false\n\n" +
                 "[Logging.Disk]\n" +
                 "Enabled = true\n";
             File.WriteAllText(cfgPath, content, Utf8NoBom);
@@ -2379,6 +2493,513 @@ public static class StandaloneFullDeployer
         return !norm.Contains('/') && IgnoredInstallerRootFiles.Contains(norm);
     }
 
+    private static bool IsTopLevelClutterRelPath(string rawSourceRel)
+    {
+        string norm = rawSourceRel.Replace('\\', '/').TrimStart('/');
+        if (string.IsNullOrEmpty(norm))
+        {
+            return true;
+        }
+        // Guardrail: NEVER filter anything inside BepInEx/ (e.g. A1IndexTTSMod scripts/*.ps1)!
+        if (norm.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        int slashIdx = norm.IndexOf('/');
+        if (slashIdx >= 0)
+        {
+            string topDir = norm.Substring(0, slashIdx);
+            return TopLevelClutterDirs.Contains(topDir);
+        }
+
+        if (norm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (IgnoredInstallerRootFiles.Contains(norm))
+        {
+            return true;
+        }
+        string ext = Path.GetExtension(norm);
+        if (!string.IsNullOrEmpty(ext) && TopLevelClutterExtensions.Contains(ext))
+        {
+            return true;
+        }
+        foreach (string docPref in TopLevelClutterDocPrefixes)
+        {
+            if (norm.Equals(docPref, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(docPref + ".", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(docPref + "_", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(docPref + "-", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        foreach (string mediaPref in TopLevelClutterMediaPrefixes)
+        {
+            if (norm.StartsWith(mediaPref, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string DeriveDirectPluginSubdir(StandaloneModRecord mod, string sourceRoot)
+    {
+        if (mod.PluginDirs.Count > 0 && !string.IsNullOrWhiteSpace(mod.PluginDirs[0]))
+        {
+            return mod.PluginDirs[0];
+        }
+        if (mod.DllFiles.Count > 0 && !string.IsNullOrWhiteSpace(mod.DllFiles[0]))
+        {
+            return Path.GetFileNameWithoutExtension(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(mod.DllFiles[0])));
+        }
+        try
+        {
+            string? firstDll = Directory.GetFiles(sourceRoot, "*.dll", SearchOption.TopDirectoryOnly)
+                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(firstDll))
+            {
+                return Path.GetFileNameWithoutExtension(firstDll);
+            }
+        }
+        catch
+        {
+            // Fallback below
+        }
+        return Path.GetFileName(sourceRoot.TrimEnd('\\', '/'));
+    }
+
+    /// <summary>
+    /// Cross-language deterministic fast source fingerprint matching Python deployer.py 100%:
+    /// SHA256(sorted "posix_rel|size|mtime_int_sec\n")[:24] (UTC integer seconds).
+    /// For bepinex_zip, hashes ONLY the target .zip entry "zip_name|size|mtime_int_sec\n" without extracting.
+    /// </summary>
+    public static string? ComputeModSourceFingerprint(StandaloneModRecord mod)
+    {
+        if (mod == null)
+        {
+            return null;
+        }
+        if (mod.ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(mod.ZipPath) &&
+            File.Exists(mod.ZipPath))
+        {
+            return ComputeZipSourceFingerprint(mod.ZipPath!);
+        }
+        if (!string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath))
+        {
+            return ComputeDirectorySourceFingerprint(mod.SourcePath);
+        }
+        return null;
+    }
+
+    public static string? ComputeZipSourceFingerprint(string zipPath)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+        {
+            return null;
+        }
+        try
+        {
+            var fi = new FileInfo(zipPath);
+            long mtimeSec = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+            string payload = $"{fi.Name}|{fi.Length}|{mtimeSec}\n";
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+            return Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 24);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string? ComputeDirectorySourceFingerprint(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            return null;
+        }
+        try
+        {
+            var di = new DirectoryInfo(directoryPath);
+            var entries = new List<(string Rel, string Line)>();
+            foreach (FileInfo fi in di.EnumerateFiles("*", FingerprintEnumOptions))
+            {
+                string posixRel = Path.GetRelativePath(directoryPath, fi.FullName).Replace('\\', '/');
+                long mtimeSec = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+                entries.Add((posixRel, $"{posixRel}|{fi.Length}|{mtimeSec}\n"));
+            }
+            if (entries.Count == 0)
+            {
+                return null;
+            }
+            entries.Sort((a, b) => string.CompareOrdinal(a.Rel, b.Rel));
+
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            foreach (var entry in entries)
+            {
+                sha.AppendData(Encoding.UTF8.GetBytes(entry.Line));
+            }
+            byte[] hash = sha.GetHashAndReset();
+            return Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 24);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Preloader hot-sync for enabled third-party Workshop/local mods before Chainloader locks plugins/.
+    /// Lazily backfills missing v1.0.0 source_fingerprint without recopying, updates changed enabled code mods
+    /// in-place while strictly preserving user .cfg / runtime folders, never deletes plugin directories wholesale,
+    /// isolates per-mod errors (e.g. unsubscribed missing folders or locked files), and refreshes _fanchen_override
+    /// when a winning native_ugc pack changes.
+    /// </summary>
+    public static StandalonePreloaderSyncResult SyncUpdatedModsBeforeChainloader(
+        StandalonePaths paths,
+        Action<string>? logInfo = null,
+        Action<string>? logWarn = null)
+    {
+        var syncRes = new StandalonePreloaderSyncResult();
+        if (paths == null)
+        {
+            return syncRes;
+        }
+
+        StandaloneJsonHelper.EnsureCodePagesRegistered();
+        paths.FillFallbacks();
+
+        string? gameDir = paths.GameDir;
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return syncRes;
+        }
+        if (!File.Exists(paths.EffectiveManifestPath))
+        {
+            return syncRes;
+        }
+
+        JsonObject? manifest = StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveManifestPath);
+        if (manifest == null)
+        {
+            return syncRes;
+        }
+
+        syncRes.Checked = true;
+        StandaloneNpcAndRulesDb rules = StandaloneNpcAndRulesDb.Load(paths);
+        JsonObject state = StandaloneModScanner.LoadStateOrDefault(paths);
+        List<StandaloneModRecord> allMods = StandaloneModScanner.ScanAllMods(paths, state, rules);
+
+        JsonObject deployedManifestMods = manifest["deployed_mods"] is JsonObject dm
+            ? (JsonObject)JsonNode.Parse(dm.ToJsonString())!
+            : new JsonObject();
+
+        var contractRefs = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (manifest["contract_refs"] is JsonObject crObj)
+        {
+            foreach (var kv in crObj)
+            {
+                contractRefs[kv.Key] = StandaloneJsonHelper.ReadStringList(kv.Value);
+            }
+        }
+
+        bool manifestChanged = false;
+        var tempDeployRes = new StandaloneDeployResult();
+
+        // 1. Enabled third-party code mods
+        foreach (StandaloneModRecord mod in allMods)
+        {
+            if (!mod.IsCodeMod || !mod.Enabled ||
+                mod.Source.Equals("installed", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(mod.SourcePath) || !Directory.Exists(mod.SourcePath))
+                {
+                    continue;
+                }
+                if (mod.IsDisabledOnDisk || HasDisabledPluginDllOnDisk(gameDir!, mod, rules))
+                {
+                    // Never resurrect a mod explicitly disabled as .dll.disabled on disk
+                    continue;
+                }
+
+                string? currentFp = ComputeModSourceFingerprint(mod);
+                if (string.IsNullOrEmpty(currentFp))
+                {
+                    continue;
+                }
+
+                JsonObject? rec = deployedManifestMods[mod.Id] as JsonObject;
+                if (rec == null)
+                {
+                    if (!mod.Deployed)
+                    {
+                        continue;
+                    }
+                    // Lazy backfill for deployed mod missing manifest entry
+                    deployedManifestMods[mod.Id] = new JsonObject
+                    {
+                        ["mod_type"] = mod.ModType,
+                        ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
+                        ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
+                        ["source_fingerprint"] = currentFp,
+                    };
+                    manifestChanged = true;
+                    syncRes.BackfilledFingerprintsCount++;
+                    continue;
+                }
+
+                string? prevFp = StandaloneJsonHelper.GetString(rec, "source_fingerprint");
+                if (string.IsNullOrWhiteSpace(prevFp))
+                {
+                    // Backward-compatible v1.0.0 lazy backfill: record fingerprint without recopying
+                    rec["source_fingerprint"] = currentFp;
+                    manifestChanged = true;
+                    syncRes.BackfilledFingerprintsCount++;
+                    continue;
+                }
+
+                if (string.Equals(prevFp, currentFp, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // Source changed! Bypass fast-path and hot-sync in-place while preserving user configs & runtime dirs.
+                List<string> filesCopied = new();
+                List<string> contractsCopied = new();
+
+                if (mod.ModType.Equals("bepinex_mirror", StringComparison.OrdinalIgnoreCase))
+                {
+                    string mirrorSrc = Path.Combine(mod.SourcePath, string.IsNullOrWhiteSpace(mod.MirrorRoot) ? "A1" : mod.MirrorRoot!);
+                    if (!Directory.Exists(mirrorSrc))
+                    {
+                        continue;
+                    }
+                    (filesCopied, contractsCopied) = DeployFromDirectory(mirrorSrc, gameDir!, mod, rules, tempDeployRes);
+                }
+                else if (mod.ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.IsNullOrWhiteSpace(mod.ZipPath) || !File.Exists(mod.ZipPath))
+                    {
+                        continue;
+                    }
+                    string toolsDir = Path.Combine(paths.EffectiveManagerDataDir, "tools", mod.Id.Replace(':', '_'));
+                    (filesCopied, contractsCopied) = DeployFromZip(
+                        mod.ZipPath!,
+                        mod.ZipRootPrefix ?? "",
+                        gameDir!,
+                        toolsDir,
+                        mod,
+                        rules,
+                        tempDeployRes);
+                }
+                else if (mod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase))
+                {
+                    (filesCopied, contractsCopied) = DeployFromPayloadDirectory(mod.SourcePath, gameDir!, mod, rules, tempDeployRes);
+                }
+                else if (mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase))
+                {
+                    (filesCopied, contractsCopied) = DeployFromDirectory(mod.SourcePath, gameDir!, mod, rules, tempDeployRes);
+                }
+                else
+                {
+                    continue;
+                }
+
+                foreach (string contract in contractsCopied)
+                {
+                    AddContractRef(contractRefs, tempDeployRes.ProtectedContracts, contract, mod.Id);
+                }
+
+                rec["mod_type"] = mod.ModType;
+                rec["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs);
+                rec["files"] = StandaloneJsonHelper.ToJsonArray(filesCopied);
+                rec["contracts"] = StandaloneJsonHelper.ToJsonArray(contractsCopied);
+                rec["source_fingerprint"] = currentFp;
+                deployedManifestMods[mod.Id] = rec;
+
+                manifestChanged = true;
+                syncRes.UpdatedCodeModsCount++;
+                syncRes.UpdatedModIds.Add(mod.Id);
+                logInfo?.Invoke($"Preloader hot-synced updated mod '{mod.Name}' ({mod.Id}): {filesCopied.Count} file(s).");
+            }
+            catch (Exception ex)
+            {
+                // Fault isolation: keep previous source_fingerprint intact so next launch retries cleanly
+                string w = $"Skipped preloader hot-sync for '{mod.Name}' ({mod.Id}): {ex.Message}";
+                syncRes.Warnings.Add(w);
+                logWarn?.Invoke(w);
+            }
+        }
+
+        // 2. Enabled native_ugc packs (refresh _fanchen_override if a winning pack updated)
+        List<StandaloneModRecord> ugcMods = allMods.Where(m => m.IsNativeUgc).ToList();
+        JsonObject ugcFps = manifest["ugc_source_fingerprints"] is JsonObject existingUgcFps
+            ? (JsonObject)JsonNode.Parse(existingUgcFps.ToJsonString())!
+            : new JsonObject();
+
+        var winningModIds = new HashSet<string>(StringComparer.Ordinal);
+        if (manifest["ugc_override_state"] is JsonObject uos && uos["winning_slots"] is JsonObject wsObj)
+        {
+            foreach (var kv in wsObj)
+            {
+                string wid = (StandaloneJsonHelper.GetString(wsObj, kv.Key) ?? "").Trim();
+                if (!string.IsNullOrEmpty(wid))
+                {
+                    winningModIds.Add(wid);
+                }
+            }
+        }
+
+        bool needRefreshUgcOverride = false;
+        foreach (StandaloneModRecord mod in ugcMods)
+        {
+            if (!mod.Enabled || mod.IsUgcDisabledOnDisk)
+            {
+                continue;
+            }
+            try
+            {
+                if (string.IsNullOrWhiteSpace(mod.SourcePath) || !Directory.Exists(mod.SourcePath))
+                {
+                    continue;
+                }
+                string? currentFp = ComputeModSourceFingerprint(mod);
+                if (string.IsNullOrEmpty(currentFp))
+                {
+                    continue;
+                }
+
+                string? prevFp = StandaloneJsonHelper.GetString(ugcFps, mod.Id);
+                if (string.IsNullOrWhiteSpace(prevFp))
+                {
+                    ugcFps[mod.Id] = currentFp;
+                    manifestChanged = true;
+                    syncRes.BackfilledFingerprintsCount++;
+                    continue;
+                }
+                if (string.Equals(prevFp, currentFp, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                ugcFps[mod.Id] = currentFp;
+                manifestChanged = true;
+                if (winningModIds.Contains(mod.Id))
+                {
+                    needRefreshUgcOverride = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                string w = $"Skipped UGC fingerprint check for '{mod.Name}' ({mod.Id}): {ex.Message}";
+                syncRes.Warnings.Add(w);
+                logWarn?.Invoke(w);
+            }
+        }
+
+        if (needRefreshUgcOverride)
+        {
+            try
+            {
+                int slots = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
+                syncRes.RefreshedUgcOverrides = true;
+                manifestChanged = true;
+                logInfo?.Invoke($"Preloader refreshed _fanchen_override ({slots} winning slot(s)).");
+            }
+            catch (Exception ex)
+            {
+                string w = $"Skipped preloader _fanchen_override refresh: {ex.Message}";
+                syncRes.Warnings.Add(w);
+                logWarn?.Invoke(w);
+            }
+        }
+
+        if (manifestChanged)
+        {
+            var newContractRefsObj = new JsonObject();
+            foreach (var kv in contractRefs)
+            {
+                newContractRefsObj[kv.Key] = StandaloneJsonHelper.ToJsonArray(kv.Value);
+            }
+            manifest["deployed_mods"] = deployedManifestMods;
+            manifest["contract_refs"] = newContractRefsObj;
+            manifest["ugc_source_fingerprints"] = ugcFps;
+            StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
+        }
+
+        if (syncRes.UpdatedCodeModsCount > 0 || syncRes.RefreshedUgcOverrides)
+        {
+            try
+            {
+                ExportInGameCatalog(paths, state, rules, syncToGameDir: true);
+            }
+            catch (Exception ex)
+            {
+                logWarn?.Invoke($"Preloader catalog refresh skipped: {ex.Message}");
+            }
+        }
+
+        return syncRes;
+    }
+
+    private static bool HasDisabledPluginDllOnDisk(string gameDir, StandaloneModRecord mod, StandaloneNpcAndRulesDb rules)
+    {
+        string pluginsRoot = Path.Combine(gameDir, "BepInEx", "plugins");
+        if (!Directory.Exists(pluginsRoot))
+        {
+            return false;
+        }
+        try
+        {
+            foreach (string pdirName in mod.PluginDirs)
+            {
+                string pdir = Path.Combine(pluginsRoot, pdirName);
+                if (!Directory.Exists(pdir))
+                {
+                    continue;
+                }
+                bool anyActive = false;
+                bool anyDisabled = false;
+                foreach (string f in Directory.EnumerateFiles(pdir, "*", SearchOption.AllDirectories))
+                {
+                    if (rules.IsProtectedInternalOrContractDll(f, pluginsRoot))
+                    {
+                        continue;
+                    }
+                    string lname = Path.GetFileName(f).ToLowerInvariant();
+                    if (lname.EndsWith(".dll", StringComparison.Ordinal))
+                    {
+                        anyActive = true;
+                    }
+                    else if (lname.EndsWith(".dll.disabled", StringComparison.Ordinal) ||
+                             lname.EndsWith(".dll.off", StringComparison.Ordinal))
+                    {
+                        anyDisabled = true;
+                    }
+                }
+                if (anyDisabled && !anyActive)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
     private static bool MatchesUiSkinAsset(string relPosix)
     {
         if (relPosix.Contains('/'))
@@ -2451,8 +3072,11 @@ public static class StandaloneFullDeployer
         StandaloneModScanner.EnsureBuiltinVanillaProfile(state);
         JsonObject profs = EnsureJsonObject(state, "profiles");
         JsonObject? existing = profs[cleanName] as JsonObject;
+        if (existing != null && StandaloneJsonHelper.GetBool(existing, "builtin", false))
+        {
+            throw new InvalidOperationException($"内置方案「{cleanName}」不可覆盖。");
+        }
         string now = StandaloneJsonHelper.NowIsoUtc();
-        bool isBuiltin = StandaloneJsonHelper.GetBool(existing, "builtin", false);
         string createdAt = StandaloneJsonHelper.GetString(existing, "created_at") ?? now;
         string desc = !string.IsNullOrEmpty(description)
             ? description
@@ -2464,12 +3088,40 @@ public static class StandaloneFullDeployer
             Name = cleanName,
             EnabledIds = dedup,
             Description = desc,
-            Builtin = isBuiltin,
+            Builtin = false,
             CreatedAt = createdAt,
             UpdatedAt = now,
         };
         profs[cleanName] = rec.ToJsonObject();
         return rec;
+    }
+
+    private static bool DeleteProfileInStateObject(JsonObject state, string name, out string message)
+    {
+        string cleanName = (name ?? "").Trim();
+        if (string.IsNullOrEmpty(cleanName))
+        {
+            message = "配置方案名称不能为空。";
+            return false;
+        }
+        StandaloneModScanner.EnsureBuiltinVanillaProfile(state);
+        if (state["profiles"] is not JsonObject profs || profs[cleanName] is not JsonObject target)
+        {
+            message = $"配置方案「{cleanName}」不存在。";
+            return false;
+        }
+        if (StandaloneJsonHelper.GetBool(target, "builtin", false))
+        {
+            message = $"内置方案「{cleanName}」不可删除。";
+            return false;
+        }
+        profs.Remove(cleanName);
+        if (string.Equals(StandaloneJsonHelper.GetString(state, "active_profile"), cleanName, StringComparison.Ordinal))
+        {
+            state["active_profile"] = "默认方案";
+        }
+        message = $"已删除配置方案「{cleanName}」。";
+        return true;
     }
 
     private static void ApplyProfileToStateObject(

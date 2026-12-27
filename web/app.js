@@ -706,7 +706,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.0.0";
+    const ver = st.version || "1.1.0";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // Header Profile Switcher
@@ -968,7 +968,7 @@
     if (!filtered.length) {
       container.innerHTML = `<div class="empty-state">${
         mods.length === 0
-          ? "未发现已安装模组。可拖入本地 .zip 压缩包，或在「高级设置 → 路径与规则库」核对目录。"
+          ? "未发现已安装模组。可直接拖入本地 .zip，或将网盘/群内下载的 .zip 放入外部模组目录后点击「刷新」自动纳管。"
           : "没有找到匹配的模组或角色姓名。"
       }</div>`;
       return;
@@ -2548,6 +2548,9 @@
         let fixBtnsHtml = fixes
           .map((fx) => {
             const paramsJson = fx.params ? JSON.stringify(fx.params) : "{}";
+            const isConsoleFix =
+              fx.fix_id === "disable_bepinex_console" || conflictId === "baseline:bepinex_console_enabled";
+            const btnLabel = isConsoleFix ? "禁用启动黑框" : (fx.label || "一键修复");
             return `
               <button type="button" class="btn btn-sm btn-primary"
                 data-autofix-btn="1"
@@ -2555,7 +2558,7 @@
                 data-fix-id="${escapeHtml(fx.fix_id || fx.kind || "")}"
                 data-fix-kind="${escapeHtml(fx.kind || "")}"
                 data-fix-params="${escapeHtml(paramsJson)}">
-                ${escapeHtml(fx.label || "一键修复")}
+                ${escapeHtml(btnLabel)}
               </button>
             `;
           })
@@ -3322,7 +3325,12 @@
       if (res.status) state.status = res.status;
       syncDirtyAndProfileFromPayload(res);
       await Promise.all([loadStatus(), loadMods(), loadUgcOverlaps(), loadAiConfig().catch(() => {})]);
-      showToast(res.message || "已完成自动修复", "success", 2800);
+      const isConsoleFix =
+        fixId === "disable_bepinex_console" || conflictId === "baseline:bepinex_console_enabled";
+      const successMsg = isConsoleFix
+        ? "已写入配置，下次启动游戏不再弹出黑框（不影响当前运行）"
+        : (res.message || "已完成自动修复");
+      showToast(successMsg, "success", isConsoleFix ? 4200 : 2800);
     } catch (err) {
       showToast(`自动修复失败：${err.message}`, "error");
     }
@@ -3680,10 +3688,23 @@
     }
   }
 
+  function isBuiltinProfileName(rawName) {
+    const target = String(rawName || "").trim();
+    if (!target) return false;
+    if (target === "纯净原版") return true;
+    return (state.profiles || []).some(
+      (p) => Boolean(p && (p.builtin || p.is_builtin)) && String(p.name || p.id || "").trim() === target
+    );
+  }
+
   async function saveProfileByName(rawName) {
     const name = String(rawName || "").trim();
     if (!name) {
       showToast("请输入方案名称", "warning");
+      return false;
+    }
+    if (isBuiltinProfileName(name)) {
+      showToast(`内置方案「${name}」受保护，不可覆盖，请换用其他名称`, "warning", 3200);
       return false;
     }
     try {
@@ -3719,6 +3740,10 @@
   }
 
   async function handleDeleteProfile(name) {
+    if (isBuiltinProfileName(name)) {
+      showToast(`内置方案「${name}」受保护，不可删除`, "warning", 2800);
+      return;
+    }
     const ok = await confirmAction({
       title: "删除方案",
       message: `确定删除方案「${name}」？不会删除任何已安装的模组文件。`,

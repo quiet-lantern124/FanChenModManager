@@ -479,6 +479,40 @@ public static class StandaloneConflictEngine
                 });
             }
 
+            if (bepinexInstalled)
+            {
+                string bepCfgPath = Path.Combine(gameDir, "BepInEx", "config", "BepInEx.cfg");
+                if (File.Exists(bepCfgPath))
+                {
+                    string? consoleEnabled = ReadBepInExCfgValue(bepCfgPath, "Logging.Console", "Enabled");
+                    if (string.Equals(consoleEnabled?.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var fix = new StandaloneAutoFix
+                        {
+                            FixId = "disable_bepinex_console",
+                            Kind = "set_cfg_value",
+                            Label = "禁用启动黑框",
+                            File = "BepInEx.cfg",
+                            Section = "Logging.Console",
+                            Key = "Enabled",
+                            Value = "false",
+                        };
+                        conflicts.Add(new StandaloneConflictRecord
+                        {
+                            Id = "baseline:bepinex_console_enabled",
+                            Category = "baseline_security",
+                            Severity = "warning",
+                            Title = "BepInEx 启动控制台黑框已开启",
+                            Description = "当前 BepInEx.cfg 中 [Logging.Console] Enabled = true，每次启动游戏都会额外弹出命令行黑框窗口（若无需控制台日志调试，建议关闭）。",
+                            Remediation = "点击「禁用启动黑框」可将 [Logging.Console] Enabled 设为 false（下次启动游戏生效，不会影响当前运行）。",
+                            AffectedMods = new List<string>(),
+                            AutoFix = fix,
+                            AutoFixes = new List<StandaloneAutoFix> { fix },
+                        });
+                    }
+                }
+            }
+
             string pluginsRoot = Path.Combine(gameDir, "BepInEx", "plugins");
             if (File.Exists(Path.Combine(gameDir, "winhttp.dll")))
             {
@@ -725,7 +759,18 @@ public static class StandaloneConflictEngine
             string targetCfg = FindCfgCaseInsensitive(cfgDir!, cleanFile) ?? Path.Combine(cfgDir!, cleanFile);
             if (LosslessUpdateOrInsertCfgValue(targetCfg, fix.Section, fix.Key, fix.Value))
             {
-                message = $"已将 {Path.GetFileName(targetCfg)} 中 [{fix.Section}] {fix.Key} 更新为 {fix.Value}。";
+                if (fix.FixId.Equals("disable_bepinex_console", StringComparison.OrdinalIgnoreCase) ||
+                    (Path.GetFileName(targetCfg).Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase) &&
+                     fix.Section.Equals("Logging.Console", StringComparison.OrdinalIgnoreCase) &&
+                     fix.Key.Equals("Enabled", StringComparison.OrdinalIgnoreCase) &&
+                     fix.Value.Equals("false", StringComparison.OrdinalIgnoreCase)))
+                {
+                    message = "已禁用 BepInEx 启动黑框配置（下次启动游戏生效，不影响当前运行）。";
+                }
+                else
+                {
+                    message = $"已将 {Path.GetFileName(targetCfg)} 中 [{fix.Section}] {fix.Key} 更新为 {fix.Value}。";
+                }
                 return true;
             }
             message = $"未能更新配置文件 {cleanFile}";

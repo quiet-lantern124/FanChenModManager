@@ -659,6 +659,47 @@ def analyze_conflicts(
             )
         )
 
+    # 3c. BepInEx 6 startup console black-box warning (existing BepInEx.cfg with [Logging.Console] Enabled = true)
+    if status.get("bepinex_installed") and config_dir is not None:
+        bep_cfg_path = _find_cfg_ci(config_dir, "BepInEx.cfg")
+        if bep_cfg_path is not None:
+            console_val = _read_bepinex_cfg_value(bep_cfg_path, "Logging.Console", "Enabled")
+            if console_val is not None and console_val.strip().lower() in ("true", "1", "yes"):
+                console_fix = {
+                    "fix_id": "disable_bepinex_console",
+                    "kind": "set_cfg_value",
+                    "label": "禁用启动黑框",
+                    "params": {
+                        "file": bep_cfg_path.name,
+                        "section": "Logging.Console",
+                        "key": "Enabled",
+                        "value": "false",
+                    },
+                }
+                conflicts.append(
+                    ConflictItem(
+                        id="baseline:bepinex_console_enabled",
+                        category="baseline_security",
+                        severity="warning",
+                        title="已开启 BepInEx 启动控制台黑框",
+                        description=(
+                            "检测到 BepInEx.cfg 中 [Logging.Console] Enabled = true，启动游戏时会弹出黑色控制台日志窗口。"
+                            "点击一键禁用启动黑框（下次启动游戏生效，不会退出当前游戏；日志仍会完整写入 BepInEx/LogOutput.log）。"
+                        ),
+                        remediation="点击「禁用启动黑框」将 BepInEx.cfg 中 [Logging.Console] Enabled 设为 false（下次启动游戏生效，不会退出当前游戏）。",
+                        affected_mods=[],
+                        details={
+                            "cfg_path": str(bep_cfg_path),
+                            "file": bep_cfg_path.name,
+                            "section": "Logging.Console",
+                            "key": "Enabled",
+                            "value": console_val,
+                        },
+                        auto_fix=console_fix,
+                        auto_fixes=[console_fix],
+                    )
+                )
+
     if status.get("interop_stale"):
         fix_obj = {
             "fix_id": "fix_clean_interop",

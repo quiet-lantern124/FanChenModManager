@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""First Public Release packager & automated Zero-Leak Privacy Auditor for FanChenModManager.
+"""Public Release packager & automated Zero-Leak Privacy Auditor for FanChenModManager.
 
 Produces:
-- dist/FanChenModManager_v1.0.0_首发完整版.zip
-- dist/FanChenModManager_v1.0.0_BepInEx纯插件包.zip
+- dist/FanChenModManager_v<version>_完整版.zip
+- dist/FanChenModManager_v<version>_BepInEx纯插件包.zip
 
 Also optionally stages a clean open-source BepInEx 6.0.0-be.788 IL2CPP baseline into
 fanchen_mm/prebuilt/bepinex_baseline/ (strictly read-only from any available local
@@ -25,8 +25,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-RELEASE_TAG = "v1.0.0"
-FULL_ZIP_NAME = f"FanChenModManager_{RELEASE_TAG}_首发完整版.zip"
+from fanchen_mm import __version__ as PACKAGE_VERSION
+
+RELEASE_TAG = f"v{PACKAGE_VERSION}"
+FULL_ZIP_NAME = f"FanChenModManager_{RELEASE_TAG}_完整版.zip"
 PLUGIN_ONLY_ZIP_NAME = f"FanChenModManager_{RELEASE_TAG}_BepInEx纯插件包.zip"
 
 PREBUILT_DIR = PROJECT_ROOT / "fanchen_mm" / "prebuilt"
@@ -60,7 +62,7 @@ _PLUGIN_ONLY_INSTALL_NOTE = (
     "凡尘模组盒子 (FanChenModManager) — BepInEx 6 纯插件包安装说明\r\n"
     "================================================================\r\n"
     "适用对象：游戏目录已安装过 BepInEx 6 (6.0.0-be.788 IL2CPP) 底座的玩家。\r\n"
-    "（若你的游戏尚未安装 BepInEx 6，请下载「首发完整版」并双击「一键安装到游戏.bat」。）\r\n"
+    "（若你的游戏尚未安装 BepInEx 6，请下载「完整版」并双击「一键安装到游戏.bat」。）\r\n"
     "\r\n"
     "安装步骤：\r\n"
     "1. 确保《不问凡尘》(WorldApart.exe) 已关闭。\r\n"
@@ -74,6 +76,8 @@ _FORBIDDEN_PATH_TOKENS = (
     "data/manager_state.json",
     "data/deploy_manifest.json",
     "data/pending_ops.json",
+    "data/ai_provider_keys.json",
+    "ai_provider_keys.json",
     "data/workshop_meta_cache.json",
     "data/ingame_catalog.json",
     "data/backups",
@@ -404,6 +408,7 @@ def build_full_release_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str
 
     # 1. Top-level entrypoints & installers
     for rel in (
+        "fanchen_manager_self.json",
         "一键安装到游戏.bat",
         "启动凡尘模组盒子.bat",
         "README.md",
@@ -419,7 +424,7 @@ def build_full_release_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str
     ):
         src = PROJECT_ROOT / Path(rel)
         if not src.is_file():
-            if rel == "LICENSE":
+            if rel in ("LICENSE", "fanchen_manager_self.json"):
                 continue
             raise FileNotFoundError(f"发布包缺少必要文件: {src}")
         files_to_pack.append((src, f"{root_prefix}/{rel}"))
@@ -632,10 +637,10 @@ def build_all_releases() -> dict[str, Path]:
     plugin_audit = audit_release_zip(plugin_zip)
 
     print("=" * 66)
-    print("  凡尘模组盒子 首发打包与零隐私泄露审计全部通过！")
+    print(f"  凡尘模组盒子 {RELEASE_TAG} 打包与零隐私泄露审计全部通过！")
     print("=" * 66)
     print(
-        f"  1. 首发完整版:     {full_zip} "
+        f"  1. 完整版压缩包:   {full_zip} "
         f"({full_zip.stat().st_size / (1024 * 1024):.2f} MB, {full_count} 文件, "
         f"内置BepInEx底座={'是' if has_bundled_baseline else '动态提取'})"
     )

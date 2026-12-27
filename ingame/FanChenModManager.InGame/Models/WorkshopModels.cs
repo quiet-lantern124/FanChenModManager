@@ -166,13 +166,27 @@ public static class WorkshopFormatting
         return totalVotes > 0 ? $"{totalVotes} 人评价" : "暂无评价";
     }
 
+    private static readonly string[] UpperRomanNumerals =
+    {
+        "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
+    };
+
+    private static readonly string[] LowerRomanNumerals =
+    {
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii",
+    };
+
     /// <summary>
     /// Deep Unicode font sanitizer for external UGC text (titles, authors, descriptions, and READMEs)
     /// rendered inside WorldApart's Chinese SDF TMP_FontAsset:
     /// - Converts enclosed numbers (U+2460..2473 -> 1. .. 20., U+2474..2487 -> (1)..(20), U+2488..249B -> 1. .. 20.)
-    /// - Strips all UTF-16 surrogate pairs (emojis), variation selectors (U+FE00..FE0F), keycaps (U+20E3),
-    ///   zero-width formatting chars, Private Use Area (U+E000..F8FF), and unsupported symbol blocks
-    ///   (U+2190..23FF, U+25A0..27BF, U+2B00..2BFF)
+    /// - Converts readable symbols (TM, (c), (R), C/F, Roman numerals I..XII, box horizontal lines -> '-')
+    /// - Strips UTF-16 surrogate pairs (emojis), combining diacritical marks (U+0300..036F), variation selectors
+    ///   (U+FE00..FE0F), keycaps (U+20E3), zero-width chars, Private Use Area (U+E000..F8FF), Specials (U+FFF0..FFFF),
+    ///   box-drawing/block elements (U+2500..259F), rare symbol/ornament blocks (U+2190..23FF, U+25A0..27FF,
+    ///   U+2800..2BFF, U+2E00..2E7F, U+3200..33FF, U+FE30..FE4F), and exotic CJK/general dingbats
+    /// - 100% whitelist-preserves visible ASCII, basic CJK ideographs (U+4E00..9FFF), and standard Chinese/English
+    ///   punctuation without ever stripping U+3000..303F or U+FF01..FF5E as whole blocks
     /// - Replaces decorative leading bullets with clean middle-dot bullets ("\u00B7 ").
     /// </summary>
     public static string SanitizeExternalUgcText(string? raw)
@@ -218,19 +232,83 @@ public static class WorkshopFormatting
 
             int cp = ch;
 
-            // 2. Strip variation selectors, combining keycap, zero-width chars, BOM, and Private Use Area
-            if ((cp >= 0xFE00 && cp <= 0xFE0F) ||
-                cp == 0x20E3 ||
+            // 2. Strip control chars, combining diacritical marks, variation selectors, zero-width chars, PUA, and Specials (U+FFF0..FFFF)
+            if ((cp < 0x0020 && cp != '\t') ||
+                (cp >= 0x007F && cp <= 0x009F) ||
+                (cp >= 0x0300 && cp <= 0x036F) ||
+                (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+                (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+                (cp >= 0x20D0 && cp <= 0x20FF) ||
+                (cp >= 0xFE00 && cp <= 0xFE0F) ||
+                (cp >= 0xFE20 && cp <= 0xFE2F) ||
                 (cp >= 0x200B && cp <= 0x200F) ||
                 (cp >= 0x2028 && cp <= 0x202E) ||
                 (cp >= 0x2060 && cp <= 0x206F) ||
                 cp == 0xFEFF ||
-                (cp >= 0xE000 && cp <= 0xF8FF))
+                (cp >= 0xE000 && cp <= 0xF8FF) ||
+                (cp >= 0xFFF0 && cp <= 0xFFFF))
             {
                 continue;
             }
 
-            // 3. Convert enclosed numbers to clean ASCII numerals supported by every font
+            // 3. Normalize special horizontal spaces (NBSP, Unicode spaces, Ideographic space U+3000) to ASCII space
+            if (cp == 0x00A0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200A))
+            {
+                AppendNormalizedSpace(sb, atLineStart);
+                continue;
+            }
+
+            // 4. Readable ASCII conversions for trademark/copyright/degree/Roman numerals
+            if (cp == 0x2122)
+            {
+                sb.Append("TM");
+                atLineStart = false;
+                continue;
+            }
+            if (cp == 0x00A9)
+            {
+                sb.Append("(c)");
+                atLineStart = false;
+                continue;
+            }
+            if (cp == 0x00AE)
+            {
+                sb.Append("(R)");
+                atLineStart = false;
+                continue;
+            }
+            if (cp == 0x2103)
+            {
+                sb.Append('C');
+                atLineStart = false;
+                continue;
+            }
+            if (cp == 0x2109)
+            {
+                sb.Append('F');
+                atLineStart = false;
+                continue;
+            }
+            if (cp == 0x2116)
+            {
+                sb.Append("No.");
+                atLineStart = false;
+                continue;
+            }
+            if (cp >= 0x2160 && cp <= 0x216B)
+            {
+                sb.Append(UpperRomanNumerals[cp - 0x2160]);
+                atLineStart = false;
+                continue;
+            }
+            if (cp >= 0x2170 && cp <= 0x217B)
+            {
+                sb.Append(LowerRomanNumerals[cp - 0x2170]);
+                atLineStart = false;
+                continue;
+            }
+
+            // 5. Convert enclosed numbers to clean ASCII numerals supported by every font (before U+2460/U+2776/U+3200 stripping)
             if (cp == 0x24EA)
             {
                 AppendConvertedNumberDot(sb, 0, src, i);
@@ -293,7 +371,18 @@ public static class WorkshopFormatting
                 continue;
             }
 
-            // 4. Decorative bullet markers -> clean "\u00B7 " when leading a line, stripped when decorative filler
+            // 6. Box-drawing horizontal lines -> '-', all other box-drawing & block elements (U+2500..259F) stripped
+            if (cp >= 0x2500 && cp <= 0x259F)
+            {
+                if (IsHorizontalBoxLineCodePoint(cp))
+                {
+                    sb.Append('-');
+                    atLineStart = false;
+                }
+                continue;
+            }
+
+            // 7. Decorative bullet markers -> clean "\u00B7 " when leading a line, stripped when decorative filler
             if (IsDecorativeBulletCodePoint(cp))
             {
                 if (atLineStart)
@@ -309,7 +398,7 @@ public static class WorkshopFormatting
                 continue;
             }
 
-            // 5. Rightward arrows & math operators inside symbol blocks
+            // 8. Rightward arrows & math operators inside symbol blocks
             if (cp == 0x2192 || cp == 0x21D2 || cp == 0x2794 || cp == 0x279C || cp == 0x27A1 || cp == 0x2B95)
             {
                 if (!atLineStart)
@@ -333,27 +422,16 @@ public static class WorkshopFormatting
                 continue;
             }
 
-            // 6. Strip remaining unsupported symbol blocks (Arrows/Technical, Enclosed alphanumerics, Geometric/Dingbats, Misc Arrows)
-            if ((cp >= 0x2190 && cp <= 0x23FF) ||
-                (cp >= 0x249C && cp <= 0x24FF) ||
-                (cp >= 0x25A0 && cp <= 0x27BF) ||
-                (cp >= 0x2B00 && cp <= 0x2BFF))
+            // 9. Strip remaining unsupported symbol/ornament blocks while strictly preserving standard Chinese/English punctuation
+            if (IsUnsupportedExoticSymbolCodePoint(cp))
             {
                 continue;
             }
 
-            // Collapse leading spaces left behind after stripping a leading emoji (e.g. "[emoji] 言灵")
+            // Collapse leading spaces left behind after stripping a leading emoji or ornament
             if (ch == ' ' || ch == '\t')
             {
-                if (atLineStart)
-                {
-                    continue;
-                }
-                if (sb.Length > 0 && sb[^1] == ' ')
-                {
-                    continue;
-                }
-                sb.Append(' ');
+                AppendNormalizedSpace(sb, atLineStart);
                 continue;
             }
 
@@ -378,6 +456,19 @@ public static class WorkshopFormatting
         return cleaned.Trim();
     }
 
+    private static void AppendNormalizedSpace(StringBuilder sb, bool atLineStart)
+    {
+        if (atLineStart)
+        {
+            return;
+        }
+        if (sb.Length > 0 && sb[^1] == ' ')
+        {
+            return;
+        }
+        sb.Append(' ');
+    }
+
     private static void AppendConvertedNumberDot(StringBuilder sb, int number, string src, int currentIndex)
     {
         sb.Append(number).Append('.');
@@ -389,6 +480,53 @@ public static class WorkshopFormatting
                 sb.Append(' ');
             }
         }
+    }
+
+    private static bool IsHorizontalBoxLineCodePoint(int cp)
+    {
+        return cp == 0x2500 ||
+               cp == 0x2501 ||
+               cp == 0x2504 ||
+               cp == 0x2505 ||
+               cp == 0x2508 ||
+               cp == 0x2509 ||
+               cp == 0x254C ||
+               cp == 0x254D ||
+               cp == 0x2550;
+    }
+
+    private static bool IsUnsupportedExoticSymbolCodePoint(int cp)
+    {
+        // Remaining Letterlike / Number Forms (after TM/C/F/No./Roman conversions)
+        if (cp >= 0x2100 && cp <= 0x218F) return true;
+        // Arrows, Math Operators, Misc Technical, Control Pictures, OCR, remaining Enclosed Alphanumerics
+        if (cp >= 0x2190 && cp <= 0x24FF) return true;
+        // Geometric Shapes, Misc Symbols, Dingbats, Misc Math-A, Supplemental Arrows-A
+        if (cp >= 0x25A0 && cp <= 0x27FF) return true;
+        // Braille Patterns, Supplemental Arrows-B, Misc Math-B, Supplemental Math Ops, Misc Symbols & Arrows
+        if (cp >= 0x2800 && cp <= 0x2BFF) return true;
+        // Supplemental Punctuation ornamental brackets (e.g. U+2E22..2E29)
+        if (cp >= 0x2E00 && cp <= 0x2E7F) return true;
+        // Enclosed CJK Letters & Months, CJK Compatibility (after converted circled numbers)
+        if (cp >= 0x3200 && cp <= 0x33FF) return true;
+        // Vertical CJK compatibility ornament brackets (U+FE30..FE4F) & ornate parentheses (U+FD3E..FD3F)
+        if ((cp >= 0xFE30 && cp <= 0xFE4F) || cp == 0xFD3E || cp == 0xFD3F) return true;
+
+        // Specific rare exotic symbols in General Punctuation (preserves U+2013/2014/2018/2019/201C/201D/2026/2030)
+        if (cp == 0x203B || (cp >= 0x203C && cp <= 0x2042) || (cp >= 0x2044 && cp <= 0x205F)) return true;
+
+        // Specific rare exotic symbols in CJK Symbols & Punctuation (NEVER strips whole U+3000..303F!)
+        // Preserves standard Chinese punctuation: 、。〈〉《》「」『』【】〔〕〜〇
+        if (cp == 0x3004 ||
+            cp == 0x3012 ||
+            cp == 0x3013 ||
+            (cp >= 0x3016 && cp <= 0x301B) ||
+            (cp >= 0x301D && cp <= 0x303F))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsDecorativeBulletCodePoint(int cp)

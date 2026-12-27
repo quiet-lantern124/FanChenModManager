@@ -733,6 +733,49 @@ public sealed class StandaloneAiModelOption
     public string Description { get; init; } = "";
 }
 
+public sealed class StandaloneAiProviderPreset
+{
+    public string Id { get; init; } = "";
+    public string DisplayName { get; init; } = "";
+    public string DefaultBaseUrl { get; init; } = "";
+    public bool SupportsReasoningEffort { get; init; }
+    public bool UsesCustomEndpointHint { get; init; }
+    public string Hint { get; init; } = "";
+    public IReadOnlyList<StandaloneAiModelOption> Models { get; init; } = Array.Empty<StandaloneAiModelOption>();
+}
+
+public sealed class StandaloneAiTestResult
+{
+    public bool Ok { get; set; }
+    public int HttpStatus { get; set; }
+    public int ElapsedMs { get; set; }
+    public string ProviderId { get; set; } = "openai_compat";
+    public string EndpointUrl { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string Message { get; set; } = "";
+    public string ReplyPreview { get; set; } = "";
+}
+
+public sealed class StandaloneAiModelsFetchResult
+{
+    public bool Ok { get; set; }
+    public int HttpStatus { get; set; }
+    public int ElapsedMs { get; set; }
+    public string EndpointUrl { get; set; } = "";
+    public string Message { get; set; } = "";
+    public List<string> Models { get; set; } = new();
+}
+
+public sealed class StandalonePreloaderSyncResult
+{
+    public bool Checked { get; set; }
+    public int UpdatedCodeModsCount { get; set; }
+    public int BackfilledFingerprintsCount { get; set; }
+    public bool RefreshedUgcOverrides { get; set; }
+    public List<string> UpdatedModIds { get; } = new();
+    public List<string> Warnings { get; } = new();
+}
+
 public sealed class StandaloneReasoningEffortOption
 {
     public string Value { get; init; } = "";
@@ -758,6 +801,11 @@ public sealed class StandaloneAiSettingsSnapshot
     public bool? StructuredOutput { get; set; }
     public string ReasoningEffort { get; set; } = "";
     public int ResponseTimeoutSeconds { get; set; } = 60;
+    public string ProviderId { get; set; } = "openai_compat";
+    public string ProviderDisplayName { get; set; } = "OpenAI 兼容 / 自定义";
+    public bool IsLocalGateway { get; set; }
+    public bool SupportsReasoningEffort { get; set; }
+    public bool HasDedicatedKeyForProvider { get; set; }
     public string? Error { get; set; }
 }
 

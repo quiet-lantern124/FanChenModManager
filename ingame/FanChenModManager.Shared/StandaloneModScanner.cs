@@ -49,6 +49,18 @@ public static class StandaloneModScanner
         "third_party_notices.md",
     };
 
+    private static readonly HashSet<string> ReservedWrapperDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bepinex",
+        "spaces",
+        "a1",
+        "dotnet",
+        "payload",
+    };
+
+    private const string ImportedArchivesDirName = "_imported_archives";
+    private const string ExtractingTempPrefix = "_extracting_";
+
     private static readonly HashSet<string> ManagedOverrideDirs = new(StringComparer.OrdinalIgnoreCase)
     {
         "_fanchen_override",
@@ -149,10 +161,12 @@ public static class StandaloneModScanner
             }
         }
 
-        // 2. Managed local mods (data/local_mods/<slug>)
+        // 2. Managed local mods (data/local_mods/<slug>), auto-extracting top-level drop-in *.zip archives first
         string localModsRoot = Path.Combine(paths.EffectiveManagerDataDir, "local_mods");
         if (Directory.Exists(localModsRoot))
         {
+            AutoExtractLocalModZips(paths);
+
             string[] localDirs;
             try
             {
@@ -168,6 +182,9 @@ public static class StandaloneModScanner
             {
                 string slug = Path.GetFileName(ldir);
                 if (string.IsNullOrWhiteSpace(slug) ||
+                    slug.Equals(ImportedArchivesDirName, StringComparison.OrdinalIgnoreCase) ||
+                    slug.StartsWith(ExtractingTempPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    slug.StartsWith(".", StringComparison.Ordinal) ||
                     WorkshopSelfAutoUpdater.IsManagerSelfPackageDirectory(ldir))
                 {
                     continue;
@@ -1103,10 +1120,11 @@ public static class StandaloneModScanner
             List<string> nonContracts = rootDlls.Where(d => !rules.IsSharedContract(d)).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
             if (nonContracts.Count > 0)
             {
+                string primaryStem = Path.GetFileNameWithoutExtension(nonContracts[0]);
                 return new StandaloneModRecord
                 {
                     Id = modId,
-                    Name = Path.GetFileNameWithoutExtension(nonContracts[0]),
+                    Name = primaryStem,
                     Source = source,
                     WorkshopId = workshopId,
                     ModType = "bepinex_direct",
@@ -1115,6 +1133,7 @@ public static class StandaloneModScanner
                     FileCount = fileCount,
                     SourcePath = modDir,
                     Component = component,
+                    PluginDirs = new List<string> { primaryStem },
                     Contracts = contracts,
                     DllFiles = nonContracts,
                     HasBundledBepInEx = HasBundledBepInExDirectory(modDir),
@@ -2760,6 +2779,271 @@ public static class StandaloneModScanner
             offset += r;
         }
         return offset == len ? buf : buf[..offset];
+    }
+
+    /// <summary>
+    /// Scans ONLY top-level *.zip files inside data/local_mods/, atomically extracts safe archives
+    /// (with GB18030/UTF-8 decoding, Zip-Slip defense, and single non-reserved wrapper stripping),
+    /// and moves processed archives into data/local_mods/_imported_archives/ to prevent repeat loops.
+    /// Never recurses into subdirectories and never throws on corrupt/locked archives.
+    /// </summary>
+    public static int AutoExtractLocalModZips(StandalonePaths paths)
+    {
+        if (paths == null)
+        {
+            return 0;
+        }
+        StandaloneJsonHelper.EnsureCodePagesRegistered();
+        paths.FillFallbacks();
+
+        string localModsRoot = Path.Combine(paths.EffectiveManagerDataDir, "local_mods");
+        if (!Directory.Exists(localModsRoot))
+        {
+            return 0;
+        }
+
+        string[] topZips;
+        try
+        {
+            topZips = Directory.GetFiles(localModsRoot, "*.zip", SearchOption.TopDirectoryOnly);
+            Array.Sort(topZips, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return 0;
+        }
+
+        if (topZips.Length == 0)
+        {
+            return 0;
+        }
+
+        int extractedCount = 0;
+        string archivesDir = Path.Combine(localModsRoot, ImportedArchivesDirName);
+
+        foreach (string zipPath in topZips)
+        {
+            string tempDir = Path.Combine(localModsRoot, ExtractingTempPrefix + Guid.NewGuid().ToString("N"));
+            try
+            {
+                if (!File.Exists(zipPath))
+                {
+                    continue;
+                }
+
+                // 1. Validate archive & all entries against Zip-Slip before touching disk
+                var safeEntries = new List<(ZipArchiveEntry Entry, string RelPosix)>();
+                bool hasZipSlipViolation = false;
+
+                using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var za = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false, entryNameEncoding: StandaloneJsonHelper.GetGb18030OrFallback()))
+                {
+                    foreach (ZipArchiveEntry entry in za.Entries)
+                    {
+                        string rawFull = entry.FullName ?? "";
+                        if (string.IsNullOrWhiteSpace(rawFull))
+                        {
+                            continue;
+                        }
+                        if (IsUnsafeZipEntryPath(rawFull))
+                        {
+                            hasZipSlipViolation = true;
+                            break;
+                        }
+
+                        string decoded = StandaloneJsonHelper.NormalizeZipEntryName(rawFull);
+                        if (string.IsNullOrWhiteSpace(decoded))
+                        {
+                            continue;
+                        }
+                        if (IsUnsafeZipEntryPath(decoded))
+                        {
+                            hasZipSlipViolation = true;
+                            break;
+                        }
+
+                        string rel = decoded.TrimEnd('/');
+                        if (string.IsNullOrWhiteSpace(rel) ||
+                            decoded.EndsWith("/", StringComparison.Ordinal) ||
+                            rel.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) ||
+                            rel.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        safeEntries.Add((entry, rel));
+                    }
+
+                    if (hasZipSlipViolation || safeEntries.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    // 2. Atomically extract into _extracting_<guid>
+                    Directory.CreateDirectory(tempDir);
+                    string resolvedTempRoot = Path.GetFullPath(tempDir).TrimEnd('\\') + "\\";
+
+                    foreach (var (entry, relPosix) in safeEntries)
+                    {
+                        string destPath = Path.GetFullPath(Path.Combine(tempDir, relPosix.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!destPath.StartsWith(resolvedTempRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasZipSlipViolation = true;
+                            break;
+                        }
+
+                        string? parentDir = Path.GetDirectoryName(destPath);
+                        if (!string.IsNullOrWhiteSpace(parentDir))
+                        {
+                            Directory.CreateDirectory(parentDir);
+                        }
+                        using Stream src = entry.Open();
+                        using var dst = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                        src.CopyTo(dst);
+                    }
+                }
+
+                if (hasZipSlipViolation)
+                {
+                    continue;
+                }
+
+                // 3. Single non-reserved wrapper directory stripping (excluding BepInEx/spaces/A1/dotnet/Payload)
+                string contentRoot = ResolveUnwrappedSingleDirectory(tempDir);
+
+                // 4. Compute safe unique slug in local_mods/
+                string baseSlug = SanitizeLocalModSlug(Path.GetFileNameWithoutExtension(zipPath));
+                string targetDir = Path.Combine(localModsRoot, baseSlug);
+                int suffix = 2;
+                while (Directory.Exists(targetDir) || File.Exists(targetDir))
+                {
+                    targetDir = Path.Combine(localModsRoot, $"{baseSlug}_{suffix}");
+                    suffix++;
+                }
+
+                Directory.Move(contentRoot, targetDir);
+
+                // 5. Archive original .zip into local_mods/_imported_archives/ so it is never re-extracted or deleted
+                Directory.CreateDirectory(archivesDir);
+                string archiveName = Path.GetFileName(zipPath);
+                string archiveDest = Path.Combine(archivesDir, archiveName);
+                if (File.Exists(archiveDest))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(archiveName);
+                    string ext = Path.GetExtension(archiveName);
+                    int aIdx = 2;
+                    while (File.Exists(archiveDest))
+                    {
+                        archiveDest = Path.Combine(archivesDir, $"{stem}_{aIdx}{ext}");
+                        aIdx++;
+                    }
+                }
+                File.Move(zipPath, archiveDest);
+                extractedCount++;
+            }
+            catch
+            {
+                // Corrupt, partial, or locked zip: skip safely without breaking ScanAllMods
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Best effort temp dir cleanup
+                }
+            }
+        }
+
+        return extractedCount;
+    }
+
+    private static bool IsUnsafeZipEntryPath(string rawPath)
+    {
+        string normalized = rawPath.Replace('\\', '/');
+        if (normalized.StartsWith("/", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (Path.IsPathRooted(rawPath))
+        {
+            return true;
+        }
+        foreach (string seg in normalized.Split('/'))
+        {
+            if (seg == ".." || seg.Contains(':'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ResolveUnwrappedSingleDirectory(string extractedRoot)
+    {
+        try
+        {
+            string[] topFiles = Directory.GetFiles(extractedRoot, "*", SearchOption.TopDirectoryOnly);
+            if (topFiles.Length > 0)
+            {
+                return extractedRoot;
+            }
+
+            string[] topDirs = Directory.GetDirectories(extractedRoot, "*", SearchOption.TopDirectoryOnly)
+                .Where(d => !Path.GetFileName(d).Equals("__MACOSX", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+
+            if (topDirs.Length == 1)
+            {
+                string singleName = Path.GetFileName(topDirs[0]);
+                if (!string.IsNullOrWhiteSpace(singleName) && !ReservedWrapperDirs.Contains(singleName))
+                {
+                    return topDirs[0];
+                }
+            }
+        }
+        catch
+        {
+            // Keep extractedRoot on probe error
+        }
+        return extractedRoot;
+    }
+
+    private static string SanitizeLocalModSlug(string? rawName)
+    {
+        string s = (rawName ?? "").Trim();
+        if (s.Length > 0)
+        {
+            char[] invalid = Path.GetInvalidFileNameChars();
+            var sb = new System.Text.StringBuilder(s.Length);
+            foreach (char ch in s)
+            {
+                if (ch < 0x20 || ch == '/' || ch == '\\' || ch == ':' || Array.IndexOf(invalid, ch) >= 0)
+                {
+                    sb.Append('_');
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            s = sb.ToString().Trim(' ', '.');
+        }
+
+        if (string.IsNullOrWhiteSpace(s) ||
+            s.StartsWith("_", StringComparison.Ordinal) ||
+            s.Equals(".", StringComparison.Ordinal) ||
+            s.Equals("..", StringComparison.Ordinal))
+        {
+            s = "mod_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+        }
+        return s;
     }
 
     private static int CountChar(string s, char ch)

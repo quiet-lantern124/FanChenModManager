@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using BepInEx;
 using BepInEx.Unity.IL2CPP.Configuration;
@@ -17,9 +18,9 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.UI;
 
 /// <summary>
-/// v1.0.0 Flagship In-Game Mod Manager UI Host:
-/// Authentic 《不问凡尘》 Left-Sidebar 6-Section Workspace (172px fixed rail + spacious content area),
-/// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, Save Vault, and AI Config.
+/// v1.1.0 Flagship In-Game Mod Manager UI Host:
+/// Authentic 《不问凡尘》 Left-Sidebar 7-Section Workspace (172px fixed rail + spacious content area),
+/// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, AI Chat, and Save Vault.
 /// Zero special Unicode dingbat glyphs; strict zero-stretch LayoutElement constraints on every control.
 /// </summary>
 public sealed class ModManagerModalHost : MonoBehaviour
@@ -82,7 +83,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
     private Action? _pendingConfirmAction;
 
     // Navigation & Section 0 (已装模组) state
-    private int _activeSectionIndex; // 0:已装模组, 1:创意工坊, 2:外观裁决, 3:参数配置, 4:冲突与诊断, 5:AI与存档
+    private int _activeSectionIndex; // 0:已装模组, 1:创意工坊, 2:外观裁决, 3:参数配置, 4:冲突与诊断, 5:AI对话, 6:存档与自救
     private string _modFilterCategory = "全部";
     private string _modSearchQuery = "";
     private string? _selectedModId;
@@ -114,9 +115,20 @@ public sealed class ModManagerModalHost : MonoBehaviour
     // Section 4 (冲突与诊断) state
     private bool _showBepInExLogViewer;
 
-    // Section 5 (AI 与存档) state
+    // Section 5 (AI 对话) & Section 6 (存档与自救) state & background-to-main-thread UI queue
     private string _newBackupNoteDraft = "";
     private string _newProfileNameDraft = "";
+    private string _headerProfileNameDraft = "";
+    private string? _selectedAiProviderId;
+    private string _customAiModelDraft = "";
+    private string _apiKeyDraft = "";
+    private bool _gatewayStartPolling;
+    private bool _aiTestInFlight;
+    private bool _aiModelsFetchInFlight;
+    private StandaloneAiTestResult? _lastAiTestResult;
+    private List<string> _fetchedOnlineModels = new();
+    private string? _fetchedOnlineModelsProviderId;
+    private readonly ConcurrentQueue<Action> _mainThreadUiQueue = new();
 
     private bool _isModalOpen;
     private bool _openedFromGameplay;
@@ -177,6 +189,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
             // Mandatory per-frame main-thread pumps for Workshop P/Invoke polling & async texture creation
             SteamWorkshopService.Instance.TickUpdate();
             WorkshopThumbnailCache.Instance.TickMainThreadQueue();
+            DrainMainThreadUiQueue();
 
             UpdateToastExpiration();
             UpdateL2FallbackPillVisibility();
@@ -433,6 +446,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         _isModalOpen = false;
         _isDraggingModal = false;
         _capturingHotkeyEntry = null;
+        _apiKeyDraft = "";
         _liveProgressTrackers.Clear();
         InputShieldHooks.MarkModalClosedThisFrame();
 
@@ -545,7 +559,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         TextMeshProUGUI brandTitle = UguiFactory.CreateText(
             "BrandTitle",
             headerBar.transform,
-            "凡尘模组盒子 v1.0.0",
+            "凡尘模组盒子 v1.1.0",
             InkGoldTheme.FontModalTitle,
             InkGoldTheme.TextGold,
             TextAlignmentOptions.MidlineLeft,
@@ -620,10 +634,10 @@ public sealed class ModManagerModalHost : MonoBehaviour
 
         CreateHorizontalDivider(modalFill.transform);
 
-        // Collapsible Profile Selector Bar (fixed 46px height when open)
+        // Collapsible Dual-Row Profile Selector & CRUD Bar (fixed 92px height when open, zero horizontal overflow)
         Image profBar = UguiFactory.CreatePanel("ProfileDropdownBar", modalFill.transform, InkGoldTheme.SubPanelSurface);
-        UguiFactory.SetLayout(profBar.gameObject, preferredHeight: 46f, minHeight: 46f, flexibleWidth: 1f, flexibleHeight: 0f);
-        UguiFactory.AddHLayout(profBar.gameObject, spacing: 10f, padLeft: 22, padRight: 22, padTop: 6, padBottom: 6, childAlignment: TextAnchor.MiddleLeft);
+        UguiFactory.SetLayout(profBar.gameObject, preferredHeight: 92f, minHeight: 92f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(profBar.gameObject, spacing: 6f, padLeft: 22, padRight: 22, padTop: 8, padBottom: 8, expandWidth: true, expandHeight: false);
         _profileDropdownContainer = profBar.rectTransform;
         _profileDropdownBarGo = profBar.gameObject;
         _profileDropdownBarGo.SetActive(false);
@@ -891,23 +905,44 @@ public sealed class ModManagerModalHost : MonoBehaviour
         UguiFactory.ClearChildren(_profileDropdownContainer);
         InGameStateStore store = InGameStateStore.Instance;
 
+        // Row 1 (36px): Quick Profile Switcher Pills (capped to avoid exceeding 1520px width)
+        RectTransform switchRow = UguiFactory.CreateRect("ProfileSwitchRow", _profileDropdownContainer);
+        UguiFactory.SetLayout(switchRow.gameObject, preferredHeight: 34f, minHeight: 34f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(switchRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
         TextMeshProUGUI hint = UguiFactory.CreateText(
             "Hint",
-            _profileDropdownContainer,
-            "切换配置方案：",
+            switchRow,
+            "切换方案：",
             InkGoldTheme.FontBadge,
-            InkGoldTheme.TextSecondary);
-        UguiFactory.SetLayout(hint.gameObject, preferredWidth: 112f, minWidth: 112f, preferredHeight: 32f);
+            InkGoldTheme.TextSecondary,
+            bold: true);
+        UguiFactory.SetLayout(hint.gameObject, preferredWidth: 86f, minWidth: 86f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
 
-        foreach (CatalogProfileEntry prof in store.Catalog.Profiles)
+        List<CatalogProfileEntry> displayProfiles = store.Catalog.Profiles.Take(7).ToList();
+        CatalogProfileEntry? activeProfileEntry = store.Catalog.Profiles.FirstOrDefault(p =>
+            string.Equals(p.Name, store.EffectiveActiveProfile, StringComparison.Ordinal));
+        if (activeProfileEntry != null && displayProfiles.All(p => !string.Equals(p.Name, activeProfileEntry.Name, StringComparison.Ordinal)))
+        {
+            if (displayProfiles.Count >= 7)
+            {
+                displayProfiles[displayProfiles.Count - 1] = activeProfileEntry;
+            }
+            else
+            {
+                displayProfiles.Add(activeProfileEntry);
+            }
+        }
+
+        foreach (CatalogProfileEntry prof in displayProfiles)
         {
             CatalogProfileEntry captured = prof;
             bool isCurrent = string.Equals(store.EffectiveActiveProfile, captured.Name, StringComparison.Ordinal);
             UguiFactory.CreateOutlinedButton(
                 $"Prof_{captured.Name}",
-                _profileDropdownContainer,
+                switchRow,
                 isCurrent ? $"[当前] {captured.Name}" : captured.Name,
-                width: 156f,
+                width: 152f,
                 height: 32f,
                 activeState: isCurrent,
                 onClick: () =>
@@ -921,12 +956,110 @@ public sealed class ModManagerModalHost : MonoBehaviour
                     RefreshEntireModalView();
                 });
         }
+
+        if (store.Catalog.Profiles.Count > displayProfiles.Count)
+        {
+            TextMeshProUGUI moreHint = UguiFactory.CreateText(
+                "MoreProfilesHint",
+                switchRow,
+                $"等共 {store.Catalog.Profiles.Count} 个方案",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(moreHint.gameObject, preferredWidth: 112f, minWidth: 90f, preferredHeight: 28f, flexibleWidth: 0f, flexibleHeight: 0f);
+        }
+
+        // Row 2 (36px): Create / Overwrite / Delete Custom Profile Controls (builtin profiles strictly protected)
+        RectTransform manageRow = UguiFactory.CreateRect("ProfileManageRow", _profileDropdownContainer);
+        UguiFactory.SetLayout(manageRow.gameObject, preferredHeight: 34f, minHeight: 34f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(manageRow.gameObject, spacing: 8f, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI manageLbl = UguiFactory.CreateText(
+            "ManageLbl",
+            manageRow,
+            "管理方案：",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary,
+            bold: true);
+        UguiFactory.SetLayout(manageLbl.gameObject, preferredWidth: 86f, minWidth: 86f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        var (_, headerProfInput) = UguiFactory.CreateFramedInputField(
+            "HeaderNewProfileInput",
+            manageRow,
+            _headerProfileNameDraft,
+            "输入新方案名称（如：语音沉浸 / 外观精选）...",
+            width: 280f,
+            height: 32f,
+            flexibleWidth: false,
+            onValueChanged: v => _headerProfileNameDraft = v);
+
+        UguiFactory.CreateOutlinedButton(
+            "HeaderSaveNewProfileBtn",
+            manageRow,
+            "新建保存",
+            width: 108f,
+            height: 32f,
+            primaryGold: true,
+            onClick: () =>
+            {
+                string rawName = headerProfInput.text?.Trim() ?? "";
+                bool ok = store.SaveCurrentAsNewProfile(rawName, out string msg);
+                if (ok)
+                {
+                    _headerProfileNameDraft = "";
+                }
+                ShowToast(WorkshopFormatting.SanitizeExternalUgcText(msg), isWarning: !ok);
+                RefreshEntireModalView();
+            });
+
+        bool isActiveBuiltin = activeProfileEntry == null ||
+                               activeProfileEntry.Builtin ||
+                               string.Equals(store.EffectiveActiveProfile, "纯净原版", StringComparison.Ordinal);
+
+        if (!isActiveBuiltin)
+        {
+            string activeName = store.EffectiveActiveProfile;
+            UguiFactory.CreateOutlinedButton(
+                "HeaderOverwriteProfileBtn",
+                manageRow,
+                "覆盖更新当前方案",
+                width: 156f,
+                height: 32f,
+                onClick: () =>
+                {
+                    bool ok = store.SaveCurrentAsNewProfile(activeName, out string msg);
+                    ShowToast(WorkshopFormatting.SanitizeExternalUgcText(msg), isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+
+            UguiFactory.CreateOutlinedButton(
+                "HeaderDeleteProfileBtn",
+                manageRow,
+                "删除当前方案",
+                width: 126f,
+                height: 32f,
+                onClick: () =>
+                {
+                    bool ok = store.DeleteCustomProfile(activeName, out string msg);
+                    ShowToast(WorkshopFormatting.SanitizeExternalUgcText(msg), isWarning: !ok);
+                    RefreshEntireModalView();
+                });
+        }
+        else
+        {
+            TextMeshProUGUI lockHint = UguiFactory.CreateText(
+                "BuiltinProfileLockHint",
+                manageRow,
+                "当前为内置受保护方案，不可覆盖或删除；输入新名称可另存为自定义方案。",
+                InkGoldTheme.FontBadge,
+                InkGoldTheme.TextMuted);
+            UguiFactory.SetLayout(lockHint.gameObject, preferredHeight: 28f, flexibleWidth: 1f, flexibleHeight: 0f);
+        }
     }
 
     [HideFromIl2Cpp]
     private void SwitchSection(int index)
     {
-        _activeSectionIndex = Mathf.Clamp(index, 0, 5);
+        _activeSectionIndex = Mathf.Clamp(index, 0, 6);
         _capturingHotkeyEntry = null;
 
         if (_activeSectionIndex == 1 && _wsLastResult == null && !_wsLoading)
@@ -943,6 +1076,10 @@ public sealed class ModManagerModalHost : MonoBehaviour
         _liveProgressTrackers.Clear();
         _cfgEntriesScrollRect = null;
         RefreshChromeSidebarAndFooter();
+        if (_profileDropdownBarGo != null && _profileDropdownBarGo.activeSelf)
+        {
+            RebuildProfileSelectorButtons();
+        }
 
         if (_sectionWorkspaceContainer == null)
         {
@@ -969,7 +1106,10 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 BuildSectionDiagnostics(_sectionWorkspaceContainer);
                 break;
             case 5:
-                BuildSectionAiAndSaveVault(_sectionWorkspaceContainer);
+                BuildSectionAiChat(_sectionWorkspaceContainer);
+                break;
+            case 6:
+                BuildSectionSaveVaultAndRescue(_sectionWorkspaceContainer);
                 break;
         }
     }
@@ -992,7 +1132,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
 
         RefreshHeaderGatewayBadge();
 
-        // Rebuild 6-section Left Vertical Navigation Rail
+        // Rebuild 7-section Left Vertical Navigation Rail
         if (_sidebarNavContainer != null)
         {
             UguiFactory.ClearChildren(_sidebarNavContainer);
@@ -1011,7 +1151,8 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 ("外观裁决", store.Catalog.Overlaps.Count.ToString(CultureInfo.InvariantCulture), false),
                 ("参数配置", cfgCount.ToString(CultureInfo.InvariantCulture), false),
                 ("冲突与诊断", actionableUnresolved.ToString(CultureInfo.InvariantCulture), actionableUnresolved > 0),
-                ("AI 与存档", backupCount > 0 ? backupCount.ToString(CultureInfo.InvariantCulture) : null, false),
+                ("AI 对话", null, false),
+                ("存档与自救", backupCount > 0 ? backupCount.ToString(CultureInfo.InvariantCulture) : null, false),
             };
 
             for (int i = 0; i < navItems.Length; i++)
@@ -1165,7 +1306,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 "ClearSearchBtn",
                 filterRow,
                 "重置",
-                width: 64f,
+                width: 58f,
                 height: 32f,
                 onClick: () =>
                 {
@@ -1173,6 +1314,18 @@ public sealed class ModManagerModalHost : MonoBehaviour
                     RefreshEntireModalView();
                 });
         }
+
+        UguiFactory.CreateOutlinedButton(
+            "OpenExternalModsDirBtn",
+            filterRow,
+            "打开外部模组目录",
+            width: 148f,
+            height: 32f,
+            onClick: () =>
+            {
+                bool ok = store.OpenExternalModsFolder(out string msg);
+                ShowToast(msg, isWarning: !ok);
+            });
 
         List<CatalogModEntry> visibleMods = store.Catalog.Mods.Where(m =>
         {
@@ -3431,10 +3584,17 @@ public sealed class ModManagerModalHost : MonoBehaviour
                     {
                         StandaloneAutoFix capturedFix = fix;
                         StandaloneConflictRecord capturedConflict = conflict;
+                        bool isDisableConsoleFix =
+                            string.Equals(capturedFix.FixId, "disable_bepinex_console", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(capturedConflict.Id, "baseline:bepinex_console_enabled", StringComparison.OrdinalIgnoreCase);
+                        string fixBtnLabel = isDisableConsoleFix
+                            ? "禁用启动黑框"
+                            : SteamWorkshopService.SanitizeForInGameFont(fix.Label);
+
                         UguiFactory.CreateOutlinedButton(
                             $"Fix_{fix.FixId}",
                             cFill.transform,
-                            SteamWorkshopService.SanitizeForInGameFont(fix.Label),
+                            fixBtnLabel,
                             width: 152f,
                             height: 34f,
                             primaryGold: true,
@@ -3498,7 +3658,14 @@ public sealed class ModManagerModalHost : MonoBehaviour
                                 }
 
                                 bool ok = store.ExecuteStandaloneAutoFix(capturedFix, out string msg);
-                                ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
+                                if (ok && isDisableConsoleFix)
+                                {
+                                    ShowToast("已写入配置，下次启动游戏不再弹出黑框（不影响当前运行）");
+                                }
+                                else
+                                {
+                                    ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
+                                }
                                 RefreshEntireModalView();
                             });
                     }
@@ -3639,73 +3806,77 @@ public sealed class ModManagerModalHost : MonoBehaviour
     }
 
     // =========================================================================
-    // SECTION 5: AI 与存档 (Gemini Model/Effort/90s Timeout + Save Vault + Vanilla Rescue)
+    // SECTION 5: AI 对话 (Multi-Provider AI Config + Per-Provider API Key Vault + Online Models + Connection Test)
     // =========================================================================
     [HideFromIl2Cpp]
-    private void BuildSectionAiAndSaveVault(RectTransform parent)
+    private void BuildSectionAiChat(RectTransform parent)
     {
         InGameStateStore store = InGameStateStore.Instance;
         StandaloneAiSettingsSnapshot aiSnap = store.ReadAiSettings();
-        List<StandaloneBackupInfo> backups = store.ListSaveBackups();
 
-        var (scroll, content) = UguiFactory.CreateVerticalScrollView("AiSaveScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
+        string activeProviderId = !string.IsNullOrWhiteSpace(_selectedAiProviderId)
+            ? _selectedAiProviderId!
+            : (string.IsNullOrWhiteSpace(aiSnap.ProviderId)
+                ? store.DetectAiProvider(aiSnap.UrlTrimmed, aiSnap.Model)
+                : aiSnap.ProviderId);
+        if (_fetchedOnlineModelsProviderId != null &&
+            !string.Equals(_fetchedOnlineModelsProviderId, activeProviderId, StringComparison.OrdinalIgnoreCase))
+        {
+            _fetchedOnlineModels.Clear();
+            _fetchedOnlineModelsProviderId = null;
+        }
+        StandaloneAiProviderPreset activePreset = store.GetAiProviderPreset(activeProviderId);
+        if (string.IsNullOrEmpty(_customAiModelDraft) && !string.IsNullOrWhiteSpace(aiSnap.Model))
+        {
+            _customAiModelDraft = aiSnap.Model;
+        }
+
+        var (scroll, content) = UguiFactory.CreateVerticalScrollView("AiChatScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
         UguiFactory.StretchFull(scroll.GetComponent<RectTransform>());
 
-        // 1. Direct In-Game AI Gateway & Gemini Configuration
+        // 1. Multi-Provider AI Configuration & Live Connection Test
         TextMeshProUGUI aiHead = UguiFactory.CreateText(
             "AiConfigHead",
             content,
-            "AI 对话网关与模型极速调优",
+            "AI 对话接口配置与多服务商模型切换",
             InkGoldTheme.FontSectionTitle,
             InkGoldTheme.TextGold,
             bold: true);
         UguiFactory.SetLayout(aiHead.gameObject, preferredHeight: 28f, minHeight: 28f);
 
-        // Gateway status + Start Local Gateway / Sync URL / 90s Timeout buttons
-        var (gwRowRoot, _, gwRowFill) = UguiFactory.CreateFramedBox("GatewayCtrlRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
-        UguiFactory.SetLayout(gwRowRoot.gameObject, preferredHeight: 52f, minHeight: 52f);
-        UguiFactory.AddHLayout(gwRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+        // Current AI Endpoint Summary Card + Connection Test + 90s Timeout
+        bool showTestStatusRow = _aiTestInFlight || _lastAiTestResult != null;
+        float statusCardH = showTestStatusRow ? 108f : 76f;
+        var (statusRoot, _, statusFill) = UguiFactory.CreateFramedBox("AiEndpointStatusCard", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(statusRoot.gameObject, preferredHeight: statusCardH, minHeight: statusCardH, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(statusFill.gameObject, spacing: 6f, padLeft: 16, padRight: 16, padTop: 9, padBottom: 9, expandWidth: true, expandHeight: false);
 
-        UguiFactory.CreateStatusDot("Dot", gwRowFill.transform, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextMuted, diameter: 8f);
-        string gwDesc = store.IsAiGatewayOnline
-            ? $"本地网关在线 (:18765) · 当前接口：{aiSnap.UrlTrimmed} · 超时：{aiSnap.ResponseTimeoutSeconds} 秒"
-            : $"本地网关未启动 (:18765) · 当前接口：{(string.IsNullOrEmpty(aiSnap.UrlTrimmed) ? "未配置" : aiSnap.UrlTrimmed)} · 超时：{aiSnap.ResponseTimeoutSeconds} 秒";
-        TextMeshProUGUI gwTxt = UguiFactory.CreateText("GwInfo", gwRowFill.transform, gwDesc, InkGoldTheme.FontBadge, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextSecondary);
-        UguiFactory.SetLayout(gwTxt.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+        RectTransform stLine1 = UguiFactory.CreateRect("StatusLine1", statusFill.transform);
+        UguiFactory.SetLayout(stLine1.gameObject, preferredHeight: 32f, minHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(stLine1.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
 
-        if (!store.IsAiGatewayOnline)
-        {
-            UguiFactory.CreateOutlinedButton(
-                "StartGatewayBtn",
-                gwRowFill.transform,
-                "启动本地网关",
-                width: 128f,
-                height: 32f,
-                primaryGold: true,
-                onClick: () =>
-                {
-                    bool ok = store.TryStartLocalAiGateway(out string msg);
-                    ShowToast(SteamWorkshopService.SanitizeForInGameFont(msg), isWarning: !ok);
-                    RefreshEntireModalView();
-                });
-        }
+        UguiFactory.CreateStatusDot("ProviderDot", stLine1, aiSnap.HasDedicatedKeyForProvider ? InkGoldTheme.JadeText : InkGoldTheme.AmberText, diameter: 8f);
+        string curModelDisplay = string.IsNullOrWhiteSpace(aiSnap.Model) ? "未设置模型" : WorkshopFormatting.SanitizeExternalUgcText(aiSnap.Model);
+        string keyStatusStr = aiSnap.HasDedicatedKeyForProvider
+            ? $"专属密钥已记住 ({aiSnap.ApiKeyMasked})"
+            : (aiSnap.HasApiKey ? $"尚未保存 {activePreset.DisplayName} 专属密钥" : "尚未填写 API Key");
+        string line1Text = $"当前识别：{aiSnap.ProviderDisplayName} · 模型：{curModelDisplay} · {keyStatusStr} · 超时 {aiSnap.ResponseTimeoutSeconds} 秒";
+        TextMeshProUGUI stLine1Txt = UguiFactory.CreateText("Summary", stLine1, line1Text, InkGoldTheme.FontBadge, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(stLine1Txt.gameObject, preferredHeight: 26f, flexibleWidth: 1f, flexibleHeight: 0f);
 
-        UguiFactory.CreateOutlinedButton(
-            "SyncLocalGwBtn",
-            gwRowFill.transform,
-            "指向本地网关",
-            width: 124f,
+        var (testBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "TestAiConnectionBtn",
+            stLine1,
+            _aiTestInFlight ? "测试中..." : "测试连接",
+            width: 118f,
             height: 32f,
-            onClick: () =>
-            {
-                store.SyncAiEndpointToLocalGateway();
-                ShowToast("已将游戏对话接口同步指向本地网关 http://127.0.0.1:18765/v1");
-                RefreshEntireModalView();
-            });
+            primaryGold: true,
+            onClick: TriggerInGameAiConnectionTest);
+        testBtn.interactable = !_aiTestInFlight;
 
         UguiFactory.CreateOutlinedButton(
             "Timeout90sBtn",
-            gwRowFill.transform,
+            stLine1,
             "设响应超时 90 秒",
             width: 148f,
             height: 32f,
@@ -3717,91 +3888,444 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 RefreshEntireModalView();
             });
 
-        // Gemini Model Switcher Card (2 wrapped rows x 3 generous fixed-width buttons — zero text truncation)
-        var (modelRowRoot, _, modelRowFill) = UguiFactory.CreateFramedBox("ModelSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
-        UguiFactory.SetLayout(modelRowRoot.gameObject, preferredHeight: 92f, minHeight: 92f, flexibleWidth: 1f, flexibleHeight: 0f);
-        UguiFactory.AddHLayout(modelRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, padTop: 10, padBottom: 10, childAlignment: TextAnchor.MiddleLeft);
+        string endpointLine = string.IsNullOrWhiteSpace(aiSnap.UrlTrimmed)
+            ? "当前接口地址：尚未配置（可在下方一键选择服务商并粘贴 API 密钥保存）"
+            : $"当前接口地址：{WorkshopFormatting.SanitizeExternalUgcText(aiSnap.UrlTrimmed)}";
+        TextMeshProUGUI stLine2Txt = UguiFactory.CreateText("EndpointUrl", statusFill.transform, endpointLine, InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(stLine2Txt.gameObject, preferredHeight: 22f, minHeight: 22f, flexibleWidth: 1f, flexibleHeight: 0f);
 
-        TextMeshProUGUI mLbl = UguiFactory.CreateText("Label", modelRowFill.transform, "切换对话模型：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
-        UguiFactory.SetLayout(mLbl.gameObject, preferredWidth: 124f, minWidth: 124f, preferredHeight: 32f, flexibleWidth: 0f, flexibleHeight: 0f);
-
-        RectTransform modelGridCol = UguiFactory.CreateRect("ModelRowsStack", modelRowFill.transform);
-        UguiFactory.SetLayout(modelGridCol.gameObject, preferredHeight: 72f, minHeight: 72f, flexibleWidth: 1f, flexibleHeight: 0f);
-        UguiFactory.AddVLayout(modelGridCol.gameObject, spacing: 8f, expandWidth: true, expandHeight: false);
-
-        List<StandaloneAiModelOption> modelOptions = store.GetAiModelsCatalog().Take(6).ToList();
-        for (int rowIdx = 0; rowIdx < 2; rowIdx++)
+        if (showTestStatusRow)
         {
-            List<StandaloneAiModelOption> rowSlice = modelOptions.Skip(rowIdx * 3).Take(3).ToList();
-            if (rowSlice.Count == 0)
-            {
-                break;
-            }
+            RectTransform trRow = UguiFactory.CreateRect("LastTestResultRow", statusFill.transform);
+            UguiFactory.SetLayout(trRow.gameObject, preferredHeight: 24f, minHeight: 24f, flexibleWidth: 1f, flexibleHeight: 0f);
+            UguiFactory.AddHLayout(trRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
 
-            RectTransform mSubRow = UguiFactory.CreateRect($"ModelSubRow_{rowIdx}", modelGridCol);
+            if (_aiTestInFlight)
+            {
+                UguiFactory.CreateBadge(
+                    "TestResBadge",
+                    trRow,
+                    "测试中",
+                    InkGoldTheme.AmberFill,
+                    InkGoldTheme.AmberBorder,
+                    InkGoldTheme.AmberText,
+                    width: 112f,
+                    height: 22f,
+                    withDot: true);
+
+                TextMeshProUGUI ingTxt = UguiFactory.CreateText(
+                    "TestResMsg",
+                    trRow,
+                    "正在向当前 AI 接口发送连通性探测，请稍候...",
+                    InkGoldTheme.FontBadge,
+                    InkGoldTheme.AmberText);
+                UguiFactory.SetLayout(ingTxt.gameObject, preferredHeight: 22f, flexibleWidth: 1f, flexibleHeight: 0f);
+            }
+            else if (_lastAiTestResult != null)
+            {
+                StandaloneAiTestResult tr = _lastAiTestResult;
+                UguiFactory.CreateBadge(
+                    "TestResBadge",
+                    trRow,
+                    tr.Ok ? "连接成功" : "连接失败",
+                    tr.Ok ? InkGoldTheme.JadeFill : InkGoldTheme.RoseFill,
+                    tr.Ok ? InkGoldTheme.JadeBorder : InkGoldTheme.RoseBorder,
+                    tr.Ok ? InkGoldTheme.JadeText : InkGoldTheme.RoseText,
+                    width: 112f,
+                    height: 22f,
+                    withDot: true);
+
+                string secStr = $"{Math.Max(0.1, tr.ElapsedMs / 1000.0):0.0}s";
+                string resDetail = WorkshopFormatting.SanitizeExternalUgcText(
+                    tr.Ok
+                        ? $"{tr.Message} ({secStr})" + (string.IsNullOrWhiteSpace(tr.ReplyPreview) ? "" : $" · 回复：{tr.ReplyPreview}")
+                        : $"{tr.Message} ({secStr})");
+                TextMeshProUGUI trTxt = UguiFactory.CreateText(
+                    "TestResMsg",
+                    trRow,
+                    resDetail,
+                    InkGoldTheme.FontBadge,
+                    tr.Ok ? InkGoldTheme.JadeText : InkGoldTheme.RoseText);
+                UguiFactory.SetLayout(trTxt.gameObject, preferredHeight: 22f, flexibleWidth: 1f, flexibleHeight: 0f);
+            }
+        }
+
+        // 6-Provider Selector Tab Row (total width <= 890px << 1050px, zero overflow)
+        var (provRowRoot, _, provRowFill) = UguiFactory.CreateFramedBox("ProviderSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(provRowRoot.gameObject, preferredHeight: 52f, minHeight: 52f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(provRowFill.gameObject, spacing: 8f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI pLbl = UguiFactory.CreateText("Label", provRowFill.transform, "AI 服务商：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(pLbl.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 28f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        (string Id, string ShortLabel, float Width)[] providerTabs =
+        {
+            ("deepseek", "DeepSeek", 112f),
+            ("gemini", "Google Gemini", 136f),
+            ("qwen", "通义千问", 104f),
+            ("siliconflow", "硅基流动", 104f),
+            ("doubao", "火山豆包", 104f),
+            ("openai_compat", "自定义 OpenAI", 136f),
+        };
+
+        foreach (var pt in providerTabs)
+        {
+            string capturedId = pt.Id;
+            bool isSelectedProv = string.Equals(activeProviderId, capturedId, StringComparison.OrdinalIgnoreCase);
+            UguiFactory.CreateOutlinedButton(
+                $"Provider_{capturedId}",
+                provRowFill.transform,
+                pt.ShortLabel,
+                width: pt.Width,
+                height: 32f,
+                activeState: isSelectedProv,
+                onClick: () =>
+                {
+                    StandaloneAiProviderPreset chosenPreset = store.GetAiProviderPreset(capturedId);
+                    StandaloneAiSettingsSnapshot updated = store.SwitchAiProviderPreset(capturedId);
+                    _selectedAiProviderId = capturedId;
+                    _customAiModelDraft = updated.Model;
+                    _apiKeyDraft = "";
+                    _lastAiTestResult = null;
+                    _fetchedOnlineModels.Clear();
+                    _fetchedOnlineModelsProviderId = null;
+                    if (updated.HasDedicatedKeyForProvider)
+                    {
+                        ShowToast($"已切换至「{chosenPreset.DisplayName}」，并自动切回已记住的专属密钥 ({updated.ApiKeyMasked})");
+                    }
+                    else
+                    {
+                        ShowToast($"已切换至「{chosenPreset.DisplayName}」，尚未保存该服务商专属密钥，请粘贴后点击保存密钥");
+                    }
+                    RefreshEntireModalView();
+                });
+        }
+
+        // Per-Provider Password API Key Input & Save Row (never logs or prints raw key!)
+        var (keyRowRoot, _, keyRowFill) = UguiFactory.CreateFramedBox("ApiKeyConfigRow", content, InkGoldTheme.CardNormal, aiSnap.HasDedicatedKeyForProvider ? InkGoldTheme.CardBorderSubtle : InkGoldTheme.AmberBorder, 1f, false, true);
+        UguiFactory.SetLayout(keyRowRoot.gameObject, preferredHeight: 52f, minHeight: 52f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(keyRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        TextMeshProUGUI kLbl = UguiFactory.CreateText("ApiKeyLabel", keyRowFill.transform, "API 密钥：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+        UguiFactory.SetLayout(kLbl.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 28f, flexibleWidth: 0f, flexibleHeight: 0f);
+
+        UguiFactory.CreateBadge(
+            "ApiKeySavedBadge",
+            keyRowFill.transform,
+            aiSnap.HasDedicatedKeyForProvider ? "已记住" : "未保存",
+            aiSnap.HasDedicatedKeyForProvider ? InkGoldTheme.JadeFill : InkGoldTheme.AmberFill,
+            aiSnap.HasDedicatedKeyForProvider ? InkGoldTheme.JadeBorder : InkGoldTheme.AmberBorder,
+            aiSnap.HasDedicatedKeyForProvider ? InkGoldTheme.JadeText : InkGoldTheme.AmberText,
+            width: 88f,
+            height: 24f,
+            withDot: true);
+
+        string apiKeyPlaceholder = aiSnap.HasDedicatedKeyForProvider
+            ? $"已记住当前服务商密钥 ({aiSnap.ApiKeyMasked})，粘贴新密钥点保存可更新..."
+            : $"尚未保存 {activePreset.DisplayName} 专属密钥，请粘贴后点击保存密钥...";
+
+        var (_, apiKeyInput) = UguiFactory.CreateFramedInputField(
+            "ProviderApiKeyInput",
+            keyRowFill.transform,
+            _apiKeyDraft,
+            apiKeyPlaceholder,
+            width: 440f,
+            height: 32f,
+            flexibleWidth: true,
+            onValueChanged: v => _apiKeyDraft = v);
+        apiKeyInput.contentType = TMP_InputField.ContentType.Password;
+        apiKeyInput.asteriskChar = '*';
+        apiKeyInput.UpdateLabel();
+
+        string capturedProvForKey = activeProviderId;
+        string capturedProvNameForKey = activePreset.DisplayName;
+        UguiFactory.CreateOutlinedButton(
+            "SaveProviderApiKeyBtn",
+            keyRowFill.transform,
+            "保存密钥",
+            width: 112f,
+            height: 32f,
+            primaryGold: !aiSnap.HasDedicatedKeyForProvider,
+            onClick: () =>
+            {
+                string rawKey = apiKeyInput.text?.Trim() ?? "";
+                if (StandaloneSaveAndAiService.IsMaskedOrInvalidApiKey(rawKey))
+                {
+                    ShowToast("请粘贴完整的真实 API 密钥（不支持空白或含省略星号的脱敏串）", isWarning: true);
+                    return;
+                }
+
+                StandaloneAiSettingsSnapshot savedSnap = store.SaveProviderApiKey(capturedProvForKey, rawKey);
+                if (!string.IsNullOrEmpty(savedSnap.Error))
+                {
+                    ShowToast(WorkshopFormatting.SanitizeExternalUgcText(savedSnap.Error), isWarning: true);
+                    return;
+                }
+
+                _apiKeyDraft = "";
+                _lastAiTestResult = null;
+                ShowToast($"已保存 {capturedProvNameForKey} API 密钥并同步至游戏设置");
+                RefreshEntireModalView();
+            });
+
+        // Dynamic Preset Models Card + Custom Model Input + Online Fetched Models Chips (up to 12)
+        List<StandaloneAiModelOption> presetModels = activePreset.Models.Take(6).ToList();
+        int modelRows = Math.Max(1, (presetModels.Count + 2) / 3);
+        List<string> onlineModels = _fetchedOnlineModels.Take(12).ToList();
+        int onlineRows = onlineModels.Count > 0 ? (onlineModels.Count + 2) / 3 : 0;
+        float modelCardH = 74f + modelRows * 40f + (onlineRows > 0 ? (10f + onlineRows * 40f) : 0f);
+
+        var (modelRowRoot, _, modelRowFill) = UguiFactory.CreateFramedBox("ModelSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(modelRowRoot.gameObject, preferredHeight: modelCardH, minHeight: modelCardH, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddVLayout(modelRowFill.gameObject, spacing: 8f, padLeft: 16, padRight: 16, padTop: 10, padBottom: 10, expandWidth: true, expandHeight: false);
+
+        for (int rowIdx = 0; rowIdx < modelRows; rowIdx++)
+        {
+            List<StandaloneAiModelOption> rowSlice = presetModels.Skip(rowIdx * 3).Take(3).ToList();
+            RectTransform mSubRow = UguiFactory.CreateRect($"ModelSubRow_{rowIdx}", modelRowFill.transform);
             UguiFactory.SetLayout(mSubRow.gameObject, preferredHeight: 32f, minHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
             UguiFactory.AddHLayout(mSubRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+            if (rowIdx == 0)
+            {
+                TextMeshProUGUI mLbl = UguiFactory.CreateText("Label", mSubRow, "预设模型：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+                UguiFactory.SetLayout(mLbl.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+            }
+            else
+            {
+                RectTransform mPad = UguiFactory.CreateRect("LabelPad", mSubRow);
+                UguiFactory.SetLayout(mPad.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+            }
 
             foreach (StandaloneAiModelOption opt in rowSlice)
             {
                 string modelId = opt.Id;
-                string recEffort = opt.RecommendedReasoningEffort;
+                string recEffort = activePreset.SupportsReasoningEffort ? opt.RecommendedReasoningEffort : "";
                 bool isCur = string.Equals(aiSnap.Model, modelId, StringComparison.OrdinalIgnoreCase);
                 UguiFactory.CreateOutlinedButton(
                     $"Model_{modelId}",
                     mSubRow,
                     FormatConciseAiModelButtonLabel(opt),
-                    width: 244f,
+                    width: 288f,
                     height: 32f,
                     activeState: isCur,
                     onClick: () =>
                     {
-                        store.ApplyAiModelAndEffort(model: modelId, reasoningEffort: recEffort);
-                        ShowToast($"已切换模型为 {modelId}（推荐思考档位：{recEffort}）");
+                        string? effortArg = activePreset.SupportsReasoningEffort && !string.IsNullOrEmpty(recEffort)
+                            ? recEffort
+                            : null;
+                        store.ApplyAiModelAndEffort(model: modelId, reasoningEffort: effortArg);
+                        _customAiModelDraft = modelId;
+                        _lastAiTestResult = null;
+                        string suffix = effortArg != null ? $"（推荐思考档位：{effortArg}，已保留原 API Key）" : "（已保留原 API Key）";
+                        ShowToast($"已切换模型为 {modelId}{suffix}");
                         RefreshEntireModalView();
                     });
             }
         }
 
-        // Thinking / Reasoning Effort Switcher Row
-        var (effRowRoot, _, effRowFill) = UguiFactory.CreateFramedBox("EffortSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
-        UguiFactory.SetLayout(effRowRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
-        UguiFactory.AddHLayout(effRowFill.gameObject, spacing: 8f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+        // Custom Model / Doubao Endpoint ID Input Row + Fetch Online Models Button
+        RectTransform customModelRow = UguiFactory.CreateRect("CustomModelRow", modelRowFill.transform);
+        UguiFactory.SetLayout(customModelRow.gameObject, preferredHeight: 32f, minHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
+        UguiFactory.AddHLayout(customModelRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
 
-        TextMeshProUGUI eLbl = UguiFactory.CreateText("Label", effRowFill.transform, "思考延迟档位：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
-        UguiFactory.SetLayout(eLbl.gameObject, preferredWidth: 124f, minWidth: 124f, preferredHeight: 28f);
+        TextMeshProUGUI cmLbl = UguiFactory.CreateText("CustomModelLabel", customModelRow, "自定义模型：", InkGoldTheme.FontBadge, InkGoldTheme.TextSecondary, bold: true);
+        UguiFactory.SetLayout(cmLbl.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 28f, flexibleWidth: 0f, flexibleHeight: 0f);
 
-        (string Val, string Title, float Width)[] efforts =
-        {
-            ("minimal", "极速 minimal", 136f),
-            ("low", "低延迟 low", 128f),
-            ("medium", "标准 medium", 136f),
-            ("high", "深度 high", 122f),
-            ("", "跟随默认", 108f),
-        };
+        var (_, customModelInput) = UguiFactory.CreateFramedInputField(
+            "CustomAiModelInput",
+            customModelRow,
+            _customAiModelDraft,
+            activePreset.UsesCustomEndpointHint
+                ? "可填写自定义模型或火山接入点 ID（如 ep-2026xxxx）..."
+                : "可填写任意自定义模型 ID（保留原 API Key）...",
+            width: 380f,
+            height: 32f,
+            flexibleWidth: false,
+            onValueChanged: v => _customAiModelDraft = v);
 
-        foreach (var ef in efforts)
-        {
-            string capturedEf = ef.Val;
-            bool isCur = string.Equals(aiSnap.ReasoningEffort ?? "", capturedEf, StringComparison.OrdinalIgnoreCase);
-            UguiFactory.CreateOutlinedButton(
-                $"Effort_{ef.Val}",
-                effRowFill.transform,
-                ef.Title,
-                width: ef.Width,
-                height: 32f,
-                activeState: isCur,
-                onClick: () =>
+        UguiFactory.CreateOutlinedButton(
+            "ApplyCustomModelBtn",
+            customModelRow,
+            "应用模型",
+            width: 104f,
+            height: 32f,
+            onClick: () =>
+            {
+                string targetModel = customModelInput.text?.Trim() ?? "";
+                if (string.IsNullOrEmpty(targetModel))
                 {
-                    store.ApplyAiModelAndEffort(reasoningEffort: capturedEf);
-                    ShowToast(string.IsNullOrEmpty(capturedEf) ? "已恢复模型默认思考档位" : $"已将思考档位设为 {capturedEf}");
-                    RefreshEntireModalView();
-                });
+                    ShowToast("请输入有效的模型名称或接入点 ID", isWarning: true);
+                    return;
+                }
+                store.ApplyAiModelAndEffort(model: targetModel, reasoningEffort: null);
+                _customAiModelDraft = targetModel;
+                _lastAiTestResult = null;
+                ShowToast($"已将对话模型设为 {targetModel}（已保留原有 API Key）");
+                RefreshEntireModalView();
+            });
+
+        string capturedProvForFetch = activeProviderId;
+        var (fetchModelsBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+            "FetchOnlineModelsBtn",
+            customModelRow,
+            _aiModelsFetchInFlight ? "拉取模型中..." : "拉取在线模型",
+            width: 138f,
+            height: 32f,
+            primaryGold: false,
+            onClick: () => TriggerFetchOnlineAiModels(capturedProvForFetch));
+        fetchModelsBtn.interactable = !_aiModelsFetchInFlight;
+
+        if (onlineRows > 0)
+        {
+            CreateHorizontalDivider(modelRowFill.transform);
+            for (int oRow = 0; oRow < onlineRows; oRow++)
+            {
+                List<string> oSlice = onlineModels.Skip(oRow * 3).Take(3).ToList();
+                RectTransform oSubRow = UguiFactory.CreateRect($"OnlineModelSubRow_{oRow}", modelRowFill.transform);
+                UguiFactory.SetLayout(oSubRow.gameObject, preferredHeight: 32f, minHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
+                UguiFactory.AddHLayout(oSubRow.gameObject, spacing: 10f, childAlignment: TextAnchor.MiddleLeft);
+
+                if (oRow == 0)
+                {
+                    TextMeshProUGUI oLbl = UguiFactory.CreateText("OnlineModelsLabel", oSubRow, "在线模型：", InkGoldTheme.FontBadge, InkGoldTheme.TextGold, bold: true);
+                    UguiFactory.SetLayout(oLbl.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+                }
+                else
+                {
+                    RectTransform oPad = UguiFactory.CreateRect("OnlineLabelPad", oSubRow);
+                    UguiFactory.SetLayout(oPad.gameObject, preferredWidth: 108f, minWidth: 108f, preferredHeight: 30f, flexibleWidth: 0f, flexibleHeight: 0f);
+                }
+
+                foreach (string onlineModelId in oSlice)
+                {
+                    string capturedOnlineId = onlineModelId;
+                    bool isCurOnline = string.Equals(aiSnap.Model, capturedOnlineId, StringComparison.OrdinalIgnoreCase);
+                    UguiFactory.CreateOutlinedButton(
+                        $"OnlineModel_{capturedOnlineId}",
+                        oSubRow,
+                        WorkshopFormatting.SanitizeExternalUgcText(capturedOnlineId),
+                        width: 288f,
+                        height: 32f,
+                        activeState: isCurOnline,
+                        onClick: () =>
+                        {
+                            store.ApplyAiModelAndEffort(model: capturedOnlineId, reasoningEffort: null);
+                            _customAiModelDraft = capturedOnlineId;
+                            _lastAiTestResult = null;
+                            ShowToast($"已切换为在线模型 {capturedOnlineId}（已保留原 API Key）");
+                            RefreshEntireModalView();
+                        });
+                }
+            }
         }
 
-        CreateHorizontalDivider(content);
+        TextMeshProUGUI providerHintTmp = UguiFactory.CreateText(
+            "ProviderHint",
+            modelRowFill.transform,
+            WorkshopFormatting.SanitizeExternalUgcText(activePreset.Hint),
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextMuted);
+        UguiFactory.SetLayout(providerHintTmp.gameObject, preferredHeight: 20f, minHeight: 20f, flexibleWidth: 1f, flexibleHeight: 0f);
 
-        // 2. In-Game Save Snapshot Backup Vault (StorageV1)
+        // Conditional Thinking / Reasoning Effort Row (ONLY shown for Gemini or Local Gateway + Gemini!)
+        bool showThinkingRow = aiSnap.SupportsReasoningEffort ||
+                               activePreset.SupportsReasoningEffort ||
+                               (aiSnap.IsLocalGateway && StandaloneSaveAndAiService.IsGeminiModel(aiSnap.Model));
+        if (showThinkingRow)
+        {
+            var (effRowRoot, _, effRowFill) = UguiFactory.CreateFramedBox("EffortSelectRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+            UguiFactory.SetLayout(effRowRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
+            UguiFactory.AddHLayout(effRowFill.gameObject, spacing: 8f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+            TextMeshProUGUI eLbl = UguiFactory.CreateText("Label", effRowFill.transform, "思考延迟档位：", InkGoldTheme.FontBody, InkGoldTheme.TextPrimary, bold: true);
+            UguiFactory.SetLayout(eLbl.gameObject, preferredWidth: 124f, minWidth: 124f, preferredHeight: 28f);
+
+            (string Val, string Title, float Width)[] efforts =
+            {
+                ("minimal", "极速 minimal", 136f),
+                ("low", "低延迟 low", 128f),
+                ("medium", "标准 medium", 136f),
+                ("high", "深度 high", 122f),
+                ("", "跟随默认", 108f),
+            };
+
+            foreach (var ef in efforts)
+            {
+                string capturedEf = ef.Val;
+                bool isCur = string.Equals(aiSnap.ReasoningEffort ?? "", capturedEf, StringComparison.OrdinalIgnoreCase);
+                UguiFactory.CreateOutlinedButton(
+                    $"Effort_{ef.Val}",
+                    effRowFill.transform,
+                    ef.Title,
+                    width: ef.Width,
+                    height: 32f,
+                    activeState: isCur,
+                    onClick: () =>
+                    {
+                        store.ApplyAiModelAndEffort(reasoningEffort: capturedEf);
+                        ShowToast(string.IsNullOrEmpty(capturedEf) ? "已恢复模型默认思考档位" : $"已将思考档位设为 {capturedEf}");
+                        RefreshEntireModalView();
+                    });
+            }
+        }
+
+        // Optional Local AI Proxy Gateway Row (clearly marked optional for Gemini / local relay users)
+        var (gwRowRoot, _, gwRowFill) = UguiFactory.CreateFramedBox("GatewayCtrlRow", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
+        UguiFactory.SetLayout(gwRowRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
+        UguiFactory.AddHLayout(gwRowFill.gameObject, spacing: 10f, padLeft: 16, padRight: 16, childAlignment: TextAnchor.MiddleLeft);
+
+        UguiFactory.CreateStatusDot("Dot", gwRowFill.transform, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextMuted, diameter: 8f);
+        string gwDesc = store.IsAiGatewayOnline
+            ? "本地 AI 统一网关 (:18765，可选 · Gemini 加速与代理) · 已在线"
+            : (_gatewayStartPolling
+                ? "本地 AI 统一网关 (:18765，可选 · Gemini 加速与代理) · 正在后台启动探测..."
+                : "本地 AI 统一网关 (:18765，可选 · Gemini 加速与代理) · 未启动（国内直连服务商无需开启）");
+        TextMeshProUGUI gwTxt = UguiFactory.CreateText("GwInfo", gwRowFill.transform, gwDesc, InkGoldTheme.FontBadge, store.IsAiGatewayOnline ? InkGoldTheme.JadeText : InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(gwTxt.gameObject, preferredHeight: 28f, flexibleWidth: 1f);
+
+        if (!store.IsAiGatewayOnline)
+        {
+            var (startGwBtn, _, _, _) = UguiFactory.CreateOutlinedButton(
+                "StartGatewayBtn",
+                gwRowFill.transform,
+                _gatewayStartPolling ? "启动探测中..." : "启动本地网关",
+                width: 132f,
+                height: 32f,
+                primaryGold: true,
+                onClick: TriggerStartLocalGatewayWithPolling);
+            startGwBtn.interactable = !_gatewayStartPolling;
+        }
+
+        UguiFactory.CreateOutlinedButton(
+            "SyncLocalGwBtn",
+            gwRowFill.transform,
+            "指向本地网关",
+            width: 124f,
+            height: 32f,
+            activeState: aiSnap.IsLocalGateway,
+            onClick: () =>
+            {
+                store.SyncAiEndpointToLocalGateway();
+                _lastAiTestResult = null;
+                ShowToast("已将游戏对话接口同步指向本地网关 http://127.0.0.1:18765/v1（已保留原 API Key）");
+                RefreshEntireModalView();
+            });
+    }
+
+    // =========================================================================
+    // SECTION 6: 存档与自救 (StorageV1 Save Snapshot Vault + Profile Save + Vanilla Safe Rescue)
+    // =========================================================================
+    [HideFromIl2Cpp]
+    private void BuildSectionSaveVaultAndRescue(RectTransform parent)
+    {
+        InGameStateStore store = InGameStateStore.Instance;
+        List<StandaloneBackupInfo> backups = store.ListSaveBackups();
+
+        var (scroll, content) = UguiFactory.CreateVerticalScrollView("SaveVaultScroll", parent, spacing: 10f, padLeft: 18, padRight: 18, padTop: 14, padBottom: 16);
+        UguiFactory.StretchFull(scroll.GetComponent<RectTransform>());
+
+        // 1. In-Game Save Snapshot Backup Vault (StorageV1)
         TextMeshProUGUI saveHead = UguiFactory.CreateText(
             "SaveVaultHeader",
             content,
@@ -3810,6 +4334,14 @@ public sealed class ModManagerModalHost : MonoBehaviour
             InkGoldTheme.TextGold,
             bold: true);
         UguiFactory.SetLayout(saveHead.gameObject, preferredHeight: 28f, minHeight: 28f);
+
+        TextMeshProUGUI saveSubDesc = UguiFactory.CreateText(
+            "SaveVaultSubtitle",
+            content,
+            "装新模组前可一键打包整库只读备份，不影响游戏自带存档。",
+            InkGoldTheme.FontBadge,
+            InkGoldTheme.TextSecondary);
+        UguiFactory.SetLayout(saveSubDesc.gameObject, preferredHeight: 22f, minHeight: 22f, flexibleWidth: 1f, flexibleHeight: 0f);
 
         var (createBarRoot, _, createBarFill) = UguiFactory.CreateFramedBox("CreateBackupBar", content, InkGoldTheme.CardNormal, InkGoldTheme.CardBorderSubtle, 1f, false, true);
         UguiFactory.SetLayout(createBarRoot.gameObject, preferredHeight: 50f, minHeight: 50f);
@@ -3985,6 +4517,194 @@ public sealed class ModManagerModalHost : MonoBehaviour
     }
 
     [HideFromIl2Cpp]
+    private void EnqueueMainThreadUiAction(Action action)
+    {
+        if (action != null)
+        {
+            _mainThreadUiQueue.Enqueue(action);
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void DrainMainThreadUiQueue()
+    {
+        int budget = 16;
+        while (budget-- > 0 && _mainThreadUiQueue.TryDequeue(out Action? act))
+        {
+            try
+            {
+                act?.Invoke();
+            }
+            catch
+            {
+                // Never throw inside Unity Update main-thread UI queue
+            }
+        }
+    }
+
+    [HideFromIl2Cpp]
+    private void TriggerStartLocalGatewayWithPolling()
+    {
+        if (_gatewayStartPolling)
+        {
+            return;
+        }
+
+        InGameStateStore store = InGameStateStore.Instance;
+        bool ok = store.TryStartLocalAiGateway(out string msg);
+        if (!ok)
+        {
+            ShowToast(WorkshopFormatting.SanitizeExternalUgcText(msg), isWarning: true);
+            RefreshEntireModalView();
+            return;
+        }
+
+        _gatewayStartPolling = true;
+        ShowToast("正在后台启动本地 AI 网关 (:18765)，自动探测连接中...");
+        RefreshEntireModalView();
+
+        Task.Run(async () =>
+        {
+            bool online = false;
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                await Task.Delay(700).ConfigureAwait(false);
+                online = await InGameStateStore.Instance.ProbeLocalAiGatewayOnceAsync(450).ConfigureAwait(false);
+                if (online)
+                {
+                    break;
+                }
+            }
+
+            EnqueueMainThreadUiAction(() =>
+            {
+                _gatewayStartPolling = false;
+                RefreshHeaderGatewayBadge();
+                if (online)
+                {
+                    ShowToast("本地 AI 统一网关 (:18765) 已启动并在线！");
+                }
+                else
+                {
+                    ShowToast("本地 AI 网关未能及时就绪（14s 超时），请确认已安装 Python 环境或手动运行桌面端", isWarning: true);
+                }
+
+                if (_isModalOpen && _activeSectionIndex == 5)
+                {
+                    RefreshEntireModalView();
+                }
+            });
+        });
+    }
+
+    [HideFromIl2Cpp]
+    private void TriggerInGameAiConnectionTest()
+    {
+        if (_aiTestInFlight)
+        {
+            return;
+        }
+
+        _aiTestInFlight = true;
+        ShowToast("正在测试当前 AI 接口连接，请稍候...");
+        RefreshEntireModalView();
+
+        Task.Run(async () =>
+        {
+            StandaloneAiTestResult result;
+            try
+            {
+                result = await InGameStateStore.Instance.TestAiConnectionAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                result = new StandaloneAiTestResult
+                {
+                    Ok = false,
+                    ElapsedMs = 0,
+                    Message = $"测试连接异常：{StandaloneSaveAndAiService.SanitizeSecretText(ex.Message)}",
+                };
+            }
+
+            result.Message = WorkshopFormatting.SanitizeExternalUgcText(result.Message);
+            result.ReplyPreview = WorkshopFormatting.SanitizeExternalUgcText(result.ReplyPreview);
+
+            EnqueueMainThreadUiAction(() =>
+            {
+                _aiTestInFlight = false;
+                _lastAiTestResult = result;
+                string secStr = $"{Math.Max(0.1, result.ElapsedMs / 1000.0):0.0}s";
+                string toastText = result.Ok
+                    ? $"连接成功 ({secStr}) · {result.Message}"
+                    : $"测试连接失败 ({secStr})：{result.Message}";
+                ShowToast(WorkshopFormatting.SanitizeExternalUgcText(toastText), isWarning: !result.Ok);
+
+                if (_isModalOpen && _activeSectionIndex == 5)
+                {
+                    RefreshEntireModalView();
+                }
+            });
+        });
+    }
+
+    [HideFromIl2Cpp]
+    private void TriggerFetchOnlineAiModels(string currentProviderId)
+    {
+        if (_aiModelsFetchInFlight)
+        {
+            return;
+        }
+
+        _aiModelsFetchInFlight = true;
+        ShowToast("正在从当前接口拉取在线模型列表，请稍候...");
+        RefreshEntireModalView();
+
+        Task.Run(async () =>
+        {
+            StandaloneAiModelsFetchResult result;
+            try
+            {
+                result = await InGameStateStore.Instance.FetchAvailableAiModelsAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                result = new StandaloneAiModelsFetchResult
+                {
+                    Ok = false,
+                    ElapsedMs = 0,
+                    Message = $"拉取在线模型异常：{StandaloneSaveAndAiService.SanitizeSecretText(ex.Message)}",
+                };
+            }
+
+            result.Message = WorkshopFormatting.SanitizeExternalUgcText(result.Message);
+
+            EnqueueMainThreadUiAction(() =>
+            {
+                _aiModelsFetchInFlight = false;
+                if (result.Ok && result.Models.Count > 0)
+                {
+                    _fetchedOnlineModels = result.Models
+                        .Where(m => !string.IsNullOrWhiteSpace(m))
+                        .Take(12)
+                        .ToList();
+                    _fetchedOnlineModelsProviderId = currentProviderId;
+                    string secStr = $"{Math.Max(0.1, result.ElapsedMs / 1000.0):0.0}s";
+                    ShowToast($"已拉取 {_fetchedOnlineModels.Count} 个在线模型 ({secStr})，点击下方模型芯片即可切换");
+                }
+                else
+                {
+                    ShowToast(WorkshopFormatting.SanitizeExternalUgcText(result.Message), isWarning: true);
+                }
+
+                if (_isModalOpen && _activeSectionIndex == 5)
+                {
+                    RefreshEntireModalView();
+                }
+            });
+        });
+    }
+
+    [HideFromIl2Cpp]
     private static string FormatConciseAiModelButtonLabel(StandaloneAiModelOption opt)
     {
         string id = opt.Id ?? "";
@@ -3998,7 +4718,11 @@ public sealed class ModManagerModalHost : MonoBehaviour
             "gemini-4-carbon" => "旗舰",
             _ => string.IsNullOrWhiteSpace(opt.Tag) ? "" : opt.Tag.Trim(),
         };
-        return string.IsNullOrEmpty(shortTag) ? id : $"{id} · {shortTag}";
+        if (id.Length >= 24 || string.IsNullOrEmpty(shortTag))
+        {
+            return id;
+        }
+        return $"{id} · {shortTag}";
     }
 
     [HideFromIl2Cpp]

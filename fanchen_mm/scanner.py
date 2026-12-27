@@ -8,8 +8,10 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import threading
 import urllib.parse
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -103,8 +105,12 @@ _BASE_NPC_RE = re.compile(r"^(npc_\d+)", re.IGNORECASE)
 _REMARK_NAME_RE = re.compile(r"(新增|测试|主线|支线|路线|备用|废弃|\d+$)")
 _TARGET_KEY_RE = re.compile(r"^spaces/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
 _STEAMID64_RE = re.compile(r"^\d{15,20}$")
+_SAFE_LOCAL_SLUG_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WORKSHOP_META_CACHE_LOCK = threading.RLock()
 SELF_PACKAGE_MARKER_FILENAME = "fanchen_manager_self.json"
+_IMPORTED_ARCHIVES_DIRNAME = "_imported_archives"
+_EXTRACTING_DIR_PREFIX = "_extracting_"
+_LOCAL_ZIP_RESERVED_TOP_DIRS = frozenset({"bepinex", "spaces", "a1", "dotnet", "payload"})
 
 
 def is_manager_self_package(folder: Optional[Path]) -> bool:
@@ -1119,12 +1125,15 @@ def _scan_mod_directory(
         root_dlls = []
     if root_dlls:
         contracts = [d for d in root_dlls if is_shared_contract(d, rules)]
-        non_contracts = [d for d in root_dlls if not is_shared_contract(d, rules)]
+        non_contracts = sorted(
+            d for d in root_dlls if not is_shared_contract(d, rules) and d.lower() != "winhttp.dll"
+        )
         if non_contracts:
+            primary_stem = Path(non_contracts[0]).stem
             quoted_id = urllib.parse.quote(mod_id, safe="")
             return ModInfo(
                 id=mod_id,
-                name=Path(non_contracts[0]).stem,
+                name=primary_stem,
                 source=source,
                 workshop_id=workshop_id,
                 mod_type="bepinex_direct",
@@ -1133,8 +1142,9 @@ def _scan_mod_directory(
                 file_count=file_count,
                 source_path=str(mod_dir),
                 component=component,
+                plugin_dirs=[primary_stem],
                 contracts=sorted(contracts),
-                dll_files=sorted(non_contracts),
+                dll_files=non_contracts,
                 has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir),
                 cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
                 has_readme=dir_readme is not None,
@@ -2246,6 +2256,124 @@ def resolve_media_bytes(
         return None
 
 
+def _sanitize_local_zip_slug(filename: str) -> str:
+    stem = Path(filename or "imported_mod.zip").stem
+    cleaned = _SAFE_LOCAL_SLUG_RE.sub("_", stem).strip(" ._")
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned.lower() == _IMPORTED_ARCHIVES_DIRNAME
+        or cleaned.lower().startswith(_EXTRACTING_DIR_PREFIX)
+    ):
+        cleaned = "imported_mod"
+    return cleaned[:80]
+
+
+def _auto_extract_local_mod_zips(local_mods_root: Path) -> list[Path]:
+    """Automatically extract top-level *.zip archives placed in data/local_mods/ safely and atomically.
+
+    Guardrails (#158 Section 8):
+    - Scans ONLY top-level `local_mods/*.zip` (NEVER recursive, so nested `bepinex_zip` packs are untouched).
+    - Full Zip-Slip check + `_decode_zip_name` GBK/UTF-8 decoding + atomic `_extracting_<guid>` staging dir.
+    - Strips a single non-reserved wrapper directory (preserving `bepinex`/`spaces`/`a1`/`dotnet`/`payload`).
+    - Moves original `.zip` into `local_mods/_imported_archives/` after extraction (never deletes user archive,
+      never loops on rescan). Corrupt/locked archives are skipped silently without crashing `scan_all_mods`.
+    """
+    extracted_dirs: list[Path] = []
+    if not local_mods_root.is_dir():
+        return extracted_dirs
+
+    try:
+        top_zips = sorted(
+            [p for p in local_mods_root.iterdir() if p.is_file() and p.suffix.lower() == ".zip"],
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return extracted_dirs
+
+    if not top_zips:
+        return extracted_dirs
+
+    resolved_root = local_mods_root.resolve()
+    archives_dir = resolved_root / _IMPORTED_ARCHIVES_DIRNAME
+
+    for zpath in top_zips:
+        tmp_dir: Optional[Path] = None
+        try:
+            with zipfile.ZipFile(zpath, "r") as zf:
+                infos = zf.infolist()
+                file_entries: list[tuple[zipfile.ZipInfo, str]] = []
+                for info in infos:
+                    raw_name = info.filename
+                    decoded = _decode_zip_name(info)
+                    if (
+                        raw_name.startswith(("/", "\\"))
+                        or decoded.startswith(("/", "\\"))
+                        or ":" in decoded.split("/")[0]
+                        or ".." in Path(decoded).parts
+                    ):
+                        raise ValueError(f"Zip-Slip blocked: {decoded}")
+                    norm = decoded.lstrip("/")
+                    if not info.is_dir() and norm:
+                        file_entries.append((info, norm))
+
+                if not file_entries:
+                    continue
+
+                top_segments = {norm.split("/", 1)[0] for _, norm in file_entries if "/" in norm}
+                has_root_files = any("/" not in norm for _, norm in file_entries)
+                strip_prefix = ""
+                if not has_root_files and len(top_segments) == 1:
+                    only_top = next(iter(top_segments))
+                    if only_top.lower() not in _LOCAL_ZIP_RESERVED_TOP_DIRS:
+                        strip_prefix = only_top + "/"
+
+                base_slug = _sanitize_local_zip_slug(zpath.name)
+                target_dir = (resolved_root / base_slug).resolve()
+                target_dir.relative_to(resolved_root)
+                if target_dir == resolved_root:
+                    continue
+
+                suffix_idx = 2
+                while target_dir.exists():
+                    cand_slug = f"{base_slug}_{suffix_idx}"
+                    target_dir = (resolved_root / cand_slug).resolve()
+                    target_dir.relative_to(resolved_root)
+                    suffix_idx += 1
+
+                tmp_dir = (resolved_root / f"{_EXTRACTING_DIR_PREFIX}{uuid.uuid4().hex[:12]}").resolve()
+                tmp_dir.mkdir(parents=True, exist_ok=False)
+
+                for info, norm in file_entries:
+                    rel = norm[len(strip_prefix) :] if (strip_prefix and norm.startswith(strip_prefix)) else norm
+                    if not rel or ".." in Path(rel).parts:
+                        raise ValueError(f"Invalid extraction relpath: {norm}")
+                    dest = (tmp_dir / Path(rel)).resolve()
+                    dest.relative_to(tmp_dir)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+
+            # ZipFile handle is now closed; commit staging dir atomically & archive original .zip
+            os.replace(tmp_dir, target_dir)
+            tmp_dir = None
+
+            archives_dir.mkdir(parents=True, exist_ok=True)
+            archive_dest = archives_dir / zpath.name
+            arch_idx = 2
+            while archive_dest.exists():
+                archive_dest = archives_dir / f"{zpath.stem}_{arch_idx}{zpath.suffix}"
+                arch_idx += 1
+            shutil.move(str(zpath), str(archive_dest))
+            extracted_dirs.append(target_dir)
+        except Exception:
+            if tmp_dir is not None and tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            continue
+
+    return extracted_dirs
+
+
 def scan_all_mods(
     paths: AppPaths,
     state: Optional[dict[str, Any]] = None,
@@ -2286,12 +2414,19 @@ def scan_all_mods(
             _enrich_from_workshop_meta_cache(mod, workshop_meta_cache, resolved_rules)
             mods.append(mod)
 
-    # 2. Managed local mods (data/local_mods/<slug>)
+    # 2. Managed local mods (data/local_mods/<slug>) — auto-extract top-level *.zip archives first
     local_mods_root = paths.manager_data_dir / "local_mods"
     if local_mods_root.is_dir():
+        _auto_extract_local_mod_zips(local_mods_root)
         try:
             local_dirs = sorted(
-                [p for p in local_mods_root.iterdir() if p.is_dir()],
+                [
+                    p
+                    for p in local_mods_root.iterdir()
+                    if p.is_dir()
+                    and p.name.lower() != _IMPORTED_ARCHIVES_DIRNAME
+                    and not p.name.lower().startswith(_EXTRACTING_DIR_PREFIX)
+                ],
                 key=lambda p: p.name.lower(),
             )
         except OSError:

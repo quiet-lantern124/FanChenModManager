@@ -16,7 +16,7 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.fanchen.modmanager.ingame";
     public const string PluginName = "凡尘模组盒子";
-    public const string PluginVersion = "1.0.0";
+    public const string PluginVersion = "1.1.0";
 
     public static Plugin? Instance { get; private set; }
     public static ManualLogSource? LogSource { get; private set; }

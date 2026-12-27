@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import fnmatch
+import hashlib
 import io
 import json
 import os
@@ -51,7 +52,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.0.0"
+_DEFAULT_SELF_RELEASE_VERSION = "1.1.0"
 
 _BASELINE_ROOT_FILES = {
     "winhttp.dll",
@@ -75,7 +76,40 @@ _IGNORED_INSTALLER_ROOT_FILES = {
     "一键修复.bat",
     "安装到bepinex.bat",
     "changelog.txt",
+    "fanchen_manager_self.json",
 }
+
+_IGNORED_DIRECT_ROOT_EXTENSIONS = (
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".md",
+    ".csproj",
+    ".sln",
+    ".pdb",
+    ".cs",
+)
+
+_IGNORED_DIRECT_ROOT_PREFIXES = (
+    "license",
+    "readme",
+    "changelog",
+    "third_party_notices",
+    "preview.",
+    "cover.",
+    "icon.",
+)
+
+_IGNORED_DIRECT_TOP_DIRS = frozenset(
+    {
+        "source",
+        "src",
+        ".git",
+        ".github",
+        "docs",
+        "licenses",
+    }
+)
 
 _ZIP_UI_SKIN_PATTERNS = (
     "console-bg.png",
@@ -146,6 +180,76 @@ def _is_ignored_mod_file(rel_posix: str) -> bool:
     if "/" not in norm and norm in _IGNORED_INSTALLER_ROOT_FILES:
         return True
     return False
+
+
+def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
+    """Tidy filter applied ONLY to top-level root/dev entries outside BepInEx/ for bepinex_direct mods."""
+    norm = rel_posix.replace("\\", "/").lstrip("/").lower()
+    if not norm or norm.startswith("bepinex/"):
+        return False
+    if "/" not in norm:
+        if norm in _IGNORED_INSTALLER_ROOT_FILES:
+            return True
+        if any(norm.endswith(ext) for ext in _IGNORED_DIRECT_ROOT_EXTENSIONS):
+            return True
+        if any(norm.startswith(pref) for pref in _IGNORED_DIRECT_ROOT_PREFIXES):
+            return True
+        return False
+    top_dir = norm.split("/", 1)[0]
+    return top_dir in _IGNORED_DIRECT_TOP_DIRS
+
+
+def compute_mod_source_fingerprint(mod: ModInfo) -> str:
+    """Compute cross-platform (<10ms) SHA256[:24] source fingerprint identical to C# StandaloneFullDeployer.
+
+    Algorithm (aligned with #158 Section 5):
+    - `bepinex_zip` (or zip-backed mod with `zip_path`): hash `"{zip_name}|{size}|{mtime_utc_int_sec}\\n"`
+      of the target `.zip` file itself without extracting.
+    - Directory-based mods (`bepinex_mirror`, `bepinex_direct`, `bepinex_payload`, `native_ugc`):
+      walk `mod.source_path`, build `"{posix_rel}|{size}|{mtime_utc_int_sec}\\n"` for each file,
+      sort lines ordinally by `posix_rel`, and return lowercase SHA256 hex[:24].
+    """
+    if mod.source == "installed":
+        return ""
+
+    if mod.zip_path:
+        zp = Path(mod.zip_path)
+        if zp.is_file():
+            try:
+                st = zp.stat()
+                payload = f"{zp.name}|{st.st_size}|{int(st.st_mtime)}\n"
+                return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+            except OSError:
+                return ""
+
+    if not mod.source_path:
+        return ""
+    root = Path(mod.source_path)
+    if not root.is_dir():
+        return ""
+
+    records: list[tuple[str, str]] = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                records.append((rel, f"{rel}|{st.st_size}|{int(st.st_mtime)}\n"))
+    except OSError:
+        return ""
+
+    if not records:
+        return ""
+
+    records.sort(key=lambda pair: pair[0])
+    h = hashlib.sha256()
+    for _, line in records:
+        h.update(line.encode("utf-8"))
+    return h.hexdigest()[:24]
 
 
 def _link_or_copy_file(src: Path, dst: Path) -> None:
@@ -812,16 +916,17 @@ def save_profile(
         raise ValueError("配置方案名称不能为空。")
     state = load_state(paths)
     existing = state.get("profiles", {}).get(clean_name, {})
+    if isinstance(existing, dict) and existing.get("builtin"):
+        raise ValueError(f"内置方案「{clean_name}」受保护，不可覆盖，请使用新的方案名称。")
     now = _now_iso()
-    is_builtin = bool(existing.get("builtin", False))
-    created_at = str(existing.get("created_at") or now)
+    created_at = str(existing.get("created_at") or now) if isinstance(existing, dict) else now
     dedup_ids = list(dict.fromkeys(str(x) for x in enabled_ids))
 
     profile = ProfileInfo(
         name=clean_name,
         enabled_ids=dedup_ids,
-        description=description or str(existing.get("description", "")),
-        builtin=is_builtin,
+        description=description or (str(existing.get("description", "")) if isinstance(existing, dict) else ""),
+        builtin=False,
         created_at=created_at,
         updated_at=now,
     )
@@ -858,17 +963,18 @@ def apply_profile(paths: AppPaths, name: str) -> dict[str, Any]:
 
 
 def delete_profile(paths: AppPaths, name: str) -> dict[str, Any]:
+    clean_name = str(name or "").strip()
     state = load_state(paths)
     profiles = state.get("profiles", {})
-    if name not in profiles:
-        return {"success": False, "message": f"配置方案「{name}」不存在。"}
-    if profiles[name].get("builtin"):
-        return {"success": False, "message": f"内置方案「{name}」不可删除。"}
-    del profiles[name]
-    if state.get("active_profile") == name:
+    if clean_name not in profiles:
+        return {"ok": False, "success": False, "message": f"配置方案「{clean_name}」不存在。"}
+    if isinstance(profiles[clean_name], dict) and profiles[clean_name].get("builtin"):
+        return {"ok": False, "success": False, "message": f"内置方案「{clean_name}」不可删除。"}
+    del profiles[clean_name]
+    if state.get("active_profile") == clean_name:
         state["active_profile"] = "默认方案"
     save_state(paths, state)
-    return {"success": True, "message": f"已删除配置方案「{name}」。"}
+    return {"ok": True, "success": True, "message": f"已删除配置方案「{clean_name}」。"}
 
 
 # ---------------------------------------------------------------------------
@@ -893,6 +999,8 @@ def _write_offline_bepinex_cfg(game_dir: Path) -> Path:
             "HideManagerGameObject = true\n\n"
             "[IL2CPP]\n"
             f"UnityBaseLibrariesSource = {unity_libs_zip}\n\n"
+            "[Logging.Console]\n"
+            "Enabled = false\n\n"
             "[Logging.Disk]\n"
             "Enabled = true\n"
         )
@@ -1351,23 +1459,44 @@ def _deploy_from_dir(
     deployed_files: list[str] = []
     deployed_contracts: list[str] = []
 
+    is_direct_mod = mod.mod_type == "bepinex_direct"
+    has_root_bepinex = _find_child_ci(source_root, "BepInEx") is not None
+    loose_direct_mode = is_direct_mod and not has_root_bepinex
+    loose_subdir = ""
+    if loose_direct_mode:
+        if mod.plugin_dirs:
+            loose_subdir = mod.plugin_dirs[0]
+        elif mod.dll_files:
+            non_contracts = [d for d in sorted(mod.dll_files) if not is_shared_contract(d, rules)]
+            loose_subdir = Path(non_contracts[0]).stem if non_contracts else Path(sorted(mod.dll_files)[0]).stem
+        else:
+            loose_subdir = source_root.name
+
     for dirpath, _dirnames, filenames in os.walk(source_root):
         for fname in filenames:
             src = Path(dirpath) / fname
             rel = src.relative_to(source_root).as_posix()
-
-            if mod.mod_type == "bepinex_direct" and not rel.lower().startswith("bepinex/"):
-                if is_shared_contract(fname, rules):
-                    rel = f"BepInEx/plugins/{fname}"
-                elif fname.lower().endswith(".dll"):
-                    subdir = mod.plugin_dirs[0] if mod.plugin_dirs else Path(fname).stem
-                    rel = f"BepInEx/plugins/{subdir}/{rel}"
 
             if _is_baseline_relpath(rel):
                 result.stripped_bepinex_files += 1
                 continue
             if _is_ignored_mod_file(rel):
                 continue
+
+            if is_direct_mod and not rel.lower().startswith("bepinex/"):
+                if _is_ignored_direct_root_relpath(rel):
+                    continue
+                if loose_direct_mode:
+                    if "/" not in rel and is_shared_contract(fname, rules):
+                        rel = f"BepInEx/plugins/{fname}"
+                    else:
+                        subdir = loose_subdir or Path(fname).stem
+                        rel = f"BepInEx/plugins/{subdir}/{rel}"
+                elif is_shared_contract(fname, rules):
+                    rel = f"BepInEx/plugins/{fname}"
+                elif fname.lower().endswith(".dll"):
+                    subdir = mod.plugin_dirs[0] if mod.plugin_dirs else Path(fname).stem
+                    rel = f"BepInEx/plugins/{subdir}/{rel}"
 
             dest = game_dir / Path(rel)
             if _is_preserved_user_config(rel) and dest.exists():
@@ -2020,6 +2149,7 @@ def deploy_mods(
                 "plugin_dirs": mod.plugin_dirs,
                 "files": files_copied,
                 "contracts": contracts_copied,
+                "source_fingerprint": compute_mod_source_fingerprint(mod),
             }
             result.deployed_mods.append(mod.id)
         else:
@@ -2049,6 +2179,15 @@ def deploy_mods(
 
     # Apply real Native UGC toggles & synthesize _fanchen_override
     _deploy_native_ugc_and_overrides(paths, ugc_mods, state, manifest, result)
+
+    # Record cross-platform source_fingerprints for active native_ugc mods (used by Preloader hot-sync)
+    ugc_fingerprints: dict[str, str] = {}
+    for umod in ugc_mods:
+        if umod.enabled:
+            fp = compute_mod_source_fingerprint(umod)
+            if fp:
+                ugc_fingerprints[umod.id] = fp
+    manifest["ugc_source_fingerprints"] = ugc_fingerprints
 
     # Deploy or remove Milestone 2 In-Game Title-Screen Bridge & sync bridge/catalog JSON
     want_ingame_ui = bool(state.get("enable_ingame_ui", True))
@@ -2311,12 +2450,17 @@ def apply_conflict_fix(
         key = str(fix_params.get("key") or "")
         value = fix_params.get("value", "false")
         update_config_values(paths, cfg_file, [{"section": section, "key": key, "value": value}])
+        msg = (
+            "已禁用启动黑框（已将 BepInEx.cfg 中 [Logging.Console] Enabled 设为 false，下次启动游戏生效，不会退出当前游戏）。"
+            if chosen_fix.get("fix_id") == "disable_bepinex_console"
+            else f"已将 {cfg_file} 中 [{section}] {key} 更新为 {value}。"
+        )
         return {
             "ok": True,
             "success": True,
             "kind": kind,
             "fix_id": chosen_fix.get("fix_id"),
-            "message": f"已将 {cfg_file} 中 [{section}] {key} 更新为 {value}。",
+            "message": msg,
         }
 
     if kind == "disable_mod":

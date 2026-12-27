@@ -917,7 +917,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
                 appdata_dir=ws.appdata_dir,
                 manager_data_dir=ws.manager_data_dir,
             )
-            self.assertEqual(APP_VERSION, "1.0.0")
+            self.assertEqual(APP_VERSION, "1.1.0")
             gateway = LocalAIGateway(host="127.0.0.1", port=0, use_system_proxy=False)
             app = create_app(paths=paths, gateway=gateway, host="127.0.0.1", port=0, workshop_opener=mock_opener)
             app.start_in_background()
@@ -926,7 +926,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
                 code, status_res = _http_get_json(f"{base}/api/status")
                 self.assertEqual(code, 200)
-                self.assertEqual(status_res["version"], "1.0.0")
+                self.assertEqual(status_res["version"], "1.1.0")
 
                 # Browse: toprated + all
                 code, browse_res = _http_get_json(f"{base}/api/workshop/browse?sort=toprated&category=all&page=1")
@@ -1163,7 +1163,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
         # 6) Verify UguiFactory procedural star sprite, WorkshopThumbnailCache 64-LRU eviction, and v2.0 6-section flagship UI
         plugin_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Plugin.cs").read_text(encoding="utf-8")
-        self.assertIn('PluginVersion = "1.0.0"', plugin_text)
+        self.assertIn('PluginVersion = "1.1.0"', plugin_text)
 
         factory_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "UI" / "UguiFactory.cs").read_text(encoding="utf-8")
         self.assertIn("public static Sprite GetStarSprite()", factory_text)
@@ -1188,8 +1188,8 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
         self.assertIn("WorkshopThumbnailCache.Instance.TickMainThreadQueue();", modal_text)
         self.assertIn("CreateStarRatingRow(", modal_text)
         self.assertIn("open_cfg_hotkey", modal_text, "Diagnostics auto-fix button must navigate to Section 3 (.cfg editor) on open_cfg_hotkey")
-        for section_label in ("已装模组", "创意工坊", "外观裁决", "参数配置", "冲突与诊断", "AI 与存档"):
-            self.assertIn(section_label, modal_text, f"Missing v2.0 sidebar section '{section_label}' in ModManagerModalHost.cs")
+        for section_label in ("已装模组", "创意工坊", "外观裁决", "参数配置", "冲突与诊断", "AI 对话", "存档与自救"):
+            self.assertIn(section_label, modal_text, f"Missing 7-section sidebar item '{section_label}' in ModManagerModalHost.cs")
 
         # 7) Verify fanchen_mm/prebuilt/ exact 5 C# bridge files outside optional clean bepinex_baseline/
         actual_prebuilt_files = sorted(

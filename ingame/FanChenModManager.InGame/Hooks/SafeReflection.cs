@@ -24,6 +24,7 @@ public static class SafeReflection
         "OnBtnDown",
         "OnBtnUp",
         "OnRightClick",
+        "OnMouseHover",
     };
 
     public static Type? FindType(string fullName, params string[] interopAssemblyHints)

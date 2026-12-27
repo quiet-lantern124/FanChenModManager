@@ -236,7 +236,7 @@ public static class PendingOpsApplier
     {
         var result = new PendingOpsResult();
 
-        // Seamless Steam Workshop self-auto-update on every Preloader boot BEFORE Chainloader loads plugins/
+        // 1. Seamless Steam Workshop self-auto-update on every Preloader boot BEFORE Chainloader loads plugins/
         if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
         {
             WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(
@@ -248,6 +248,73 @@ public static class PendingOpsApplier
                 logWarn: m => Warn(result, logWarn, m));
         }
 
+        // 2. Consume pending_ops.json (if present)
+        ApplyPendingOpsFilesCore(
+            gameDir: gameDir,
+            bepinexConfigDir: bepinexConfigDir,
+            primaryPendingPath: primaryPendingPath,
+            statePath: statePath,
+            catalogPath: catalogPath,
+            workshopDir: workshopDir,
+            appdataDir: appdataDir,
+            managerDataDir: managerDataDir,
+            result: result,
+            logInfo: logInfo,
+            logWarn: logWarn);
+
+        // 3. Hot-sync updated enabled third-party Workshop/local mods on EVERY boot (even when no pending_ops.json!)
+        RunPreloaderThirdPartyModSync(
+            gameDir: gameDir,
+            workshopDir: workshopDir,
+            appdataDir: appdataDir,
+            managerDataDir: managerDataDir,
+            result: result,
+            logInfo: logInfo,
+            logWarn: logWarn);
+
+        return result;
+    }
+
+    private static void RunPreloaderThirdPartyModSync(
+        string? gameDir,
+        string? workshopDir,
+        string? appdataDir,
+        string? managerDataDir,
+        PendingOpsResult result,
+        Action<string>? logInfo,
+        Action<string>? logWarn)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return;
+        }
+        try
+        {
+            var sp = StandalonePaths.FromGameRoot(gameDir, appdataDir, workshopDir, null, managerDataDir);
+            StandaloneFullDeployer.SyncUpdatedModsBeforeChainloader(
+                sp,
+                logInfo: m => Info(result, logInfo, m),
+                logWarn: m => Warn(result, logWarn, m));
+        }
+        catch (Exception ex)
+        {
+            Warn(result, logWarn, $"Preloader third-party mod hot-sync skipped safely: {ex.Message}");
+        }
+    }
+
+    private static void ApplyPendingOpsFilesCore(
+        string? gameDir,
+        string? bepinexConfigDir,
+        string? primaryPendingPath,
+        string? statePath,
+        string? catalogPath,
+        string? workshopDir,
+        string? appdataDir,
+        string? managerDataDir,
+        PendingOpsResult result,
+        Action<string>? logInfo,
+        Action<string>? logWarn)
+    {
         var candidatePendingFiles = new List<string>();
 
         if (!string.IsNullOrWhiteSpace(primaryPendingPath) && File.Exists(primaryPendingPath))
@@ -266,7 +333,7 @@ public static class PendingOpsApplier
 
         if (candidatePendingFiles.Count == 0)
         {
-            return result;
+            return;
         }
 
         // Load operations from newest/primary pending_ops.json (and merge if a second file has extra distinct ops)
@@ -301,7 +368,7 @@ public static class PendingOpsApplier
         if (allOps.Count == 0)
         {
             CleanupPendingFiles(candidatePendingFiles, null, templateRoot);
-            return result;
+            return;
         }
 
         string? mirrorCatalogPath = !string.IsNullOrWhiteSpace(bepinexConfigDir)
@@ -610,7 +677,6 @@ public static class PendingOpsApplier
         }
 
         CleanupPendingFiles(candidatePendingFiles, preservedOps, templateRoot);
-        return result;
     }
 
     private static void ApplySingleModEnableOp(

@@ -372,6 +372,9 @@ function Enable-DoorstopAndWriteOfflineCfg([string]$TargetGameDir) {
             "[IL2CPP]",
             "UnityBaseLibrariesSource = $unityZip",
             "",
+            "[Logging.Console]",
+            "Enabled = false",
+            "",
             "[Logging.Disk]",
             "Enabled = true",
             ""

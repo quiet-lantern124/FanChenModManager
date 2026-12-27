@@ -25,6 +25,10 @@ public static class TitleAndEscapeEntryHooks
     private static Component? _activeEscapeMenuPanel;
     private static GameObject? _injectedMainMenuBtnGo;
     private static object? _injectedMainEntryButton;
+    private static GameObject? _injectedEscapeEntryGo;
+    private static Image? _escapeHoverSelectImage;
+    private static Il2CppSystem.Action? _escapeClickDelegate;
+    private static Il2CppSystem.Action<bool>? _escapeHoverDelegate;
 
     private static readonly List<(CanvasGroup Group, bool WasAdded, bool PrevInteractable, bool PrevBlocksRaycasts)> FrozenGroups = new();
 
@@ -366,6 +370,7 @@ public static class TitleAndEscapeEntryHooks
 
     private static void OnEscapeMenuHidePostfix()
     {
+        ResetEscapeHoverVisual();
         _activeEscapeMenuPanel = null;
     }
 
@@ -625,9 +630,16 @@ public static class TitleAndEscapeEntryHooks
         Transform? existing = parent.Find(EscapeEntryObjectName);
         if (existing != null)
         {
+            _injectedEscapeEntryGo = existing.gameObject;
             existing.gameObject.SetActive(true);
             SafeReflection.ResetLocalizationIds(existing.gameObject);
             SetPrimaryTmpLabel(existing.gameObject, "模组盒子");
+            if (_escapeHoverSelectImage == null || _escapeHoverSelectImage.WasCollected)
+            {
+                _escapeHoverSelectImage = FindEscapeSelectImageOnClone(escapeMenuPanel, templateBtn, existing.gameObject);
+            }
+            BindEscapeNativeHoverDelegate(existing.gameObject);
+            ResetEscapeHoverVisual();
             return;
         }
 
@@ -635,8 +647,12 @@ public static class TitleAndEscapeEntryHooks
         cloneGo.name = EscapeEntryObjectName;
         cloneGo.SetActive(true);
         cloneGo.transform.SetSiblingIndex(templateBtn.transform.GetSiblingIndex() + 1);
+        _injectedEscapeEntryGo = cloneGo;
 
         SafeReflection.ResetLocalizationIds(cloneGo);
+
+        _escapeHoverSelectImage = FindEscapeSelectImageOnClone(escapeMenuPanel, templateBtn, cloneGo);
+        _escapeClickDelegate ??= DelegateSupport.ConvertDelegate<Il2CppSystem.Action>((Action)OnEscapeModBoxButtonClicked);
 
         Type? entryBtnType = SafeReflection.FindType("Game.MainEntryButton", "Game", "A1GUI");
         object? entryBtn = entryBtnType != null ? SafeReflection.GetIl2CppComponent(cloneGo, entryBtnType) : null;
@@ -646,16 +662,248 @@ public static class TitleAndEscapeEntryHooks
             SafeReflection.ClearAtomUiButtonDelegates(atomBtn);
             SafeReflection.TryInvokeMethod(entryBtn, "SetBtnText", "模组盒子");
             SafeReflection.TryInvokeMethod(entryBtn, "SetExtraText", "");
-            Il2CppSystem.Action? del = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>((Action)OnEscapeModBoxButtonClicked);
-            SafeReflection.TryInvokeMethod(entryBtn, "AddClickListener", del);
+            SafeReflection.TryInvokeMethod(entryBtn, "AddClickListener", _escapeClickDelegate);
+            BindEscapeNativeHoverDelegate(cloneGo, atomBtn);
         }
         else
         {
-            FallbackConfigureStandardClonedButton(cloneGo, "模组盒子", OnEscapeModBoxButtonClicked);
+            FallbackConfigureStandardClonedButton(cloneGo, "模组盒子", OnEscapeModBoxButtonClicked, _escapeClickDelegate);
+            BindEscapeNativeHoverDelegate(cloneGo);
+        }
+
+        ResetEscapeHoverVisual();
+    }
+
+    private static void BindEscapeNativeHoverDelegate(GameObject cloneGo, object? knownAtomBtn = null)
+    {
+        try
+        {
+            object? atomBtn = knownAtomBtn;
+            if (atomBtn == null)
+            {
+                Type? atomUiBtnType = SafeReflection.FindType("Atom.UI.Runtime.Components.UIButton", "Atom.UI.Runtime", "A1GUI", "Game");
+                if (atomUiBtnType != null)
+                {
+                    atomBtn = SafeReflection.GetIl2CppComponent(cloneGo, atomUiBtnType);
+                }
+            }
+            if (atomBtn == null)
+            {
+                return;
+            }
+
+            _escapeHoverDelegate ??= DelegateSupport.ConvertDelegate<Il2CppSystem.Action<bool>>((Action<bool>)OnEscapeModBoxHoverChanged);
+            SafeReflection.TrySetMemberValue(atomBtn, "OnMouseHover", _escapeHoverDelegate);
+        }
+        catch
+        {
+            // Graceful degradation if UIButton signature shifts
         }
     }
 
-    private static void FallbackConfigureStandardClonedButton(GameObject cloneGo, string text, Action callback)
+    private static Image? FindEscapeSelectImageOnClone(object escapeMenuPanel, Component templateBtn, GameObject cloneGo)
+    {
+        try
+        {
+            object? selectImgsObj = SafeReflection.TryGetMemberValue(
+                escapeMenuPanel,
+                "_menuButtonSelectImages",
+                "menuButtonSelectImages");
+            if (selectImgsObj is IEnumerable imgEnum)
+            {
+                foreach (object? rawItem in imgEnum)
+                {
+                    Image? nativeImg = rawItem as Image;
+                    if (nativeImg == null && rawItem is Il2CppObjectBase il2Obj)
+                    {
+                        nativeImg = SafeReflection.WrapIl2CppObject(il2Obj, typeof(Image)) as Image;
+                    }
+                    if (nativeImg == null || nativeImg.WasCollected)
+                    {
+                        continue;
+                    }
+                    if (!nativeImg.transform.IsChildOf(templateBtn.transform))
+                    {
+                        continue;
+                    }
+
+                    string? relPath = BuildRelativeTransformPath(templateBtn.transform, nativeImg.transform);
+                    if (relPath != null)
+                    {
+                        Transform? matched = string.IsNullOrEmpty(relPath)
+                            ? cloneGo.transform
+                            : cloneGo.transform.Find(relPath);
+                        Image? clonedImg = matched != null ? matched.GetComponent<Image>() : null;
+                        if (clonedImg != null && !clonedImg.WasCollected)
+                        {
+                            return clonedImg;
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to name-based child search
+        }
+
+        try
+        {
+            var childImages = cloneGo.GetComponentsInChildren<Image>(true);
+            if (childImages != null)
+            {
+                foreach (Image? img in childImages)
+                {
+                    if (img == null || img.WasCollected || img.gameObject == cloneGo)
+                    {
+                        continue;
+                    }
+                    string n = img.gameObject.name ?? "";
+                    if (n.Contains("Select", StringComparison.OrdinalIgnoreCase) ||
+                        n.Contains("Hover", StringComparison.OrdinalIgnoreCase) ||
+                        n.Contains("Highlight", StringComparison.OrdinalIgnoreCase) ||
+                        n.Contains("Focus", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return img;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Safe fallback
+        }
+
+        return null;
+    }
+
+    private static string? BuildRelativeTransformPath(Transform root, Transform descendant)
+    {
+        if (descendant == root)
+        {
+            return "";
+        }
+
+        var parts = new Stack<string>();
+        Transform? cur = descendant;
+        while (cur != null && cur != root)
+        {
+            parts.Push(cur.name);
+            cur = cur.parent;
+        }
+        return cur == root ? string.Join("/", parts) : null;
+    }
+
+    private static void OnEscapeModBoxHoverChanged(bool isHovered)
+    {
+        try
+        {
+            if (InputShieldHooks.ShouldBlockGameInput())
+            {
+                ResetEscapeHoverVisual();
+                return;
+            }
+            if (isHovered)
+            {
+                DeactivateNativeEscapeSelectImages();
+                SetEscapeHoverImageVisible(true);
+            }
+            else
+            {
+                ResetEscapeHoverVisual();
+            }
+        }
+        catch
+        {
+            // Never throw inside IL2CPP UI hover callback
+        }
+    }
+
+    private static void DeactivateNativeEscapeSelectImages()
+    {
+        try
+        {
+            if (!IsAliveComponent(_activeEscapeMenuPanel))
+            {
+                return;
+            }
+
+            object? selectImgsObj = SafeReflection.TryGetMemberValue(
+                _activeEscapeMenuPanel,
+                "_menuButtonSelectImages",
+                "menuButtonSelectImages");
+            if (selectImgsObj is not IEnumerable imgEnum)
+            {
+                return;
+            }
+
+            foreach (object? rawItem in imgEnum)
+            {
+                Image? nativeImg = rawItem as Image;
+                if (nativeImg == null && rawItem is Il2CppObjectBase il2Obj)
+                {
+                    nativeImg = SafeReflection.WrapIl2CppObject(il2Obj, typeof(Image)) as Image;
+                }
+                if (nativeImg == null || nativeImg.WasCollected || ReferenceEquals(nativeImg, _escapeHoverSelectImage))
+                {
+                    continue;
+                }
+                if (nativeImg.gameObject != null && !nativeImg.gameObject.WasCollected && nativeImg.gameObject.activeSelf)
+                {
+                    nativeImg.gameObject.SetActive(false);
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort single-highlight guard; never mutates native arrays
+        }
+    }
+
+    private static void SetEscapeHoverImageVisible(bool visible)
+    {
+        if (_escapeHoverSelectImage == null || _escapeHoverSelectImage.WasCollected)
+        {
+            return;
+        }
+
+        GameObject imgGo = _escapeHoverSelectImage.gameObject;
+        if (imgGo == null || imgGo.WasCollected)
+        {
+            return;
+        }
+
+        if (_injectedEscapeEntryGo != null && !_injectedEscapeEntryGo.WasCollected && imgGo == _injectedEscapeEntryGo)
+        {
+            _escapeHoverSelectImage.enabled = visible;
+        }
+        else
+        {
+            imgGo.SetActive(visible);
+            if (visible)
+            {
+                _escapeHoverSelectImage.enabled = true;
+            }
+        }
+    }
+
+    private static void ResetEscapeHoverVisual()
+    {
+        try
+        {
+            SetEscapeHoverImageVisible(false);
+        }
+        catch
+        {
+            // Ignore destroyed highlight object
+        }
+    }
+
+    private static void FallbackConfigureStandardClonedButton(
+        GameObject cloneGo,
+        string text,
+        Action callback,
+        Il2CppSystem.Action? rootedClickDelegate = null)
     {
         SetPrimaryTmpLabel(cloneGo, text);
 
@@ -664,7 +912,7 @@ public static class TitleAndEscapeEntryHooks
         if (atomBtn != null)
         {
             SafeReflection.ClearAtomUiButtonDelegates(atomBtn);
-            Il2CppSystem.Action? il2cppAct = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(callback);
+            Il2CppSystem.Action? il2cppAct = rootedClickDelegate ?? DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(callback);
             if (SafeReflection.TrySetMemberValue(atomBtn, "OnClick", il2cppAct))
             {
                 return;
@@ -695,6 +943,7 @@ public static class TitleAndEscapeEntryHooks
 
     private static void OnEscapeModBoxButtonClicked()
     {
+        ResetEscapeHoverVisual();
         ModManagerModalHost.EnsureInstance().OpenModal(openedFromGameplay: true);
     }
 

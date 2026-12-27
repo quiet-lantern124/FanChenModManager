@@ -22,7 +22,7 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.0.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.1.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, and StandaloneSaveAndAiService.
 /// Keeps 100% two-way file parity with Desktop Python while operating 100% standalone when Desktop is closed.
 /// </summary>
@@ -295,7 +295,17 @@ public sealed class InGameStateStore
                 .Select(m => m.Id)
                 .ToList();
 
-            StandaloneFullDeployer.SaveProfile(StandalonePaths, clean, enabledIds, "由游戏内模组盒子保存");
+            if (!StandaloneFullDeployer.TrySaveProfile(
+                    StandalonePaths,
+                    clean,
+                    enabledIds,
+                    "由游戏内模组盒子保存",
+                    out _,
+                    out message))
+            {
+                return false;
+            }
+
             _pendingProfileName = clean;
             ReloadAll();
             _pendingProfileName = clean;
@@ -305,6 +315,38 @@ public sealed class InGameStateStore
         catch (Exception ex)
         {
             message = $"保存方案失败：{ex.Message}";
+            return false;
+        }
+    }
+
+    public bool DeleteCustomProfile(string profileName, out string message)
+    {
+        string clean = (profileName ?? "").Trim();
+        if (string.IsNullOrEmpty(clean))
+        {
+            message = "未指定要删除的方案名称";
+            return false;
+        }
+
+        try
+        {
+            if (!StandaloneFullDeployer.DeleteProfile(StandalonePaths, clean, out message))
+            {
+                return false;
+            }
+
+            if (string.Equals(_pendingProfileName, clean, StringComparison.Ordinal))
+            {
+                _pendingProfileName = null;
+            }
+
+            ReloadAll();
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = $"删除方案失败：{ex.Message}";
             return false;
         }
     }
@@ -556,18 +598,86 @@ public sealed class InGameStateStore
     public IReadOnlyList<StandaloneAiModelOption> GetAiModelsCatalog() =>
         StandaloneSaveAndAiService.GetModelsCatalog();
 
+    public IReadOnlyList<StandaloneAiProviderPreset> GetAiProviderPresets() =>
+        StandaloneSaveAndAiService.GetProviderPresets();
+
+    public StandaloneAiProviderPreset GetAiProviderPreset(string? providerId) =>
+        StandaloneSaveAndAiService.GetProviderPreset(providerId);
+
+    public string DetectAiProvider(string? baseUrl, string? modelName) =>
+        StandaloneSaveAndAiService.DetectProvider(baseUrl, modelName);
+
     public IReadOnlyList<StandaloneReasoningEffortOption> GetReasoningEffortCatalog() =>
         StandaloneSaveAndAiService.GetReasoningEffortOptions();
+
+    public StandaloneAiSettingsSnapshot SwitchAiProviderPreset(string providerId, string? model = null)
+    {
+        StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.SwitchProviderPreset(
+            StandalonePaths,
+            providerId,
+            model: model);
+        RefreshLiveContractsAndConfigs();
+        return snap;
+    }
+
+    public StandaloneAiSettingsSnapshot SaveProviderApiKey(string providerId, string rawApiKey)
+    {
+        StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.SaveProviderApiKey(
+            StandalonePaths,
+            providerId,
+            rawApiKey);
+        RefreshLiveContractsAndConfigs();
+        return snap;
+    }
 
     public StandaloneAiSettingsSnapshot ApplyAiModelAndEffort(string? model = null, string? reasoningEffort = null)
     {
         StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.UpdateAiSettings(
             StandalonePaths,
             model: model,
+            apiKey: null,
             reasoningEffort: reasoningEffort,
             trimUrl: true);
         RefreshLiveContractsAndConfigs();
         return snap;
+    }
+
+    public Task<StandaloneAiTestResult> TestAiConnectionAsync(CancellationToken cancellationToken = default) =>
+        StandaloneSaveAndAiService.TestAiConnectionAsync(
+            StandalonePaths,
+            timeoutSeconds: 15,
+            cancellationToken: cancellationToken);
+
+    public Task<StandaloneAiModelsFetchResult> FetchAvailableAiModelsAsync(CancellationToken cancellationToken = default) =>
+        StandaloneSaveAndAiService.FetchAvailableModelsAsync(
+            StandalonePaths,
+            timeoutSeconds: 10,
+            cancellationToken: cancellationToken);
+
+    public async Task<bool> ProbeLocalAiGatewayOnceAsync(int timeoutMs = 450)
+    {
+        int gwPort = ExtractPort(Bridge.AiGatewayUrl, 18765);
+        bool online = await ProbeLocalTcpAsync(gwPort, timeoutMs).ConfigureAwait(false);
+        IsAiGatewayOnline = online;
+        return online;
+    }
+
+    public bool OpenExternalModsFolder(out string feedback)
+    {
+        try
+        {
+            StandalonePaths.FillFallbacks();
+            string localModsDir = Path.Combine(StandalonePaths.EffectiveManagerDataDir, "local_mods");
+            Directory.CreateDirectory(localModsDir);
+            OpenFolderInExplorer(localModsDir);
+            feedback = "已打开外部模组目录：把下载的 .zip 或文件夹放进去，再点右上角刷新即可自动纳管";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            feedback = $"打开外部模组目录失败：{ex.Message}";
+            return false;
+        }
     }
 
     public StandaloneAiSettingsSnapshot SyncAiEndpointToLocalGateway(string? model = null)
@@ -966,8 +1076,10 @@ public sealed class InGameStateStore
                     CreateNoWindow = true,
                 };
                 psi.ArgumentList.Add(Bridge.AppPy);
+                psi.ArgumentList.Add("--parent-pid");
+                psi.ArgumentList.Add(Environment.ProcessId.ToString());
                 Process.Start(psi);
-                feedback = "正在后台拉起凡尘模组盒子桌面端并打开浏览器...";
+                feedback = "正在后台拉起凡尘模组盒子桌面端并打开浏览器（退出游戏后将自动清理后台进程）...";
                 TriggerAsyncPortProbes();
                 return;
             }

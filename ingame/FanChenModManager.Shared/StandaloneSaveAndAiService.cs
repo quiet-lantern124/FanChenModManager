@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -76,6 +78,242 @@ public static class StandaloneSaveAndAiService
             Pricing = "Flash 档",
             RecommendedReasoningEffort = "minimal",
             Description = "高速 Flash 模型，适合需要极快流式吐字的对话场景。",
+        },
+    };
+
+    private static readonly Regex SecretBearerRegex = new(@"(Bearer\s+)([A-Za-z0-9_\-\.]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SecretQueryKeyRegex = new(@"([?&]key=)([^&\s""']+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SecretAIzaRegex = new(@"\b(AIza[A-Za-z0-9_\-]{12,})\b", RegexOptions.Compiled);
+    private static readonly Regex SecretAqRegex = new(@"\b(AQ\.[A-Za-z0-9_\-\.]{10,})\b", RegexOptions.Compiled);
+    private static readonly Regex SecretSkRegex = new(@"\b(sk-[A-Za-z0-9_\-]{12,})\b", RegexOptions.Compiled);
+
+    private static readonly string[] NonChatModelKeywords =
+    {
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "rerank",
+        "bge-",
+        "imagen",
+        "veo",
+        "aqa",
+        "audio",
+        "transcribe",
+    };
+
+    private static readonly IReadOnlyList<StandaloneAiProviderPreset> ProviderPresetsCatalog = new List<StandaloneAiProviderPreset>
+    {
+        new()
+        {
+            Id = "deepseek",
+            DisplayName = "DeepSeek 官方",
+            DefaultBaseUrl = "https://api.deepseek.com/v1",
+            SupportsReasoningEffort = false,
+            Hint = "国内直连稳定，推荐 deepseek-flash (V4.1-Flash · 1M 上下文) 作为日常对话主力。",
+            Models = new List<StandaloneAiModelOption>
+            {
+                new()
+                {
+                    Id = "deepseek-flash",
+                    Name = "deepseek-flash",
+                    Tag = "高速主力",
+                    Pricing = "V4.1-Flash · 1M",
+                    RecommendedReasoningEffort = "",
+                    Description = "DeepSeek V4.1-Flash 高速主力，1M 超长上下文，国内直连低延迟首选。",
+                },
+                new()
+                {
+                    Id = "deepseek-v4-pro",
+                    Name = "deepseek-v4-pro",
+                    Tag = "深度旗舰",
+                    Pricing = "V4-Pro",
+                    RecommendedReasoningEffort = "",
+                    Description = "DeepSeek V4-Pro 深度旗舰模型，适合复杂剧情与长线设定推演。",
+                },
+            },
+        },
+        new()
+        {
+            Id = "gemini",
+            DisplayName = "Google Gemini",
+            DefaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+            SupportsReasoningEffort = true,
+            Hint = "支持官方 OpenAI 兼容端点或配合本地 AI 统一网关 (:18765) 使用思考等级控制。",
+            Models = GeminiModelsCatalog,
+        },
+        new()
+        {
+            Id = "qwen",
+            DisplayName = "通义千问 (阿里云)",
+            DefaultBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            SupportsReasoningEffort = false,
+            Hint = "阿里云百炼 OpenAI 兼容接口，国内低延迟直连，推荐 qwen3.8-flash 或 qwen3.7-plus。",
+            Models = new List<StandaloneAiModelOption>
+            {
+                new()
+                {
+                    Id = "qwen3.8-flash",
+                    Name = "qwen3.8-flash",
+                    Tag = "高速经济",
+                    Pricing = "百万上下文",
+                    RecommendedReasoningEffort = "",
+                    Description = "通义千问 3.8 Flash，百万上下文与极速响应兼备，日常高频对话优选。",
+                },
+                new()
+                {
+                    Id = "qwen3.7-plus",
+                    Name = "qwen3.7-plus",
+                    Tag = "均衡主力",
+                    Pricing = "均衡档",
+                    RecommendedReasoningEffort = "",
+                    Description = "通义千问 3.7 Plus 均衡主力，中文角色扮演与语感自然稳定。",
+                },
+                new()
+                {
+                    Id = "qwen4-max",
+                    Name = "qwen4-max",
+                    Tag = "旗舰文笔",
+                    Pricing = "旗舰档",
+                    RecommendedReasoningEffort = "",
+                    Description = "通义千问 4 Max 旗舰模型，修仙古风文采与复杂设定推演力强。",
+                },
+                new()
+                {
+                    Id = "qwen-plus",
+                    Name = "qwen-plus",
+                    Tag = "经典兼容",
+                    Pricing = "稳定别名",
+                    RecommendedReasoningEffort = "",
+                    Description = "阿里云百炼官方常青兼容别名，自动指向现役 Plus 稳定版。",
+                },
+            },
+        },
+        new()
+        {
+            Id = "siliconflow",
+            DisplayName = "硅基流动",
+            DefaultBaseUrl = "https://api.siliconflow.cn/v1",
+            SupportsReasoningEffort = false,
+            Hint = "国内多模型聚合平台，模型名通常带组织前缀（如 deepseek-ai/DeepSeek-V4-Flash）。",
+            Models = new List<StandaloneAiModelOption>
+            {
+                new()
+                {
+                    Id = "deepseek-ai/DeepSeek-V4-Flash",
+                    Name = "deepseek-ai/DeepSeek-V4-Flash",
+                    Tag = "高速主力",
+                    Pricing = "V4-Flash",
+                    RecommendedReasoningEffort = "",
+                    Description = "硅基流动托管 DeepSeek V4 Flash，响应快、性价比高。",
+                },
+                new()
+                {
+                    Id = "deepseek-ai/DeepSeek-V4-Pro",
+                    Name = "deepseek-ai/DeepSeek-V4-Pro",
+                    Tag = "深度旗舰",
+                    Pricing = "V4-Pro",
+                    RecommendedReasoningEffort = "",
+                    Description = "硅基流动托管 DeepSeek V4 Pro，擅长复杂人物设定与长线剧情。",
+                },
+                new()
+                {
+                    Id = "Qwen/Qwen3.6-35B-A3B",
+                    Name = "Qwen/Qwen3.6-35B-A3B",
+                    Tag = "轻量优选",
+                    Pricing = "MoE 轻量",
+                    RecommendedReasoningEffort = "",
+                    Description = "轻量高性价比 MoE 模型，吞吐快且中文对话连贯自然。",
+                },
+                new()
+                {
+                    Id = "Qwen/Qwen3.5-122B-A10B",
+                    Name = "Qwen/Qwen3.5-122B-A10B",
+                    Tag = "古风大参",
+                    Pricing = "122B MoE",
+                    RecommendedReasoningEffort = "",
+                    Description = "大参数开源主力，中文古风文采与角色扮演表现出色。",
+                },
+            },
+        },
+        new()
+        {
+            Id = "doubao",
+            DisplayName = "火山豆包 (方舟)",
+            DefaultBaseUrl = "https://ark.cn-beijing.volces.com/api/v3",
+            SupportsReasoningEffort = false,
+            UsesCustomEndpointHint = true,
+            Hint = "火山方舟常使用自定义推理接入点 ID（如 ep-2026xxxx）或官方模型 ID，支持直接保留自定义模型名。",
+            Models = new List<StandaloneAiModelOption>
+            {
+                new()
+                {
+                    Id = "doubao-seed-2.1-turbo",
+                    Name = "doubao-seed-2.1-turbo",
+                    Tag = "性价比主力",
+                    Pricing = "Seed 2.1 Turbo",
+                    RecommendedReasoningEffort = "",
+                    Description = "豆包 Seed 2.1 Turbo 性价比主力，中文口语与修仙古风自然。",
+                },
+                new()
+                {
+                    Id = "doubao-seed-2.1-pro",
+                    Name = "doubao-seed-2.1-pro",
+                    Tag = "旗舰推理",
+                    Pricing = "Seed 2.1 Pro",
+                    RecommendedReasoningEffort = "",
+                    Description = "豆包 Seed 2.1 Pro 旗舰推理模型，复杂多角色剧情演绎更稳。",
+                },
+                new()
+                {
+                    Id = "doubao-seed-2.1-lite",
+                    Name = "doubao-seed-2.1-lite",
+                    Tag = "极速轻量",
+                    Pricing = "Seed 2.1 Lite",
+                    RecommendedReasoningEffort = "",
+                    Description = "极速轻量对话档，低延迟高频闲聊优选。",
+                },
+            },
+        },
+        new()
+        {
+            Id = "openai_compat",
+            DisplayName = "OpenAI 兼容 / 自定义",
+            DefaultBaseUrl = "https://api.openai.com/v1",
+            SupportsReasoningEffort = false,
+            UsesCustomEndpointHint = true,
+            Hint = "适配任何 OpenAI 协议中转站、第三方聚合站或本地模型服务，支持自动拉取或直接填写模型名。",
+            Models = new List<StandaloneAiModelOption>
+            {
+                new()
+                {
+                    Id = "gpt-6.2-sol",
+                    Name = "gpt-6.2-sol",
+                    Tag = "均衡主力",
+                    Pricing = "Sol 主力",
+                    RecommendedReasoningEffort = "",
+                    Description = "GPT-6.2 Sol 均衡主力，指令遵循与长上下文对话稳定性优异。",
+                },
+                new()
+                {
+                    Id = "gpt-6.3-astra",
+                    Name = "gpt-6.3-astra",
+                    Tag = "旗舰推理",
+                    Pricing = "Astra 旗舰",
+                    RecommendedReasoningEffort = "",
+                    Description = "GPT-6.3 Astra 旗舰推理模型，擅长复杂世界观设定与长线推演。",
+                },
+                new()
+                {
+                    Id = "gpt-5.4-mini",
+                    Name = "gpt-5.4-mini",
+                    Tag = "轻量省钱",
+                    Pricing = "经济档",
+                    RecommendedReasoningEffort = "",
+                    Description = "轻量省钱档，适合高频快速日常对话场景。",
+                },
+            },
         },
     };
 
@@ -488,6 +726,217 @@ public static class StandaloneSaveAndAiService
 
     public static IReadOnlyList<StandaloneAiModelOption> GetModelsCatalog() => GeminiModelsCatalog;
 
+    public static IReadOnlyList<StandaloneAiProviderPreset> GetProviderPresets() => ProviderPresetsCatalog;
+
+    public static StandaloneAiProviderPreset GetProviderPreset(string? providerId)
+    {
+        string target = (providerId ?? "").Trim();
+        foreach (StandaloneAiProviderPreset p in ProviderPresetsCatalog)
+        {
+            if (p.Id.Equals(target, StringComparison.OrdinalIgnoreCase))
+            {
+                return p;
+            }
+        }
+        return ProviderPresetsCatalog[^1];
+    }
+
+    public static bool IsLocalGatewayUrl(string? baseUrl)
+    {
+        string clean = (baseUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(clean))
+        {
+            return false;
+        }
+        if (Uri.TryCreate(clean, UriKind.Absolute, out Uri? uri))
+        {
+            string host = uri.Host.ToLowerInvariant();
+            return host is "127.0.0.1" or "localhost" or "::1";
+        }
+        string low = clean.ToLowerInvariant();
+        return low.Contains("127.0.0.1", StringComparison.Ordinal) ||
+               low.Contains("localhost", StringComparison.Ordinal);
+    }
+
+    public static bool IsGeminiModel(string? modelName)
+    {
+        string m = (modelName ?? "").Trim().ToLowerInvariant();
+        if (m.StartsWith("models/", StringComparison.Ordinal))
+        {
+            m = m.Substring("models/".Length);
+        }
+        return m.StartsWith("gemini-", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Detects provider ID with strict priority:
+    /// 1) URL host/domain match (googleapis -> gemini, deepseek -> deepseek, dashscope/aliyuncs -> qwen,
+    ///    siliconflow -> siliconflow, volces/volcengine -> doubao);
+    /// 2) Local gateway (127.0.0.1/localhost) disambiguated by model prefix;
+    /// 3) Fallback to "openai_compat".
+    /// </summary>
+    public static string DetectProvider(string? baseUrl, string? modelName)
+    {
+        string cleanUrl = (baseUrl ?? "").Trim();
+        string cleanModel = (modelName ?? "").Trim();
+        string host = "";
+
+        if (!string.IsNullOrEmpty(cleanUrl) && Uri.TryCreate(cleanUrl, UriKind.Absolute, out Uri? uri))
+        {
+            host = uri.Host.ToLowerInvariant();
+        }
+        else
+        {
+            host = cleanUrl.ToLowerInvariant();
+        }
+
+        // Priority 1: URL domain match (always beats model prefix so siliconflow.cn + deepseek-ai/... -> siliconflow!)
+        if (!string.IsNullOrEmpty(host))
+        {
+            if (host.Contains("googleapis.com", StringComparison.Ordinal))
+            {
+                return "gemini";
+            }
+            if (host.Contains("deepseek.com", StringComparison.Ordinal))
+            {
+                return "deepseek";
+            }
+            if (host.Contains("dashscope.aliyuncs.com", StringComparison.Ordinal) ||
+                host.Contains("aliyuncs.com", StringComparison.Ordinal))
+            {
+                return "qwen";
+            }
+            if (host.Contains("siliconflow.cn", StringComparison.Ordinal) ||
+                host.Contains("siliconflow.com", StringComparison.Ordinal))
+            {
+                return "siliconflow";
+            }
+            if (host.Contains("volces.com", StringComparison.Ordinal) ||
+                host.Contains("volcengine.com", StringComparison.Ordinal))
+            {
+                return "doubao";
+            }
+        }
+
+        // Priority 2: Local gateway (127.0.0.1 / localhost / ::1) or empty URL -> infer by model prefix
+        if (IsLocalGatewayUrl(cleanUrl) || string.IsNullOrEmpty(cleanUrl))
+        {
+            string mLow = cleanModel.ToLowerInvariant();
+            if (IsGeminiModel(mLow))
+            {
+                return "gemini";
+            }
+            if (mLow.StartsWith("deepseek-ai/", StringComparison.Ordinal) ||
+                mLow.StartsWith("pro/deepseek-ai/", StringComparison.Ordinal) ||
+                mLow.StartsWith("qwen/", StringComparison.Ordinal))
+            {
+                return "siliconflow";
+            }
+            if (mLow.StartsWith("deepseek", StringComparison.Ordinal))
+            {
+                return "deepseek";
+            }
+            if (mLow.StartsWith("qwen", StringComparison.Ordinal))
+            {
+                return "qwen";
+            }
+            if (mLow.StartsWith("doubao", StringComparison.Ordinal) ||
+                mLow.StartsWith("ep-", StringComparison.Ordinal))
+            {
+                return "doubao";
+            }
+        }
+
+        // Priority 3: Generic OpenAI-compatible relay / custom endpoint
+        return "openai_compat";
+    }
+
+    public static string NormalizeChatCompletionsUrl(string? rawBaseUrl)
+    {
+        string raw = (rawBaseUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            return "";
+        }
+
+        string query = "";
+        int qIdx = raw.IndexOf('?');
+        if (qIdx >= 0)
+        {
+            query = raw.Substring(qIdx);
+            raw = raw.Substring(0, qIdx);
+        }
+
+        string trimmed = raw.TrimEnd('/');
+        if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed + query;
+        }
+
+        return $"{trimmed}/chat/completions{query}";
+    }
+
+    public static string NormalizeModelsListUrl(string? rawBaseUrl)
+    {
+        string raw = (rawBaseUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            return "";
+        }
+
+        string query = "";
+        int qIdx = raw.IndexOf('?');
+        if (qIdx >= 0)
+        {
+            query = raw.Substring(qIdx);
+            raw = raw.Substring(0, qIdx);
+        }
+
+        string trimmed = raw.TrimEnd('/');
+        if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed.Substring(0, trimmed.Length - "/chat/completions".Length).TrimEnd('/');
+        }
+        else if (trimmed.EndsWith("/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed.Substring(0, trimmed.Length - "/completions".Length).TrimEnd('/');
+        }
+
+        if (trimmed.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed + query;
+        }
+
+        return $"{trimmed}/models{query}";
+    }
+
+    public static string SanitizeSecretText(string? text, string? rawApiKey = null, int maxLen = 320)
+    {
+        string cleaned = text ?? "";
+        if (!string.IsNullOrWhiteSpace(rawApiKey))
+        {
+            string trimmedKey = rawApiKey!.Trim();
+            if (trimmedKey.Length >= 4)
+            {
+                cleaned = cleaned.Replace(trimmedKey, MaskApiKey(trimmedKey), StringComparison.Ordinal);
+            }
+        }
+
+        cleaned = SecretBearerRegex.Replace(cleaned, m => m.Groups[1].Value + MaskApiKey(m.Groups[2].Value));
+        cleaned = SecretQueryKeyRegex.Replace(cleaned, m => m.Groups[1].Value + MaskApiKey(m.Groups[2].Value));
+        cleaned = SecretAIzaRegex.Replace(cleaned, m => MaskApiKey(m.Groups[1].Value));
+        cleaned = SecretAqRegex.Replace(cleaned, m => MaskApiKey(m.Groups[1].Value));
+        cleaned = SecretSkRegex.Replace(cleaned, m => MaskApiKey(m.Groups[1].Value));
+        cleaned = cleaned.Trim();
+
+        if (maxLen > 0 && cleaned.Length > maxLen)
+        {
+            return cleaned.Substring(0, maxLen) + "...";
+        }
+        return cleaned;
+    }
+
     public static IReadOnlyList<StandaloneReasoningEffortOption> GetReasoningEffortOptions() => ReasoningEffortCatalog;
 
     public static string MaskApiKey(string? rawToken)
@@ -534,6 +983,38 @@ public static class StandaloneSaveAndAiService
         return cleanEffort;
     }
 
+    public const string ProviderKeysFileName = "ai_provider_keys.json";
+
+    public static string GetProviderKeysFilePath(StandalonePaths paths)
+    {
+        paths.FillFallbacks();
+        return Path.Combine(paths.EffectiveManagerDataDir, ProviderKeysFileName);
+    }
+
+    public static bool IsMaskedOrInvalidApiKey(string? rawApiKey)
+    {
+        string trimmed = (rawApiKey ?? "").Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return true;
+        }
+        if (trimmed.Contains("...", StringComparison.Ordinal) ||
+            trimmed.Contains("***", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        bool allStars = true;
+        foreach (char c in trimmed)
+        {
+            if (c != '*')
+            {
+                allStars = false;
+                break;
+            }
+        }
+        return allStars;
+    }
+
     public static StandaloneAiSettingsSnapshot ReadAiSettings(StandalonePaths paths)
     {
         paths.FillFallbacks();
@@ -549,6 +1030,7 @@ public static class StandaloneSaveAndAiService
             CustomExists = File.Exists(customPath),
         };
 
+        string currentRawApiKey = "";
         if (snap.SettingsExists)
         {
             JsonObject? data = StandaloneJsonHelper.TryParseJsonObjectFile(settingsPath);
@@ -565,6 +1047,7 @@ public static class StandaloneSaveAndAiService
                                 ?? "";
                 string trimmedUrl = rawUrl.Trim();
                 string rawApiKey = StandaloneJsonHelper.GetString(fieldsNode, "apiKey") ?? "";
+                currentRawApiKey = rawApiKey.Trim();
                 string model = StandaloneJsonHelper.GetString(fieldsNode, "model")
                                ?? StandaloneJsonHelper.GetString(data, "customModelName")
                                ?? "";
@@ -581,8 +1064,8 @@ public static class StandaloneSaveAndAiService
                 snap.UrlHasWhitespace = !string.Equals(rawUrl, trimmedUrl, StringComparison.Ordinal);
                 snap.Model = model;
                 snap.ContextSize = ctxSize;
-                snap.HasApiKey = !string.IsNullOrWhiteSpace(rawApiKey);
-                snap.ApiKeyMasked = MaskApiKey(rawApiKey);
+                snap.HasApiKey = !string.IsNullOrWhiteSpace(currentRawApiKey);
+                snap.ApiKeyMasked = MaskApiKey(currentRawApiKey);
                 snap.ResponseTimeoutSeconds = timeout > 0 ? timeout : 60;
             }
         }
@@ -612,7 +1095,186 @@ public static class StandaloneSaveAndAiService
             }
         }
 
+        string detectedProvider = NormalizeProviderId(DetectProvider(snap.UrlTrimmed, snap.Model));
+        StandaloneAiProviderPreset preset = GetProviderPreset(detectedProvider);
+        snap.ProviderId = detectedProvider;
+        snap.ProviderDisplayName = preset.DisplayName;
+        snap.IsLocalGateway = IsLocalGatewayUrl(snap.UrlTrimmed);
+        snap.SupportsReasoningEffort = detectedProvider.Equals("gemini", StringComparison.OrdinalIgnoreCase);
+
+        Dictionary<string, string> vault = LoadProviderKeysMap(paths);
+        if (vault.TryGetValue(detectedProvider, out string? savedForCurrent) && !IsMaskedOrInvalidApiKey(savedForCurrent))
+        {
+            snap.HasDedicatedKeyForProvider = true;
+        }
+        else if (!snap.HasApiKey || IsMaskedOrInvalidApiKey(currentRawApiKey))
+        {
+            snap.HasDedicatedKeyForProvider = false;
+        }
+        else
+        {
+            bool belongsToOtherProvider = vault.Any(kv =>
+                !kv.Key.Equals(detectedProvider, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(kv.Value, currentRawApiKey, StringComparison.Ordinal));
+            snap.HasDedicatedKeyForProvider = !belongsToOtherProvider;
+        }
+
         return snap;
+    }
+
+    /// <summary>
+    /// Saves a real (non-empty, non-masked) API key into both game settings.json (preserving all other fields)
+    /// and the local per-provider vault data/ai_provider_keys.json[normalizedProviderId].
+    /// </summary>
+    public static StandaloneAiSettingsSnapshot SaveProviderApiKey(
+        StandalonePaths paths,
+        string providerId,
+        string rawApiKey)
+    {
+        paths.FillFallbacks();
+        if (IsMaskedOrInvalidApiKey(rawApiKey))
+        {
+            StandaloneAiSettingsSnapshot errSnap = ReadAiSettings(paths);
+            errSnap.Error = "API Key 不能为空或包含脱敏占位符，请粘贴真实密钥后保存。";
+            return errSnap;
+        }
+
+        string trimmedKey = rawApiKey.Trim();
+        string normProvider = NormalizeProviderId(
+            string.IsNullOrWhiteSpace(providerId) ? ReadAiSettings(paths).ProviderId : providerId);
+
+        Dictionary<string, string> vault = LoadProviderKeysMap(paths);
+        vault[normProvider] = trimmedKey;
+        SaveProviderKeysMap(paths, vault);
+
+        return UpdateAiSettings(paths, apiKey: trimmedKey, trimUrl: true);
+    }
+
+    public static StandaloneAiSettingsSnapshot SwitchProviderPreset(
+        StandalonePaths paths,
+        string providerId,
+        string? model = null)
+    {
+        paths.FillFallbacks();
+        StandaloneAiSettingsSnapshot beforeSnap = ReadAiSettings(paths);
+        string currentProvider = NormalizeProviderId(beforeSnap.ProviderId);
+        string currentRawKey = ReadRawApiKeyInMemory(paths);
+
+        StandaloneAiProviderPreset preset = GetProviderPreset(providerId);
+        string targetProvider = NormalizeProviderId(preset.Id);
+        string? chosenModel = !string.IsNullOrWhiteSpace(model)
+            ? model!.Trim()
+            : preset.Models.FirstOrDefault()?.Id;
+
+        Dictionary<string, string> vault = LoadProviderKeysMap(paths);
+        bool vaultChanged = false;
+
+        // 1. Archive current provider's real key before switching away (avoiding mis-attributing another provider's key)
+        if (!IsMaskedOrInvalidApiKey(currentRawKey) && !string.IsNullOrEmpty(currentProvider))
+        {
+            bool ownedByAnotherProvider = !vault.ContainsKey(currentProvider) && vault.Any(kv =>
+                !kv.Key.Equals(currentProvider, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(kv.Value, currentRawKey, StringComparison.Ordinal));
+            if (!ownedByAnotherProvider)
+            {
+                if (!vault.TryGetValue(currentProvider, out string? existingArchived) ||
+                    !string.Equals(existingArchived, currentRawKey, StringComparison.Ordinal))
+                {
+                    vault[currentProvider] = currentRawKey;
+                    vaultChanged = true;
+                }
+            }
+        }
+
+        if (vaultChanged)
+        {
+            SaveProviderKeysMap(paths, vault);
+        }
+
+        // 2. Restore target provider's dedicated key if saved; otherwise NEVER clear existing key in settings.json
+        string? restoredTargetKey = null;
+        if (vault.TryGetValue(targetProvider, out string? savedTarget) && !IsMaskedOrInvalidApiKey(savedTarget))
+        {
+            restoredTargetKey = savedTarget;
+        }
+
+        return UpdateAiSettings(
+            paths,
+            url: preset.DefaultBaseUrl,
+            model: chosenModel,
+            apiKey: restoredTargetKey,
+            mode: 1,
+            reasoningEffort: null,
+            trimUrl: true);
+    }
+
+    private static string NormalizeProviderId(string? providerId)
+    {
+        string raw = (providerId ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(raw))
+        {
+            return "openai_compat";
+        }
+        return raw;
+    }
+
+    private static Dictionary<string, string> LoadProviderKeysMap(StandalonePaths paths)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string keyPath = GetProviderKeysFilePath(paths);
+            if (!File.Exists(keyPath))
+            {
+                return map;
+            }
+            JsonObject? root = StandaloneJsonHelper.TryParseJsonObjectFile(keyPath);
+            if (root == null)
+            {
+                return map;
+            }
+
+            JsonObject sourceObj = root["providers"] is JsonObject provObj ? provObj : root;
+            foreach (var kv in sourceObj)
+            {
+                if (kv.Key.Equals("schema_version", StringComparison.OrdinalIgnoreCase) ||
+                    kv.Key.Equals("updated_at", StringComparison.OrdinalIgnoreCase) ||
+                    kv.Key.Equals("providers", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string val = (StandaloneJsonHelper.GetString(sourceObj, kv.Key) ?? "").Trim();
+                if (!IsMaskedOrInvalidApiKey(val))
+                {
+                    map[NormalizeProviderId(kv.Key)] = val;
+                }
+            }
+        }
+        catch
+        {
+            // Never throw or leak secrets on unreadable vault
+        }
+        return map;
+    }
+
+    private static void SaveProviderKeysMap(StandalonePaths paths, Dictionary<string, string> keys)
+    {
+        string keyPath = GetProviderKeysFilePath(paths);
+        var provObj = new JsonObject();
+        foreach (var kv in keys.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!IsMaskedOrInvalidApiKey(kv.Value))
+            {
+                provObj[NormalizeProviderId(kv.Key)] = kv.Value.Trim();
+            }
+        }
+        var root = new JsonObject
+        {
+            ["schema_version"] = 1,
+            ["updated_at"] = StandaloneJsonHelper.NowIsoUtc(),
+            ["providers"] = provObj,
+        };
+        StandaloneJsonHelper.AtomicWriteJson(keyPath, root, preserveExistingBom: false);
     }
 
     public static StandaloneAiSettingsSnapshot UpdateAiSettings(
@@ -635,6 +1297,9 @@ public static class StandaloneSaveAndAiService
 
         try
         {
+            string effectiveUrl = url != null ? (trimUrl ? url.Trim() : url) : "";
+            string effectiveModel = model != null ? model.Trim() : "";
+
             bool touchSettings = url != null || model != null || contextSize.HasValue ||
                                  !string.IsNullOrWhiteSpace(apiKey) || mode.HasValue ||
                                  responseTimeoutSeconds.HasValue || (trimUrl && File.Exists(settingsPath));
@@ -674,9 +1339,9 @@ public static class StandaloneSaveAndAiService
                     pNode["mode"] = mode.Value;
                 }
 
-                if (!string.IsNullOrWhiteSpace(apiKey) && !apiKey!.Contains("***", StringComparison.Ordinal) && !apiKey.Contains("...", StringComparison.Ordinal))
+                if (!IsMaskedOrInvalidApiKey(apiKey))
                 {
-                    fNode["apiKey"] = apiKey.Trim();
+                    fNode["apiKey"] = apiKey!.Trim();
                 }
 
                 if (responseTimeoutSeconds.HasValue && responseTimeoutSeconds.Value > 0)
@@ -684,16 +1349,40 @@ public static class StandaloneSaveAndAiService
                     fNode["timeout"] = responseTimeoutSeconds.Value;
                 }
 
+                effectiveUrl = StandaloneJsonHelper.GetString(fNode, "url") ?? effectiveUrl;
+                effectiveModel = StandaloneJsonHelper.GetString(fNode, "model") ?? effectiveModel;
+
                 StandaloneJsonHelper.AtomicWriteJson(settingsPath, data, preserveExistingBom: true);
             }
+            else if (File.Exists(settingsPath))
+            {
+                StandaloneAiSettingsSnapshot curSnap = ReadAiSettings(paths);
+                effectiveUrl = string.IsNullOrEmpty(effectiveUrl) ? curSnap.UrlTrimmed : effectiveUrl;
+                effectiveModel = string.IsNullOrEmpty(effectiveModel) ? curSnap.Model : effectiveModel;
+            }
 
-            bool touchCustom = reasoningEffort != null || maxTokens.HasValue || responseTimeoutSeconds.HasValue;
+            string effectiveProvider = DetectProvider(effectiveUrl, effectiveModel);
+            bool effectiveIsGemini = effectiveProvider.Equals("gemini", StringComparison.OrdinalIgnoreCase) ||
+                                     IsGeminiModel(effectiveModel);
+            bool effectiveIsGateway = IsLocalGatewayUrl(effectiveUrl);
+
+            // When switching away from Gemini to a non-Gemini non-gateway endpoint, strip stale reasoning_effort so upstream won't HTTP 400.
+            bool shouldStripStaleReasoningEffort =
+                reasoningEffort == null &&
+                (url != null || model != null) &&
+                !effectiveIsGemini &&
+                !effectiveIsGateway &&
+                File.Exists(customPath);
+
+            bool touchCustom = reasoningEffort != null || maxTokens.HasValue || responseTimeoutSeconds.HasValue || shouldStripStaleReasoningEffort;
             if (touchCustom)
             {
                 JsonObject cdata = File.Exists(customPath)
                     ? (StandaloneJsonHelper.TryParseJsonObjectFile(customPath)
                        ?? throw new InvalidOperationException("ainpc_custom.json 格式损坏，已拒绝覆盖以保护 _examples"))
                     : new JsonObject();
+
+                bool customChanged = false;
 
                 if (maxTokens.HasValue)
                 {
@@ -705,6 +1394,7 @@ public static class StandaloneSaveAndAiService
                     {
                         cdata["max_tokens"] = maxTokens.Value;
                     }
+                    customChanged = true;
                 }
 
                 if (reasoningEffort != null)
@@ -714,7 +1404,7 @@ public static class StandaloneSaveAndAiService
                         ? existingEb
                         : new JsonObject();
 
-                    if (string.IsNullOrEmpty(eff) || eff is "default" or "off")
+                    if (string.IsNullOrEmpty(eff) || eff is "default" or "off" || !effectiveIsGemini)
                     {
                         eb.Remove("reasoning_effort");
                         if (eb.Count > 0 || cdata.ContainsKey("extra_body"))
@@ -728,17 +1418,37 @@ public static class StandaloneSaveAndAiService
                         {
                             throw new ArgumentException($"无效的思考等级: {eff}");
                         }
-                        eb["reasoning_effort"] = eff;
+                        string? normEff = NormalizeGeminiReasoningEffort(effectiveModel, eff);
+                        if (string.IsNullOrEmpty(normEff))
+                        {
+                            eb.Remove("reasoning_effort");
+                        }
+                        else
+                        {
+                            eb["reasoning_effort"] = normEff;
+                        }
                         cdata["extra_body"] = eb;
                     }
+                    customChanged = true;
+                }
+                else if (shouldStripStaleReasoningEffort &&
+                         cdata["extra_body"] is JsonObject staleEb &&
+                         staleEb.ContainsKey("reasoning_effort"))
+                {
+                    staleEb.Remove("reasoning_effort");
+                    customChanged = true;
                 }
 
                 if (responseTimeoutSeconds.HasValue && responseTimeoutSeconds.Value > 0)
                 {
                     cdata["timeout"] = responseTimeoutSeconds.Value;
+                    customChanged = true;
                 }
 
-                StandaloneJsonHelper.AtomicWriteJson(customPath, cdata, preserveExistingBom: true);
+                if (customChanged)
+                {
+                    StandaloneJsonHelper.AtomicWriteJson(customPath, cdata, preserveExistingBom: true);
+                }
             }
         }
         catch (Exception ex)
@@ -841,6 +1551,8 @@ public static class StandaloneSaveAndAiService
             };
             psi.ArgumentList.Add(appPy!);
             psi.ArgumentList.Add("--no-browser");
+            psi.ArgumentList.Add("--parent-pid");
+            psi.ArgumentList.Add(Environment.ProcessId.ToString());
             if (!string.IsNullOrWhiteSpace(paths.BridgeFilePath) && File.Exists(paths.BridgeFilePath))
             {
                 psi.ArgumentList.Add("--bridge");
@@ -856,7 +1568,7 @@ public static class StandaloneSaveAndAiService
                 return false;
             }
 
-            message = "已在后台静默拉起本地 AI 统一网关 (:18765)，约 1-2 秒后就绪。";
+            message = "已在后台静默拉起本地 AI 统一网关 (:18765)，正在等待就绪...";
             return true;
         }
         catch (Exception ex)
@@ -864,6 +1576,542 @@ public static class StandaloneSaveAndAiService
             message = $"启动后台网关异常：{ex.Message}";
             return false;
         }
+    }
+
+    /// <summary>
+    /// Thread-safe, non-blocking live AI connection test reading the real API key strictly in memory.
+    /// Never leaks plaintext apiKey in results/errors, and never sends reasoning_effort to non-Gemini endpoints.
+    /// </summary>
+    public static async Task<StandaloneAiTestResult> TestAiConnectionAsync(
+        StandalonePaths paths,
+        string? overrideUrl = null,
+        string? overrideModel = null,
+        string? overrideApiKey = null,
+        string? overrideReasoningEffort = null,
+        int timeoutSeconds = 15,
+        CancellationToken cancellationToken = default)
+    {
+        paths.FillFallbacks();
+        var sw = Stopwatch.StartNew();
+
+        StandaloneAiSettingsSnapshot snap = ReadAiSettings(paths);
+        string rawUrl = !string.IsNullOrWhiteSpace(overrideUrl) ? overrideUrl!.Trim() : snap.UrlTrimmed;
+        string model = !string.IsNullOrWhiteSpace(overrideModel) ? overrideModel!.Trim() : snap.Model.Trim();
+        string rawApiKey = (!string.IsNullOrWhiteSpace(overrideApiKey) &&
+                            !overrideApiKey!.Contains("***", StringComparison.Ordinal) &&
+                            !overrideApiKey.Contains("...", StringComparison.Ordinal))
+            ? overrideApiKey.Trim()
+            : ReadRawApiKeyInMemory(paths);
+
+        string providerId = DetectProvider(rawUrl, model);
+        bool isLocalGateway = IsLocalGatewayUrl(rawUrl);
+
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                ProviderId = providerId,
+                Model = model,
+                Message = "未配置 AI 接口地址，请先选择服务商或填写 Base URL。",
+            };
+        }
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                ProviderId = providerId,
+                EndpointUrl = NormalizeChatCompletionsUrl(rawUrl),
+                Message = "未配置模型名称，请先选择预设模型或输入模型名。",
+            };
+        }
+
+        string endpointUrl = NormalizeChatCompletionsUrl(rawUrl);
+        if (!Uri.TryCreate(endpointUrl, UriKind.Absolute, out Uri? targetUri) ||
+            (targetUri.Scheme != Uri.UriSchemeHttp && targetUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                ProviderId = providerId,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Model = model,
+                Message = "接口地址格式无效，请确认以 http:// 或 https:// 开头。",
+            };
+        }
+
+        var bodyObj = new JsonObject
+        {
+            ["model"] = model,
+            ["messages"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = "Reply OK",
+                },
+            },
+            ["max_tokens"] = 16,
+            ["temperature"] = 0,
+        };
+
+        // Guardrail: ONLY attach reasoning_effort for Gemini or local gateway forwarding to Gemini.
+        bool allowReasoningEffort = providerId.Equals("gemini", StringComparison.OrdinalIgnoreCase) ||
+                                    (isLocalGateway && IsGeminiModel(model));
+        if (allowReasoningEffort)
+        {
+            string rawEffort = overrideReasoningEffort != null ? overrideReasoningEffort : snap.ReasoningEffort;
+            string? normEffort = NormalizeGeminiReasoningEffort(model, rawEffort);
+            if (!string.IsNullOrEmpty(normEffort))
+            {
+                bodyObj["reasoning_effort"] = normEffort;
+            }
+        }
+
+        int clampedTimeoutSec = Math.Clamp(timeoutSeconds, 3, 60);
+
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                UseProxy = !isLocalGateway,
+            };
+            using var client = new HttpClient(handler)
+            {
+                Timeout = TimeSpan.FromSeconds(clampedTimeoutSec),
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Post, targetUri)
+            {
+                Content = new StringContent(bodyObj.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+            if (!string.IsNullOrWhiteSpace(rawApiKey))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawApiKey);
+            }
+
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+            string respText = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            sw.Stop();
+            int statusCode = (int)resp.StatusCode;
+
+            if (resp.IsSuccessStatusCode)
+            {
+                string reply = ExtractChatReplyPreview(respText);
+                string cleanReply = SanitizeSecretText(reply, rawApiKey, 120);
+                return new StandaloneAiTestResult
+                {
+                    Ok = true,
+                    HttpStatus = statusCode,
+                    ElapsedMs = (int)sw.ElapsedMilliseconds,
+                    ProviderId = providerId,
+                    EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                    Model = model,
+                    ReplyPreview = cleanReply,
+                    Message = string.IsNullOrEmpty(cleanReply)
+                        ? $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）"
+                        : $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）：{cleanReply}",
+                };
+            }
+
+            string errDetail = SanitizeSecretText(ExtractApiErrorPreview(respText), rawApiKey, 180);
+            string diagnosis = statusCode switch
+            {
+                401 or 403 => "鉴权失败：请检查 API Key 是否有效、余额是否充足，或切换服务商后是否已更换对应密钥。",
+                400 => "请求参数被上游拒绝：请检查模型名称是否正确或接口协议是否兼容。",
+                404 => "接口路径未找到：请检查 Base URL 是否包含正确版本路径（如 /v1）。",
+                429 => "请求频率受限或额度已耗尽。",
+                >= 500 => "上游服务端暂时异常，请稍后重试。",
+                _ => "上游返回错误。",
+            };
+
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                HttpStatus = statusCode,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                ProviderId = providerId,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Model = model,
+                Message = string.IsNullOrEmpty(errDetail)
+                    ? $"连接失败（HTTP {statusCode}，{sw.ElapsedMilliseconds} ms）：{diagnosis}"
+                    : $"连接失败（HTTP {statusCode}，{sw.ElapsedMilliseconds} ms）：{diagnosis}（{errDetail}）",
+            };
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            sw.Stop();
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                ProviderId = providerId,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Model = model,
+                Message = isLocalGateway
+                    ? $"连接超时（>{clampedTimeoutSec}s）：请确认本地网关 (:18765) 已启动且上游网络通畅。"
+                    : $"连接超时（>{clampedTimeoutSec}s）：请检查网络连通性或系统代理设置。",
+            };
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            string cleanErr = SanitizeSecretText(ex.InnerException?.Message ?? ex.Message, rawApiKey, 180);
+            return new StandaloneAiTestResult
+            {
+                Ok = false,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                ProviderId = providerId,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Model = model,
+                Message = isLocalGateway
+                    ? $"无法连接本地网关（{cleanErr}），请先点击「启动本地网关」。"
+                    : $"网络连接失败：{cleanErr}",
+            };
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe, evergreen online chat model list fetcher calling OpenAI-compatible GET .../models.
+    /// Reads the real API key strictly in memory, bypasses system proxy for loopback, sanitizes all errors,
+    /// filters out non-chat models, deduplicates, sorts newest-first, and caps at 12 models.
+    /// </summary>
+    public static async Task<StandaloneAiModelsFetchResult> FetchAvailableModelsAsync(
+        StandalonePaths paths,
+        string? overrideUrl = null,
+        string? overrideApiKey = null,
+        int timeoutSeconds = 10,
+        CancellationToken cancellationToken = default)
+    {
+        paths.FillFallbacks();
+        var sw = Stopwatch.StartNew();
+
+        StandaloneAiSettingsSnapshot snap = ReadAiSettings(paths);
+        string rawUrl = !string.IsNullOrWhiteSpace(overrideUrl) ? overrideUrl!.Trim() : snap.UrlTrimmed;
+        string rawApiKey = (!string.IsNullOrWhiteSpace(overrideApiKey) &&
+                            !overrideApiKey!.Contains("***", StringComparison.Ordinal) &&
+                            !overrideApiKey.Contains("...", StringComparison.Ordinal))
+            ? overrideApiKey.Trim()
+            : ReadRawApiKeyInMemory(paths);
+
+        bool isLocalGateway = IsLocalGatewayUrl(rawUrl);
+
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return new StandaloneAiModelsFetchResult
+            {
+                Ok = false,
+                Message = "未配置 AI 接口地址，请先选择服务商或填写 Base URL。",
+            };
+        }
+
+        string endpointUrl = NormalizeModelsListUrl(rawUrl);
+        if (!Uri.TryCreate(endpointUrl, UriKind.Absolute, out Uri? targetUri) ||
+            (targetUri.Scheme != Uri.UriSchemeHttp && targetUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return new StandaloneAiModelsFetchResult
+            {
+                Ok = false,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Message = "接口地址格式无效，请确认以 http:// 或 https:// 开头。",
+            };
+        }
+
+        int clampedTimeoutSec = Math.Clamp(timeoutSeconds, 3, 30);
+
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                UseProxy = !isLocalGateway,
+            };
+            using var client = new HttpClient(handler)
+            {
+                Timeout = TimeSpan.FromSeconds(clampedTimeoutSec),
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Get, targetUri);
+            if (!string.IsNullOrWhiteSpace(rawApiKey))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawApiKey);
+            }
+
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+            string respText = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            sw.Stop();
+            int statusCode = (int)resp.StatusCode;
+
+            if (resp.IsSuccessStatusCode)
+            {
+                List<string> models = ParseChatModelIdsFromModelsResponse(respText, maxCount: 12);
+                if (models.Count == 0)
+                {
+                    return new StandaloneAiModelsFetchResult
+                    {
+                        Ok = false,
+                        HttpStatus = statusCode,
+                        ElapsedMs = (int)sw.ElapsedMilliseconds,
+                        EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                        Message = "接口未返回可用对话模型列表，请直接在下方输入框手填模型名。",
+                    };
+                }
+
+                return new StandaloneAiModelsFetchResult
+                {
+                    Ok = true,
+                    HttpStatus = statusCode,
+                    ElapsedMs = (int)sw.ElapsedMilliseconds,
+                    EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                    Models = models,
+                    Message = $"已在线拉取 {models.Count} 个可用模型（耗时 {sw.ElapsedMilliseconds} ms）。",
+                };
+            }
+
+            if (statusCode is 404 or 405 or 501)
+            {
+                return new StandaloneAiModelsFetchResult
+                {
+                    Ok = false,
+                    HttpStatus = statusCode,
+                    ElapsedMs = (int)sw.ElapsedMilliseconds,
+                    EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                    Message = "该接口不支持自动拉取模型列表，请直接在下方输入框手填模型名。",
+                };
+            }
+
+            string errDetail = SanitizeSecretText(ExtractApiErrorPreview(respText), rawApiKey, 180);
+            string diagnosis = statusCode switch
+            {
+                401 or 403 => "鉴权失败：请检查 API Key 是否有效，或切换服务商后是否已更换对应密钥。",
+                429 => "请求频率受限或额度不足。",
+                >= 500 => "上游服务端暂时异常，请稍后重试。",
+                _ => "该接口暂未返回模型列表，请直接在下方输入框手填模型名。",
+            };
+
+            return new StandaloneAiModelsFetchResult
+            {
+                Ok = false,
+                HttpStatus = statusCode,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Message = string.IsNullOrEmpty(errDetail)
+                    ? $"拉取模型失败（HTTP {statusCode}，{sw.ElapsedMilliseconds} ms）：{diagnosis}"
+                    : $"拉取模型失败（HTTP {statusCode}，{sw.ElapsedMilliseconds} ms）：{diagnosis}（{errDetail}）",
+            };
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            sw.Stop();
+            return new StandaloneAiModelsFetchResult
+            {
+                Ok = false,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Message = isLocalGateway
+                    ? $"拉取模型超时（>{clampedTimeoutSec}s）：请确认本地网关 (:18765) 已启动且网络通畅。"
+                    : $"拉取模型超时（>{clampedTimeoutSec}s）：请检查网络或代理设置。",
+            };
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            string cleanErr = SanitizeSecretText(ex.InnerException?.Message ?? ex.Message, rawApiKey, 180);
+            return new StandaloneAiModelsFetchResult
+            {
+                Ok = false,
+                ElapsedMs = (int)sw.ElapsedMilliseconds,
+                EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
+                Message = isLocalGateway
+                    ? $"无法连接本地网关（{cleanErr}），请先点击「启动本地网关」。"
+                    : $"拉取模型列表失败：{cleanErr}",
+            };
+        }
+    }
+
+    private static List<string> ParseChatModelIdsFromModelsResponse(string respText, int maxCount)
+    {
+        if (string.IsNullOrWhiteSpace(respText))
+        {
+            return new List<string>();
+        }
+
+        try
+        {
+            JsonNode? root = JsonNode.Parse(respText);
+            JsonArray? items = null;
+            if (root is JsonObject obj)
+            {
+                items = obj["data"] as JsonArray ?? obj["models"] as JsonArray;
+            }
+            else if (root is JsonArray arr)
+            {
+                items = arr;
+            }
+
+            if (items == null || items.Count == 0)
+            {
+                return new List<string>();
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var candidates = new List<(string Id, long Created, int Index)>();
+            bool anyCreated = false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                JsonNode? node = items[i];
+                string rawId = "";
+                long created = 0;
+
+                if (node is JsonObject itemObj)
+                {
+                    rawId = (StandaloneJsonHelper.GetString(itemObj, "id")
+                             ?? StandaloneJsonHelper.GetString(itemObj, "name")
+                             ?? "").Trim();
+                    if (itemObj["created"] is JsonValue cv && cv.TryGetValue<long>(out long ts) && ts > 0)
+                    {
+                        created = ts;
+                        anyCreated = true;
+                    }
+                }
+                else if (node is JsonValue strVal && strVal.TryGetValue<string>(out string? s))
+                {
+                    rawId = (s ?? "").Trim();
+                }
+
+                if (rawId.StartsWith("models/", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawId = rawId.Substring("models/".Length).Trim();
+                }
+
+                if (string.IsNullOrWhiteSpace(rawId) || IsNonChatModelId(rawId))
+                {
+                    continue;
+                }
+                if (seen.Add(rawId))
+                {
+                    candidates.Add((rawId, created, i));
+                }
+            }
+
+            if (anyCreated)
+            {
+                candidates.Sort((a, b) =>
+                {
+                    int cmp = b.Created.CompareTo(a.Created);
+                    return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+                });
+            }
+
+            return candidates.Take(Math.Max(1, maxCount)).Select(c => c.Id).ToList();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    private static bool IsNonChatModelId(string modelId)
+    {
+        string low = modelId.ToLowerInvariant();
+        foreach (string kw in NonChatModelKeywords)
+        {
+            if (low.Contains(kw, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ReadRawApiKeyInMemory(StandalonePaths paths)
+    {
+        try
+        {
+            string appData = paths.AppDataDir ?? StandalonePaths.DefaultAppDataDir();
+            string settingsPath = Path.Combine(appData, "settings.json");
+            if (!File.Exists(settingsPath))
+            {
+                return "";
+            }
+            JsonObject? data = StandaloneJsonHelper.TryParseJsonObjectFile(settingsPath);
+            if (data == null)
+            {
+                return "";
+            }
+            (_, JsonObject? fieldsNode) = LocateAiNpcNodes(data, createIfMissing: false);
+            return (StandaloneJsonHelper.GetString(fieldsNode, "apiKey") ?? "").Trim();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string ExtractChatReplyPreview(string respText)
+    {
+        if (string.IsNullOrWhiteSpace(respText))
+        {
+            return "";
+        }
+        try
+        {
+            if (JsonNode.Parse(respText) is JsonObject obj &&
+                obj["choices"] is JsonArray choices &&
+                choices.Count > 0 &&
+                choices[0] is JsonObject firstChoice)
+            {
+                if (firstChoice["message"] is JsonObject msg)
+                {
+                    string content = (StandaloneJsonHelper.GetString(msg, "content") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(content))
+                    {
+                        return content.Replace('\r', ' ').Replace('\n', ' ');
+                    }
+                }
+                string text = (StandaloneJsonHelper.GetString(firstChoice, "text") ?? "").Trim();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    return text.Replace('\r', ' ').Replace('\n', ' ');
+                }
+            }
+        }
+        catch
+        {
+            // Ignore non-JSON preview
+        }
+        return "";
+    }
+
+    private static string ExtractApiErrorPreview(string respText)
+    {
+        if (string.IsNullOrWhiteSpace(respText))
+        {
+            return "";
+        }
+        try
+        {
+            if (JsonNode.Parse(respText) is JsonObject obj)
+            {
+                if (obj["error"] is JsonObject errObj)
+                {
+                    string msg = (StandaloneJsonHelper.GetString(errObj, "message") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(msg))
+                    {
+                        return msg;
+                    }
+                }
+                string topMsg = (StandaloneJsonHelper.GetString(obj, "message") ?? StandaloneJsonHelper.GetString(obj, "detail") ?? "").Trim();
+                if (!string.IsNullOrEmpty(topMsg))
+                {
+                    return topMsg;
+                }
+            }
+        }
+        catch
+        {
+            // Fallback to plain snippet
+        }
+        return respText.Replace('\r', ' ').Replace('\n', ' ').Trim();
     }
 
     // =========================================================================
