@@ -41,9 +41,12 @@ public sealed class CatalogModEntry
     public string? WorkshopId { get; set; }
     public string? RuleId { get; set; }
     public string? BepInExGuid { get; set; }
+    public string NativeModId { get; set; } = "";
     public string Name { get; set; } = "";
     public string ModType { get; set; } = "";
     public string CategoryLabel { get; set; } = "功能扩展";
+    public List<string> UgcSubtypes { get; set; } = new();
+    public bool AffectsSave { get; set; }
     public string Version { get; set; } = "1.0.0";
     public string Author { get; set; } = "";
     public string Summary { get; set; } = "";
@@ -86,6 +89,47 @@ public sealed class CatalogModEntry
         ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase) ||
         ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase) ||
         ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsPureLiveToggleableUgc => IsNativeUgc && !AffectsSave;
+
+    public string PreciseTypeBadgeLabel
+    {
+        get
+        {
+            if (IsCodeMod)
+            {
+                return "功能扩展";
+            }
+            if (IsNativeUgc)
+            {
+                bool hasTable = UgcSubtypes.Any(s => string.Equals(s, "TablePatch", StringComparison.OrdinalIgnoreCase));
+                bool hasAvatar = UgcSubtypes.Any(s => string.Equals(s, "NpcAvatar", StringComparison.OrdinalIgnoreCase));
+                bool hasCine = UgcSubtypes.Any(s => string.Equals(s, "CineVideo", StringComparison.OrdinalIgnoreCase));
+                if (hasTable && !hasAvatar && !hasCine) return "配表修改";
+                if (hasCine && !hasAvatar && !hasTable) return "过场影像";
+                if (hasAvatar) return "角色外观";
+                if (hasTable) return "配表修改";
+                if (hasCine) return "过场影像";
+                return "角色外观";
+            }
+            return string.IsNullOrWhiteSpace(CategoryLabel) ? "功能扩展" : CategoryLabel;
+        }
+    }
+
+    public ulong TryGetWorkshopUlong()
+    {
+        if (!string.IsNullOrWhiteSpace(WorkshopId) && ulong.TryParse(WorkshopId.Trim(), out ulong w) && w > 0UL)
+        {
+            return w;
+        }
+        if (Id.StartsWith("workshop:", StringComparison.OrdinalIgnoreCase) &&
+            ulong.TryParse(Id.Substring("workshop:".Length).Trim(), out ulong idW) &&
+            idW > 0UL)
+        {
+            return idW;
+        }
+        return 0UL;
+    }
 }
 
 public sealed class UgcCandidateEntry

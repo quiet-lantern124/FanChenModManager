@@ -332,19 +332,18 @@ class TestV1CompleteFeatures(unittest.TestCase):
         self.assertTrue(dep1["success"])
         self.assertFalse(dep1["dirty_state"]["is_dirty"])
 
+        # v1.3.0: Native ModRegistry prefs replace legacy _fanchen_override & mod.json renaming!
         override_root = self.ws.appdata_dir / "Mods" / "_fanchen_override"
-        self.assertTrue((override_root / "mod.json").is_file())
-        ov_meta = json.loads((override_root / "mod.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(ov_meta["priority"], 9999)
-        slot_dir = override_root / "spaces" / "10005" / "npc_100000"
-        self.assertEqual((slot_dir / "b1.mp4").read_bytes(), b"MP4-SWIMSUIT-SUQINGZHAN")
-        self.assertTrue((slot_dir / "idle1.wav").is_file())
+        self.assertFalse(override_root.exists(), "v1.3.0 must NOT synthesize legacy _fanchen_override")
+        mf1 = json.loads((self.ws.manager_data_dir / "deploy_manifest.json").read_text(encoding="utf-8-sig"))
+        en1 = str(mf1.get("native_ugc_registry_prefs", {}).get("MOD_ENABLED_ENTRIES_V2_h2913630511", "")).splitlines()
+        self.assertTrue(any("spaces.10005.npc_100000#100000" in line for line in en1), en1)
 
         # Ensure _fanchen_override is NEVER listed as a user mod
         code, mods_res = _http_json(f"{base}/api/mods")
         self.assertFalse(any("_fanchen_override" in m["id"] for m in mods_res["mods"]))
 
-        # Now switch winner to 3807210374 (video-only, NO idle1.wav!) -> deploy MUST clean old idle1.wav!
+        # Switch winner to 3807210374 -> dirty_state toggles & native_registry_prefs updates cleanly without touching disk UGC!
         code, win2 = _http_json(
             f"{base}/api/ugc/winner",
             method="POST",
@@ -356,10 +355,9 @@ class TestV1CompleteFeatures(unittest.TestCase):
         code, dep2 = _http_json(f"{base}/api/deploy", method="POST", payload={"install_bepinex_if_missing": False})
         self.assertEqual(code, 200)
         self.assertFalse(dep2["dirty_state"]["is_dirty"])
-        self.assertEqual((slot_dir / "b1.mp4").read_bytes(), b"MP4-HD-SUQINGZHAN-VIDEO-ONLY")
-        self.assertFalse((slot_dir / "idle1.wav").exists(), "Stale idle1.wav from previous winner leaked into override slot!")
+        self.assertFalse(override_root.exists())
 
-        # Disable UGC mod 3806778927 -> dirty_state becomes True -> deploy renames mod.json -> mod.json.fanchen_disabled
+        # Disable UGC mod 3806778927 -> dirty_state becomes True -> deploy records native disabled_packages_v1 WITHOUT renaming mod.json!
         code, tog = _http_json(
             f"{base}/api/mods/toggle",
             method="POST",
@@ -373,8 +371,10 @@ class TestV1CompleteFeatures(unittest.TestCase):
         self.assertFalse(dep3["dirty_state"]["is_dirty"])
 
         u1_dir = self.ws.workshop_dir / "3806778927"
-        self.assertFalse((u1_dir / "mod.json").exists())
-        self.assertTrue((u1_dir / "mod.json.fanchen_disabled").is_file())
+        self.assertTrue((u1_dir / "mod.json").is_file(), "v1.3.0 must NEVER rename Workshop mod.json")
+        self.assertFalse((u1_dir / "mod.json.fanchen_disabled").exists())
+        mf3 = json.loads((self.ws.manager_data_dir / "deploy_manifest.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("3806778927", mf3.get("disabled_ugc_mods", {}))
 
         # Disabled UGC mod MUST still appear in /api/mods with enabled=False, cover_url, and Chinese summary!
         code, mods_after_disable = _http_json(f"{base}/api/mods")
@@ -384,7 +384,7 @@ class TestV1CompleteFeatures(unittest.TestCase):
         self.assertEqual(u1_info["name"], "泳装系列")
         self.assertTrue(u1_info["cover_url"])
 
-        # rescue_to_vanilla MUST restore mod.json and remove _fanchen_override!
+        # rescue_to_vanilla MUST keep mod.json intact and clear native_registry_prefs / disabled_ugc_mods!
         code, resc = _http_json(f"{base}/api/rescue/vanilla", method="POST", payload={})
         self.assertEqual(code, 200)
         self.assertTrue(resc["success"])

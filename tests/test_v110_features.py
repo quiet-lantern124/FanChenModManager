@@ -837,7 +837,7 @@ File.WriteAllBytes(Path.Combine(workshopDir, "3837637669", "Payload", "YanLing",
 string bwZipPath = Directory.GetFiles(Path.Combine(workshopDir, "3821078180"), "*.zip").First();
 File.SetLastWriteTimeUtc(bwZipPath, DateTime.UtcNow.AddSeconds(30));
 
-//    c) Winning native_ugc 3800000001 updates npc_100000 cover.png -> MUST refresh _fanchen_override!
+//    c) Winning native_ugc 3800000001 updates npc_100000 cover.png -> v1.3.0 updates ugc_source_fingerprints & keeps _fanchen_override absent!
 byte[] updatedPortrait = System.Text.Encoding.UTF8.GetBytes("PNG-UPDATED-SUQINGZHAN-PORTRAIT-V2");
 File.WriteAllBytes(Path.Combine(workshopDir, "3800000001", "spaces", "10005", "npc_100000", "cover.png"), updatedPortrait);
 
@@ -854,9 +854,10 @@ Assert(File.Exists(Path.Combine(gameDir, "BepInEx", "plugins", "BuWenFanChen", "
 Assert(File.Exists(Path.Combine(gameDir, "BepInEx", "plugins", "GhostMod", "GhostMod.dll")),
     "Missing Workshop mod record deleted GhostMod.dll!");
 
-string overrideCover = Path.Combine(appDataDir, "Mods", "_fanchen_override", "spaces", "10005", "npc_100000", "cover.png");
-Assert(File.Exists(overrideCover) && File.ReadAllBytes(overrideCover).SequenceEqual(updatedPortrait),
-    "Preloader failed to refresh _fanchen_override for updated winning native_ugc pack!");
+Assert(!Directory.Exists(Path.Combine(appDataDir, "Mods", "_fanchen_override")),
+    "v1.3.0 Preloader must NOT create legacy _fanchen_override directory!");
+var mf2 = JsonNode.Parse(File.ReadAllText(Path.Combine(dataDir, "deploy_manifest.json")))!.AsObject();
+Assert(mf2["native_registry_prefs"] != null, "Expected native_registry_prefs synced in deploy_manifest.json");
 
 Console.WriteLine("CS_FINGERPRINT_AND_HOTSYNC_ALL_OK");
 """
@@ -1140,38 +1141,38 @@ Console.WriteLine("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK");
             self.assertIn("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK", proc_cs.stdout)
 
     # ------------------------------------------------------------------
-    # 9. v1.2.1 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
+    # 9. v1.3.0 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
     # ------------------------------------------------------------------
     def test_09_v110_workshop_bbcode_no_inline_code_and_version_changenote(self) -> None:
         root_self = PROJECT_ROOT / "fanchen_manager_self.json"
         self.assertTrue(root_self.is_file(), "Root fanchen_manager_self.json missing")
-        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.2.1")
+        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.3.0")
 
         ws_self = WORKSHOP_CONTENT_DIR / "fanchen_manager_self.json"
         self.assertTrue(ws_self.is_file())
-        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.2.1")
+        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.3.0")
 
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
         self.assertTrue(PLUGIN_ONLY_ZIP.is_file(), f"Missing {PLUGIN_ONLY_ZIP}")
         with zipfile.ZipFile(FULL_RELEASE_ZIP, "r") as zf:
             self_bytes = zf.read("FanChenModManager/fanchen_manager_self.json")
-            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.2.1")
+            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.3.0")
 
         bbcode = WORKSHOP_BBCODE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("[code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain inline [code] tags")
         self.assertNotIn("[/code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain [/code] tags")
         self.assertNotIn('"', bbcode)
-        self.assertIn("v1.2.1", bbcode)
+        self.assertIn("v1.3.0", bbcode)
 
         changenote = DIST_DIR / "workshop_changenote.txt"
         self.assertTrue(changenote.is_file(), "Missing dist/workshop_changenote.txt")
         cn_txt = changenote.read_text(encoding="utf-8")
-        self.assertIn("v1.2.1", cn_txt)
-        self.assertIn("gemini", cn_txt.lower())
+        self.assertIn("v1.3.0", cn_txt)
         self.assertNotIn('"', cn_txt)
         self.assertNotIn("[code]", cn_txt.lower())
 
         changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.3.0]", changelog)
         self.assertIn("## [1.2.1]", changelog)
         self.assertIn("## [1.2.0]", changelog)
         self.assertIn("## [1.1.1]", changelog)

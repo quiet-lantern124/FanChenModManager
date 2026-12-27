@@ -11,12 +11,13 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from .models import DeployResult, ModInfo, ProfileInfo
 from .paths import (
@@ -54,7 +55,14 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.2.1"
+_DEFAULT_SELF_RELEASE_VERSION = "1.3.0"
+
+# Verified 《不问凡尘》 (WorldApart) Unity PlayerPrefs Registry Sync constants (Windows HKCU REG_BINARY)
+NATIVE_REGISTRY_SUBKEY = r"Software\Nuverse\WorldApart"
+NATIVE_PREF_ENABLED_ENTRIES_KEY = "MOD_ENABLED_ENTRIES_V2_h2913630511"
+NATIVE_PREF_MOD_ORDER_KEY = "MOD_ORDER_V1_h2735767082"
+NATIVE_PREF_DISABLED_PACKAGES_KEY = "MOD_DISABLED_PACKAGES_V1_h2297876066"
+_NPC_DIGITS_RE = re.compile(r"npc_(\d+)", re.IGNORECASE)
 
 _BASELINE_ROOT_FILES = {
     "winhttp.dll",
@@ -109,7 +117,26 @@ _IGNORED_DIRECT_TOP_DIRS = frozenset(
         ".git",
         ".github",
         "docs",
+        "doc",
         "licenses",
+        "05-源码",
+        "03-工具",
+        "04-文档",
+        "tools",
+    }
+)
+
+_PURE_BASELINE_ZIP_PATTERNS = (
+    "bepinex-runtime*.zip",
+    "bepinex_runtime*.zip",
+    "unity-libs*.zip",
+    "unity_libs*.zip",
+)
+
+_ASSET_TEMPLATE_DIR_NAMES = frozenset(
+    {
+        "02-素材模板",
+        "素材模板",
     }
 )
 
@@ -184,21 +211,42 @@ def _is_ignored_mod_file(rel_posix: str) -> bool:
     return False
 
 
+def _is_pure_baseline_zip_relpath(rel_posix: str) -> bool:
+    fname = Path(rel_posix).name.lower()
+    return any(fnmatch.fnmatch(fname, pat) for pat in _PURE_BASELINE_ZIP_PATTERNS)
+
+
+def _has_bak_segment(rel_posix: str) -> bool:
+    for seg in rel_posix.replace("\\", "/").split("/"):
+        if ".bak" in seg.lower():
+            return True
+    return False
+
+
 def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
     """Tidy filter applied ONLY to top-level root/dev entries outside BepInEx/ for bepinex_direct mods."""
     norm = rel_posix.replace("\\", "/").lstrip("/").lower()
     if not norm or norm.startswith("bepinex/"):
         return False
+    if _has_bak_segment(norm):
+        return True
+    if _is_pure_baseline_zip_relpath(norm):
+        return True
+    fname = norm.rsplit("/", 1)[-1]
+    if any(fname.endswith(ext) for ext in _IGNORED_DIRECT_ROOT_EXTENSIONS):
+        return True
     if "/" not in norm:
         if norm in _IGNORED_INSTALLER_ROOT_FILES:
-            return True
-        if any(norm.endswith(ext) for ext in _IGNORED_DIRECT_ROOT_EXTENSIONS):
             return True
         if any(norm.startswith(pref) for pref in _IGNORED_DIRECT_ROOT_PREFIXES):
             return True
         return False
     top_dir = norm.split("/", 1)[0]
-    return top_dir in _IGNORED_DIRECT_TOP_DIRS
+    if top_dir in _IGNORED_DIRECT_TOP_DIRS:
+        return True
+    if "源码" in top_dir or "工具" in top_dir or "文档" in top_dir:
+        return True
+    return False
 
 
 def compute_mod_source_fingerprint(mod: ModInfo) -> str:
@@ -796,6 +844,310 @@ def _compute_desired_ugc_override_slots(
     return priority_order, clean_overrides, winning_slots
 
 
+def _resolve_native_mod_id(mod: ModInfo) -> str:
+    """Resolve official mod.json modId for native Unity PlayerPrefs registry sync."""
+    mid = str(getattr(mod, "native_mod_id", "") or "").strip()
+    if mid:
+        return mid
+    if mod.source_path:
+        src = Path(mod.source_path)
+        for cand_name in ("mod.json", "mod.json.fanchen_disabled", "mod.json.disabled"):
+            cand = src / cand_name
+            if cand.is_file():
+                try:
+                    loaded = json.loads(cand.read_text(encoding="utf-8-sig"))
+                    if isinstance(loaded, dict):
+                        val = str(loaded.get("modId") or "").strip()
+                        if val:
+                            return val
+                except (OSError, json.JSONDecodeError):
+                    pass
+    return ""
+
+
+def _parse_target_npc_info(target_key: str) -> tuple[str, bool]:
+    """Return (npc_id_digits, is_canonical_npc_folder) for a target_key like 'spaces/10005/npc_100000_02'."""
+    norm_key = str(target_key or "").replace("\\", "/").strip("/")
+    if not norm_key:
+        return "", False
+    parts = [p for p in norm_key.split("/") if p]
+    if not parts:
+        return "", False
+    npc_folder = parts[-1]
+    m_npc = _NPC_DIGITS_RE.search(npc_folder)
+    if not m_npc:
+        return "", False
+    npc_id = m_npc.group(1)
+    is_canonical = npc_folder.lower() == f"npc_{npc_id.lower()}"
+    return npc_id, is_canonical
+
+
+def _format_native_enabled_entry(native_mod_id: str, target_key: str) -> Optional[str]:
+    """Convert (modId, 'spaces/10005/npc_100000') -> '<modId>:spaces.10005.npc_100000#100000'."""
+    clean_mid = str(native_mod_id or "").strip()
+    norm_key = str(target_key or "").replace("\\", "/").strip("/")
+    if not clean_mid or not norm_key:
+        return None
+    parts = [p for p in norm_key.split("/") if p]
+    if not parts:
+        return None
+    npc_id, _ = _parse_target_npc_info(norm_key)
+    if not npc_id:
+        return None
+    unit_id = ".".join(parts)
+    return f"{clean_mid}:{unit_id}#{npc_id}"
+
+
+def build_native_mod_registry_prefs(
+    mods: list[ModInfo],
+    state: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Pure builder for the 3 verified WorldApart Unity PlayerPrefs registry values.
+
+    Produces exact strings (UTF-8 + NUL when written as REG_BINARY):
+    - MOD_ENABLED_ENTRIES_V2_h2913630511: `<modId>:<unitId>#<npcId>` (strictly deduplicated by npcId:
+      at most 1 active entry per npcId, preferring explicit ugc_winners then highest priority mod,
+      and canonical `npc_<id>` slot over `_02`/`_2` variants within that mod)
+    - MOD_ORDER_V1_h2735767082: `<modId>` per UGC package in priority order
+    - MOD_DISABLED_PACKAGES_V1_h2297876066: `<modId>` per disabled UGC package
+    """
+    resolved_state = state if isinstance(state, dict) else {}
+    enabled_map = (
+        resolved_state.get("enabled_mods", {})
+        if isinstance(resolved_state.get("enabled_mods"), dict)
+        else {}
+    )
+    saved_priority = [str(x) for x in resolved_state.get("ugc_priority", []) if str(x).strip()]
+    raw_overrides = resolved_state.get("ugc_winners") or resolved_state.get("per_npc_overrides") or {}
+    saved_overrides: dict[str, str] = (
+        {str(k).replace("\\", "/").strip("/"): str(v) for k, v in raw_overrides.items() if v}
+        if isinstance(raw_overrides, dict)
+        else {}
+    )
+
+    ugc_mods = [m for m in mods if m.mod_type == "native_ugc"]
+    ugc_by_id = {m.id: m for m in ugc_mods}
+
+    priority_order: list[str] = []
+    for mid in saved_priority:
+        if mid in ugc_by_id and mid not in priority_order:
+            priority_order.append(mid)
+    for m in ugc_mods:
+        if m.id not in priority_order:
+            priority_order.append(m.id)
+
+    rank_map = {mid: idx for idx, mid in enumerate(priority_order)}
+    ordered_ugc = sorted(ugc_mods, key=lambda m: rank_map.get(m.id, 999999))
+
+    desired_enabled: dict[str, bool] = {
+        m.id: bool(enabled_map.get(m.id, m.enabled))
+        for m in ordered_ugc
+    }
+    native_ids: dict[str, str] = {m.id: _resolve_native_mod_id(m) for m in ordered_ugc}
+
+    mod_order_list: list[str] = []
+    disabled_packages_list: list[str] = []
+    for m in ordered_ugc:
+        nid = native_ids.get(m.id, "")
+        if not nid:
+            continue
+        if nid not in mod_order_list:
+            mod_order_list.append(nid)
+        if (not desired_enabled[m.id]) and nid not in disabled_packages_list:
+            disabled_packages_list.append(nid)
+
+    enabled_ugc = [m for m in ordered_ugc if desired_enabled[m.id]]
+    enabled_ids = {m.id for m in enabled_ugc}
+
+    slot_candidates: dict[str, list[ModInfo]] = {}
+    mod_npc_slots: dict[tuple[str, str], list[tuple[bool, str]]] = {}
+    for mod in enabled_ugc:
+        for target in mod.ugc_targets:
+            norm_key = str(target).replace("\\", "/").strip("/")
+            if norm_key:
+                slot_candidates.setdefault(norm_key, []).append(mod)
+                npc_id, is_canonical = _parse_target_npc_info(norm_key)
+                if npc_id:
+                    mod_npc_slots.setdefault((mod.id, npc_id), []).append((is_canonical, norm_key))
+
+    effective_winners: dict[str, str] = {}
+    overlap_winning_slots: dict[str, str] = {}
+    clean_manual_overrides: dict[str, str] = {}
+    # Group resolved slot winners by npcId so MOD_ENABLED_ENTRIES_V2 emits at most 1 entry per npcId
+    npc_winner_candidates: dict[str, list[tuple[bool, bool, int, str, str]]] = {}
+
+    for target_key, cands in sorted(slot_candidates.items()):
+        cand_ids = {m.id for m in cands}
+        manual_id = saved_overrides.get(target_key)
+        is_manual = bool(manual_id and manual_id in enabled_ids and manual_id in cand_ids)
+        if is_manual and manual_id is not None:
+            winner_id = manual_id
+            clean_manual_overrides[target_key] = manual_id
+        else:
+            winner_id = cands[0].id
+
+        effective_winners[target_key] = winner_id
+        if len(cands) >= 2:
+            overlap_winning_slots[target_key] = winner_id
+
+        winner_nid = native_ids.get(winner_id, "")
+        npc_id, is_canonical = _parse_target_npc_info(target_key)
+        if winner_nid and npc_id:
+            npc_winner_candidates.setdefault(npc_id, []).append(
+                (is_manual, is_canonical, rank_map.get(winner_id, 999999), winner_id, target_key)
+            )
+
+    chosen_entries: list[tuple[str, str]] = []
+    for npc_id, items in npc_winner_candidates.items():
+        manual_items = [it for it in items if it[0]]
+        if manual_items:
+            # Prefer explicit ugc_winners; break ties by canonical npc_<id> then mod priority rank
+            manual_items.sort(key=lambda it: (0 if it[1] else 1, it[2], it[4]))
+            chosen_mod_id = manual_items[0][3]
+        else:
+            # Prefer highest-priority enabled mod; break ties by canonical npc_<id>
+            items.sort(key=lambda it: (it[2], 0 if it[1] else 1, it[4]))
+            chosen_mod_id = items[0][3]
+
+        # Within the chosen mod's variant slots for this npcId, prefer canonical npc_<id> (no _02/_2 suffix)
+        variant_slots = mod_npc_slots.get((chosen_mod_id, npc_id), [])
+        if variant_slots:
+            variant_slots_sorted = sorted(
+                set(variant_slots),
+                key=lambda pair: (0 if pair[0] else 1, len(pair[1]), pair[1]),
+            )
+            chosen_target_key = variant_slots_sorted[0][1]
+        else:
+            chosen_target_key = (manual_items[0] if manual_items else items[0])[4]
+
+        chosen_nid = native_ids.get(chosen_mod_id, "")
+        formatted = _format_native_enabled_entry(chosen_nid, chosen_target_key)
+        if formatted:
+            chosen_entries.append((chosen_target_key, formatted))
+
+    chosen_entries.sort(key=lambda pair: (pair[0], pair[1]))
+    enabled_entries_list = list(dict.fromkeys(entry for _, entry in chosen_entries))
+
+    values = {
+        NATIVE_PREF_ENABLED_ENTRIES_KEY: "\n".join(enabled_entries_list),
+        NATIVE_PREF_MOD_ORDER_KEY: "\n".join(mod_order_list),
+        NATIVE_PREF_DISABLED_PACKAGES_KEY: "\n".join(disabled_packages_list),
+    }
+
+    return {
+        "subkey": NATIVE_REGISTRY_SUBKEY,
+        "values": values,
+        "enabled_entries": enabled_entries_list,
+        "mod_order": mod_order_list,
+        "disabled_packages": disabled_packages_list,
+        "winning_slots": effective_winners,
+        "overlap_winning_slots": overlap_winning_slots,
+        "priority_order": priority_order,
+        "per_npc_overrides": clean_manual_overrides,
+    }
+
+
+def _is_temp_test_workspace(paths: Optional[AppPaths]) -> bool:
+    """Return True if any path in AppPaths lies inside the OS temp directory (test isolation guard)."""
+    if paths is None:
+        return False
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        return False
+    for cand in (paths.appdata_dir, paths.game_dir, paths.manager_data_dir):
+        if cand is None:
+            continue
+        try:
+            Path(cand).resolve().relative_to(tmp_root)
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def sync_native_mod_registry_prefs(
+    prefs: dict[str, Any],
+    paths: Optional[AppPaths] = None,
+    *,
+    write_registry: Optional[bool] = None,
+    registry_writer: Optional[Callable[[str, dict[str, bytes]], None]] = None,
+) -> dict[str, Any]:
+    """Write the 3 Unity PlayerPrefs REG_BINARY values to HKCU\\Software\\Nuverse\\WorldApart.
+
+    Safety guards:
+    - Never writes to real HKCU when `write_registry=False`, when `FANCHEN_DISABLE_REGISTRY_WRITE=1`,
+      or when `paths` points inside the OS temp directory (prevents tests from polluting host HKCU).
+    - Accepts an injectable `registry_writer(subkey, binary_map)` callback for deterministic unit testing.
+    """
+    subkey = str(prefs.get("subkey") or NATIVE_REGISTRY_SUBKEY)
+    raw_values = prefs.get("values") if isinstance(prefs.get("values"), dict) else {}
+    binary_map: dict[str, bytes] = {
+        str(k): str(v or "").encode("utf-8") + b"\x00"
+        for k, v in raw_values.items()
+    }
+
+    if registry_writer is not None:
+        registry_writer(subkey, binary_map)
+        return {
+            "ok": True,
+            "written": True,
+            "skipped_reason": None,
+            "subkey": subkey,
+            "keys_written": list(binary_map.keys()),
+        }
+
+    if write_registry is False:
+        return {
+            "ok": True,
+            "written": False,
+            "skipped_reason": "disabled_by_caller",
+            "subkey": subkey,
+            "keys_written": [],
+        }
+
+    if os.environ.get("FANCHEN_DISABLE_REGISTRY_WRITE", "").strip().lower() in ("1", "true", "yes"):
+        return {
+            "ok": True,
+            "written": False,
+            "skipped_reason": "disabled_by_env",
+            "subkey": subkey,
+            "keys_written": [],
+        }
+
+    if write_registry is None and _is_temp_test_workspace(paths):
+        return {
+            "ok": True,
+            "written": False,
+            "skipped_reason": "temp_workspace_guard",
+            "subkey": subkey,
+            "keys_written": [],
+        }
+
+    if sys.platform != "win32":
+        return {
+            "ok": True,
+            "written": False,
+            "skipped_reason": "non_windows",
+            "subkey": subkey,
+            "keys_written": [],
+        }
+
+    import winreg
+
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as hkey:
+        for val_name, raw_bytes in binary_map.items():
+            winreg.SetValueEx(hkey, val_name, 0, winreg.REG_BINARY, raw_bytes)
+
+    return {
+        "ok": True,
+        "written": True,
+        "skipped_reason": None,
+        "subkey": subkey,
+        "keys_written": list(binary_map.keys()),
+    }
+
+
 def compute_dirty_state(
     paths: AppPaths,
     mods: list[ModInfo],
@@ -822,29 +1174,28 @@ def compute_dirty_state(
             action_word = "启用" if want_enabled else "停用"
             reasons.append(f"待{action_word}「{mod.name}」")
 
-    # Check UGC priority / per-character winner overrides vs last synthesized _fanchen_override
+    # Check UGC priority / per-character winner overrides vs last synced native PlayerPrefs
     has_ugc_prefs = bool(
         resolved_state.get("ugc_configured")
         or resolved_state.get("ugc_priority")
         or resolved_state.get("ugc_winners")
     )
     applied_ugc = manifest.get("ugc_override_state")
-    if has_ugc_prefs or isinstance(applied_ugc, dict):
-        prio, manual_ov, winning_slots = _compute_desired_ugc_override_slots(mods, resolved_state)
+    applied_registry = manifest.get("native_ugc_registry_prefs")
+    if has_ugc_prefs or isinstance(applied_ugc, dict) or isinstance(applied_registry, dict):
+        desired_prefs = build_native_mod_registry_prefs(mods, resolved_state)
+        prio = desired_prefs["priority_order"]
+        manual_ov = desired_prefs["per_npc_overrides"]
+        winning_slots = desired_prefs["overlap_winning_slots"]
         applied_slots = (applied_ugc or {}).get("winning_slots", {}) if isinstance(applied_ugc, dict) else {}
         applied_prio = (applied_ugc or {}).get("priority_order", []) if isinstance(applied_ugc, dict) else []
         applied_manual = (applied_ugc or {}).get("per_npc_overrides", {}) if isinstance(applied_ugc, dict) else {}
 
-        override_dir_exists = bool(
-            paths.appdata_dir is not None
-            and (paths.appdata_dir / "Mods" / "_fanchen_override" / "mod.json").is_file()
-        )
-        needs_override_dir = len(winning_slots) > 0
-
+        registry_differs = isinstance(applied_registry, dict) and desired_prefs["values"] != applied_registry
         if (
             winning_slots != applied_slots
             or (has_ugc_prefs and (prio != applied_prio or manual_ov != applied_manual))
-            or (needs_override_dir and applied_ugc is not None and not override_dir_exists)
+            or registry_differs
         ):
             reasons.append("已调整角色外观生效顺序或立绘选择")
 
@@ -1434,11 +1785,28 @@ def rescue_to_vanilla(paths: AppPaths) -> dict[str, Any]:
 
     manifest["disabled_ugc_mods"] = {}
     manifest["ugc_override_state"] = None
+    manifest["native_ugc_registry_prefs"] = None
     save_manifest(paths, manifest)
+
+    # Reset the 3 native PlayerPrefs registry values cleanly (respects temp workspace guard)
+    try:
+        sync_native_mod_registry_prefs(
+            {
+                "subkey": NATIVE_REGISTRY_SUBKEY,
+                "values": {
+                    NATIVE_PREF_ENABLED_ENTRIES_KEY: "",
+                    NATIVE_PREF_MOD_ORDER_KEY: "",
+                    NATIVE_PREF_DISABLED_PACKAGES_KEY: "",
+                },
+            },
+            paths=paths,
+        )
+    except OSError:
+        pass
 
     return {
         "success": True,
-        "message": "已恢复原版启动环境（已停用扩展注入并移除合成外观覆盖层；玩家存档与参数配置完好保留）。",
+        "message": "已恢复原版启动环境（已停用扩展注入、清理历史覆盖层并重置原版模组配置；玩家存档与参数配置完好保留）。",
         "doorstop_disabled": doorstop_disabled,
         "winhttp_backed_up": winhttp_backed_up,
         "ugc_override_removed": override_removed,
@@ -1450,6 +1818,118 @@ def rescue_to_vanilla(paths: AppPaths) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Mod Deployment Engine (Code Mods + Companion Extraction + Real Native UGC)
 # ---------------------------------------------------------------------------
+
+def _deploy_subdir_direct_plugins(
+    source_root: Path,
+    game_dir: Path,
+    mod: ModInfo,
+    rules: dict[str, Any],
+    result: DeployResult,
+) -> tuple[list[str], list[str]]:
+    """Deploy a subdirectory-organized bepinex_direct package (e.g. 3848562250 with 01-插件/*.dll + 02-素材模板/).
+
+    - Deploys plugin .dlls into BepInEx/plugins/<dll_stem>/<dll_name> (shared contracts -> BepInEx/plugins/<name>).
+    - Strictly skips 05-源码/, 03-工具/, BepInEx-runtime.zip, unity-libs-*.zip, *.bak*, *.ps1, *.bat.
+    - If sibling 02-素材模板/ exists and <game_dir>/<primary_stem>/ does NOT exist yet, copies template once
+      without ever overwriting an existing player directory.
+    """
+    deployed_files: list[str] = []
+    deployed_contracts: list[str] = []
+
+    # Count pure-baseline zips at root as stripped baseline files
+    try:
+        for child in source_root.iterdir():
+            if child.is_file() and _is_pure_baseline_zip_relpath(child.name):
+                result.stripped_bepinex_files += 1
+    except OSError:
+        pass
+
+    rel_dll_entries = [d.replace("\\", "/").lstrip("/") for d in mod.dll_files if "/" in d.replace("\\", "/")]
+    plugin_subdir_names: list[str] = []
+    for rel_d in rel_dll_entries:
+        top = rel_d.split("/", 1)[0]
+        if top and top not in plugin_subdir_names:
+            plugin_subdir_names.append(top)
+
+    primary_stem = (
+        mod.plugin_dirs[0]
+        if mod.plugin_dirs
+        else (Path(rel_dll_entries[0]).stem if rel_dll_entries else source_root.name)
+    )
+
+    for psub_name in plugin_subdir_names:
+        psub_dir = source_root / psub_name
+        if not psub_dir.is_dir():
+            continue
+        for item in sorted(psub_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not item.is_file():
+                continue
+            fname = item.name
+            rel_src = item.relative_to(source_root).as_posix()
+            if _is_baseline_relpath(rel_src):
+                result.stripped_bepinex_files += 1
+                continue
+            if _has_bak_segment(rel_src) or _is_ignored_direct_root_relpath(rel_src):
+                continue
+
+            fl = fname.lower()
+            if fl.endswith(".dll") and fl != "winhttp.dll":
+                if is_shared_contract(fname, rules):
+                    dest_rel = f"BepInEx/plugins/{fname}"
+                    deployed_contracts.append(fname)
+                else:
+                    dll_stem = Path(fname).stem
+                    dest_rel = f"BepInEx/plugins/{dll_stem}/{fname}"
+            elif fl.endswith(".cfg") and fl != "bepinex.cfg":
+                dest_rel = f"BepInEx/config/{fname}"
+            else:
+                dest_rel = f"BepInEx/plugins/{primary_stem}/{fname}"
+
+            dest = game_dir / Path(dest_rel)
+            if _is_preserved_user_config(dest_rel) and dest.exists():
+                result.preserved_configs.append(dest_rel)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest)
+            deployed_files.append(dest_rel)
+            if dest.name.lower().endswith(".dll"):
+                for stale_ext in (".disabled", ".off"):
+                    twin = dest.with_name(dest.name + stale_ext)
+                    if twin.is_file():
+                        twin.unlink(missing_ok=True)
+
+    # First-time non-overwriting initialization of 02-素材模板/ -> <game_dir>/<primary_stem>/
+    template_src: Optional[Path] = None
+    try:
+        for child in sorted(source_root.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir() and (
+                child.name.lower() in _ASSET_TEMPLATE_DIR_NAMES or "素材模板" in child.name
+            ):
+                template_src = child
+                break
+    except OSError:
+        template_src = None
+
+    if template_src is not None and primary_stem:
+        template_dest = game_dir / primary_stem
+        if not template_dest.exists():
+            for dirpath, _dirnames, filenames in os.walk(template_src):
+                for fname in filenames:
+                    src_f = Path(dirpath) / fname
+                    rel_t = src_f.relative_to(template_src).as_posix()
+                    if _has_bak_segment(rel_t):
+                        continue
+                    fl = fname.lower()
+                    if any(fl.endswith(ext) for ext in (".ps1", ".bat", ".cmd")):
+                        continue
+                    dst_f = template_dest / Path(rel_t)
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+        else:
+            result.preserved_configs.append(f"{primary_stem}/")
+
+    return deployed_files, sorted(set(deployed_contracts))
+
 
 def _deploy_from_dir(
     source_root: Path,
@@ -1464,6 +1944,11 @@ def _deploy_from_dir(
     is_direct_mod = mod.mod_type == "bepinex_direct"
     has_root_bepinex = _find_child_ci(source_root, "BepInEx") is not None
     loose_direct_mode = is_direct_mod and not has_root_bepinex
+
+    # Subdirectory-organized direct plugin layout (e.g. 01-插件/*.dll + 02-素材模板/)
+    if loose_direct_mode and any("/" in d.replace("\\", "/") for d in mod.dll_files):
+        return _deploy_subdir_direct_plugins(source_root, game_dir, mod, rules, result)
+
     loose_subdir = ""
     if loose_direct_mode:
         if mod.plugin_dirs:
@@ -1486,6 +1971,9 @@ def _deploy_from_dir(
                 continue
 
             if is_direct_mod and not rel.lower().startswith("bepinex/"):
+                if _is_pure_baseline_zip_relpath(rel):
+                    result.stripped_bepinex_files += 1
+                    continue
                 if _is_ignored_direct_root_relpath(rel):
                     continue
                 if loose_direct_mode:
@@ -1902,95 +2390,59 @@ def _deploy_native_ugc_and_overrides(
     manifest: dict[str, Any],
     result: DeployResult,
 ) -> None:
-    """Apply real disk enable/disable for native_ugc mods and synthesize AppData/Mods/_fanchen_override."""
-    enabled_map = state.get("enabled_mods", {}) if isinstance(state, dict) else {}
-    disabled_ugc_records: dict[str, Any] = dict(manifest.get("disabled_ugc_mods") or {})
+    """v1.3.0 native Unity PlayerPrefs registry sync for UGC mods.
 
-    active_ugc_mods: list[ModInfo] = []
+    - Self-heal restores any legacy `mod.json.fanchen_disabled` / `spaces.fanchen_disabled` on disk
+      (NEVER renames Workshop mod.json again).
+    - Removes legacy `AppData/.../Mods/_fanchen_override` and `__FanChenMergedOverride` directories.
+    - Syncs exact 3 verified Unity PlayerPrefs REG_BINARY keys to HKCU\\Software\\Nuverse\\WorldApart.
+    """
+    enabled_map = state.get("enabled_mods", {}) if isinstance(state, dict) else {}
+    prev_disabled = manifest.get("disabled_ugc_mods") if isinstance(manifest.get("disabled_ugc_mods"), dict) else {}
+    disabled_ugc_records: dict[str, Any] = {}
+
     for mod in ugc_mods:
         want_enabled = bool(enabled_map.get(mod.id, mod.enabled))
         mod_dir = Path(mod.source_path) if mod.source_path else None
 
+        # Always self-heal any legacy v1.0-v1.2 .fanchen_disabled files on disk
+        if mod_dir is not None and mod_dir.is_dir():
+            _enable_ugc_pack_on_disk(mod_dir)
+        mod.is_ugc_disabled_on_disk = False
+
         if want_enabled:
-            if mod_dir is not None and mod_dir.is_dir():
-                _enable_ugc_pack_on_disk(mod_dir)
-            disabled_ugc_records.pop(mod.id, None)
             mod.enabled = True
             mod.deployed = True
-            mod.is_ugc_disabled_on_disk = False
-            active_ugc_mods.append(mod)
         else:
-            was_active = not mod.is_ugc_disabled_on_disk
-            if mod_dir is not None and mod_dir.is_dir():
-                if _disable_ugc_pack_on_disk(mod_dir) or was_active:
-                    result.disabled_mods.append(mod.id)
-                disabled_ugc_records[mod.id] = {
-                    "source_path": str(mod_dir),
-                    "disabled_at": _now_iso(),
-                }
+            was_active = mod.deployed or (mod.id not in prev_disabled)
+            if was_active:
+                result.disabled_mods.append(mod.id)
+            disabled_ugc_records[mod.id] = {
+                "native_mod_id": _resolve_native_mod_id(mod),
+                "source_path": str(mod_dir) if mod_dir is not None else "",
+                "disabled_at": _now_iso(),
+            }
             mod.enabled = False
             mod.deployed = False
-            mod.is_ugc_disabled_on_disk = True
 
     manifest["disabled_ugc_mods"] = disabled_ugc_records
 
-    # Synthesize high-priority local override pack for multi-pack overlapping slots
-    prio_order, clean_manual, winning_slots = _compute_desired_ugc_override_slots(ugc_mods, state)
-    ugc_by_id = {m.id: m for m in active_ugc_mods}
+    # Always remove legacy synthetic override folders so in-game「化身」stays clean
+    _remove_managed_ugc_override_pack(paths)
 
-    if not winning_slots or paths.appdata_dir is None:
-        _remove_managed_ugc_override_pack(paths)
-        manifest["ugc_override_state"] = {
-            "priority_order": prio_order,
-            "per_npc_overrides": clean_manual,
-            "winning_slots": {},
-        }
-        return
+    prefs = build_native_mod_registry_prefs(ugc_mods, state)
+    try:
+        sync_native_mod_registry_prefs(prefs, paths=paths)
+    except OSError as exc:
+        result.warnings.append(f"同步游戏原版模组注册表偏好失败：{exc}")
 
-    override_root = paths.appdata_dir / "Mods" / "_fanchen_override"
-    override_spaces = override_root / "spaces"
-    override_root.mkdir(parents=True, exist_ok=True)
-
-    override_mod_json = {
-        "schemaVersion": 5,
-        "modId": "local.fanchen_override",
-        "title": "凡尘模组盒子·角色优选覆盖",
-        "author": "FanChenModManager",
-        "version": "1.0.0",
-        "priority": 9999,
-        "publishedFileId": 0,
-        "units": [],
-    }
-    _atomic_write_json(override_root / "mod.json", override_mod_json)
-
-    # Clear entire spaces/ tree before repopulating so stale npc.json or idle*.wav NEVER leak!
-    if override_spaces.is_dir():
-        shutil.rmtree(override_spaces)
-
-    synthesized_count = 0
-    for target_key, winner_id in sorted(winning_slots.items()):
-        winner_mod = ugc_by_id.get(winner_id)
-        if winner_mod is None or not winner_mod.source_path:
-            continue
-        src_slot = Path(winner_mod.source_path) / Path(target_key)
-        if not src_slot.is_dir():
-            continue
-        dst_slot = override_root / Path(target_key)
-        if dst_slot.exists():
-            shutil.rmtree(dst_slot)
-        dst_slot.mkdir(parents=True, exist_ok=True)
-
-        for dirpath, _dirnames, filenames in os.walk(src_slot):
-            rel_dir = Path(dirpath).relative_to(src_slot)
-            for fname in filenames:
-                _link_or_copy_file(Path(dirpath) / fname, dst_slot / rel_dir / fname)
-        synthesized_count += 1
-
-    result.ugc_override_slots = synthesized_count
+    result.ugc_override_slots = len(prefs["overlap_winning_slots"])
+    manifest["native_ugc_registry_prefs"] = prefs["values"]
     manifest["ugc_override_state"] = {
-        "priority_order": prio_order,
-        "per_npc_overrides": clean_manual,
-        "winning_slots": winning_slots,
+        "priority_order": prefs["priority_order"],
+        "per_npc_overrides": prefs["per_npc_overrides"],
+        "winning_slots": prefs["overlap_winning_slots"],
+        "effective_winners": prefs["winning_slots"],
     }
 
 
@@ -2143,6 +2595,11 @@ def deploy_mods(
                 result.errors.append(f"部署 {mod.name} 失败：{exc}")
                 continue
 
+            if mod.mod_type == "bepinex_zip" and not files_copied and not contracts_copied:
+                result.warnings.append(
+                    f"模组「{mod.name}」的压缩包在剥离运行底座后未发现可部署插件文件（共部署 0 个文件），请检查模组目录结构。"
+                )
+
             for contract in contracts_copied:
                 refs = contract_refs.setdefault(contract, [])
                 if mod.id not in refs:
@@ -2243,7 +2700,7 @@ def deploy_mods(
     if result.disabled_mods:
         parts.append(f"已停用 {len(result.disabled_mods)} 个模组")
     if result.ugc_override_slots:
-        parts.append(f"已合成 {result.ugc_override_slots} 个角色优选外观")
+        parts.append(f"已同步 {result.ugc_override_slots} 个重叠角色的原版生效配置")
     if result.stripped_bepinex_files:
         parts.append(f"已剥离 {result.stripped_bepinex_files} 个重复底座文件")
     if result.preserved_configs:

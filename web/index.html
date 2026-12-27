@@ -27,7 +27,7 @@
           </div>
           <div class="brand-heading">
             <h1 class="brand-title">凡尘模组盒子</h1>
-            <span class="brand-version" id="app-version">v1.2.1</span>
+            <span class="brand-version" id="app-version">v1.3.0</span>
           </div>
         </div>
 
@@ -414,7 +414,7 @@
                 <h3 class="section-heading">角色外观裁决</h3>
                 <span class="badge badge-teal" id="overlaps-count-badge">0 位角色</span>
               </div>
-              <span class="section-hint">排在上方优先级的整包默认优先；也可直接点选单角色生效立绘</span>
+              <span class="section-hint">直通官方「化身 / ModRegistry」偏好注册表；上方优先级整包默认优先，也可直接点选单角色生效立绘</span>
             </div>
 
             <!-- Pack Priority Reorder Strip -->
@@ -422,6 +422,9 @@
               <div class="card-header">
                 <h4 class="card-title">外观包优先级顺序</h4>
                 <span class="badge badge-neutral" id="ugc-pack-count-badge">0 个已启用外观包</span>
+              </div>
+              <div class="native-registry-note">
+                已直通官方「化身 / ModRegistry」偏好注册表原生生效，不再生成本地伪覆盖包，也不改写工坊原文件；应用变更时会自动清理历史遗留目录。
               </div>
               <div class="ugc-priority-list" id="ugc-priority-list">
                 <div class="empty-state-compact">当前未启用多个角色外观包</div>
@@ -518,6 +521,22 @@
                 <label for="ai-settings-apikey">API Key</label>
                 <input type="password" id="ai-settings-apikey" autocomplete="off" placeholder="留空则保持现有密钥不变" />
               </div>
+            </div>
+
+            <div class="ai-thinking-toggle-row" id="ai-thinking-toggle-box">
+              <label class="switch-row-label ai-thinking-label" for="ai-disable-thinking">
+                <span class="switch">
+                  <input type="checkbox" id="ai-disable-thinking" />
+                  <span class="switch-slider"></span>
+                </span>
+                <span class="ai-thinking-toggle-body">
+                  <span class="ai-thinking-toggle-title-row">
+                    <span class="switch-row-text">关闭深度思考（加速 NPC 回复）</span>
+                    <span class="badge badge-neutral" id="ai-thinking-provider-badge">DeepSeek / 通义千问 / 火山豆包</span>
+                  </span>
+                  <span class="ai-thinking-toggle-sub" id="ai-thinking-hint">适用于 DeepSeek、通义千问、火山豆包；保存后写入 ainpc_custom.json 并自动清理跨服务商残留字段。</span>
+                </span>
+              </label>
             </div>
 
             <div class="card-footer-row">
@@ -846,6 +865,8 @@
                   <select id="gw-preset">
                     <option value="https://generativelanguage.googleapis.com/v1beta/openai">Google Gemini</option>
                     <option value="https://api.deepseek.com/v1">DeepSeek</option>
+                    <option value="https://dashscope.aliyuncs.com/compatible-mode/v1">通义千问 (Qwen)</option>
+                    <option value="https://ark.cn-beijing.volces.com/api/v3">火山豆包 (Doubao)</option>
                     <option value="https://api.openai.com/v1">OpenAI</option>
                     <option value="custom">自定义</option>
                   </select>
@@ -903,6 +924,14 @@
                     <span>结构化输出</span>
                   </label>
                 </div>
+              </div>
+
+              <div class="setting-toggle-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="ainpc-disable-thinking" />
+                  <span class="checkbox-custom"></span>
+                  <span>关闭深度思考（加速 NPC 回复，适用于 DeepSeek / 通义千问 / 火山豆包）</span>
+                </label>
               </div>
 
               <div class="card-actions">

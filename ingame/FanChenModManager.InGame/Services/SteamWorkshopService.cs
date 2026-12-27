@@ -37,6 +37,9 @@ public sealed class SteamWorkshopService
     public const int PreflightChunkSize = 50;
 
     private const float DownloadPollIntervalSeconds = 0.15f;
+    private const float DownloadQueuePumpIntervalSeconds = 0.50f;
+    private const float PriorityDownloadGraceSeconds = 4.0f;
+    private const float PriorityDownloadStallTimeoutSeconds = 8.0f;
     private static readonly TimeSpan SsrCircuitCooldown = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan WebApiCircuitCooldown = TimeSpan.FromMinutes(2);
     private const int SsrFailureThreshold = 2;
@@ -269,6 +272,15 @@ public sealed class SteamWorkshopService
     private readonly HashSet<ulong> _activeDownloads = new();
     private readonly HashSet<ulong> _pendingSubscribeIds = new();
 
+    // Anti-preemption FIFO download scheduler & high-water progress cache
+    private readonly List<ulong> _downloadQueue = new();
+    private ulong _currentPriorityDownloadId;
+    private bool _currentPriorityDownloadAccepted;
+    private float _currentPriorityStartedAt = -100f;
+    private float _currentPriorityLastSeenActiveAt = -100f;
+    private float _lastDownloadQueuePumpTime = -100f;
+    private readonly Dictionary<ulong, (ulong Downloaded, ulong Total)> _lastKnownDownloadProgress = new();
+
     // Throttled batch subscribe queue (150ms spacing inside TickUpdate) & in-session unsubscribe tracking
     private readonly Queue<ulong> _batchSubscribeQueue = new();
     private readonly HashSet<ulong> _batchSubscribeQueuedSet = new();
@@ -328,6 +340,166 @@ public sealed class SteamWorkshopService
     public int PendingBatchSubscribeCount => _batchSubscribeQueue.Count;
 
     public IReadOnlyCollection<ulong> ActiveDownloadFileIds => _activeDownloads;
+
+    public IReadOnlyList<ulong> QueuedDownloadFileIds => _downloadQueue;
+
+    public ulong CurrentPriorityDownloadId => _currentPriorityDownloadId;
+
+    public bool IsQueuedOrDownloading(ulong publishedFileId)
+    {
+        if (publishedFileId == 0UL)
+        {
+            return false;
+        }
+        if (_activeDownloads.Contains(publishedFileId) ||
+            _downloadQueue.Contains(publishedFileId) ||
+            _currentPriorityDownloadId == publishedFileId ||
+            _pendingSubscribeIds.Contains(publishedFileId) ||
+            _batchSubscribeQueuedSet.Contains(publishedFileId))
+        {
+            return true;
+        }
+        WorkshopLiveItemStatus st = GetLiveItemStatus(publishedFileId);
+        return st.IsDownloading || st.State == WorkshopLiveStateKind.Pending;
+    }
+
+    /// <summary>
+    /// Returns all Workshop items currently downloading, FIFO download-queued, download-pending,
+    /// or queued in batch-subscribe. Actively downloading items appear first, followed by queued items in FIFO order.
+    /// Zero allocations / network cost when idle.
+    /// </summary>
+    public List<WorkshopActiveDownloadEntry> GetActiveDownloads()
+    {
+        var result = new List<WorkshopActiveDownloadEntry>();
+        var candidateIds = new HashSet<ulong>();
+
+        if (_currentPriorityDownloadId != 0UL) candidateIds.Add(_currentPriorityDownloadId);
+        foreach (ulong id in _activeDownloads) candidateIds.Add(id);
+        foreach (ulong id in _downloadQueue) candidateIds.Add(id);
+        foreach (ulong id in _pendingSubscribeIds) candidateIds.Add(id);
+        foreach (ulong id in _batchSubscribeQueuedSet) candidateIds.Add(id);
+
+        if (SteamNativeApi.IsSteamAvailable() &&
+            SteamNativeApi.TryGetSubscribedItems(out ulong[] subscribedIds, includeLocallyDisabled: false))
+        {
+            try
+            {
+                foreach (ulong sid in subscribedIds)
+                {
+                    if (sid == 0UL || candidateIds.Contains(sid))
+                    {
+                        continue;
+                    }
+                    if (SteamNativeApi.TryGetItemState(sid, out uint rawState))
+                    {
+                        const uint kDownloading = 16;
+                        const uint kDownloadPending = 32;
+                        if ((rawState & (kDownloading | kDownloadPending)) != 0)
+                        {
+                            candidateIds.Add(sid);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort native query
+            }
+        }
+
+        foreach (ulong fileId in candidateIds)
+        {
+            if (fileId == 0UL)
+            {
+                continue;
+            }
+            WorkshopLiveItemStatus st = GetLiveItemStatus(fileId);
+            bool inDownloadQueue = _downloadQueue.Contains(fileId);
+            bool inSubQueue = _batchSubscribeQueuedSet.Contains(fileId) || _pendingSubscribeIds.Contains(fileId);
+            bool isActivelyDownloading = st.State == WorkshopLiveStateKind.Downloading && !inDownloadQueue;
+            bool isQueued = !isActivelyDownloading &&
+                            (inDownloadQueue || st.State == WorkshopLiveStateKind.Pending || inSubQueue);
+
+            if (!isActivelyDownloading && !isQueued)
+            {
+                continue;
+            }
+
+            int pct = 0;
+            if (st.TotalBytes > 0UL)
+            {
+                pct = (int)Math.Clamp(Math.Round((st.DownloadedBytes * 100.0) / st.TotalBytes), 0.0, 100.0);
+            }
+
+            result.Add(new WorkshopActiveDownloadEntry
+            {
+                PublishedFileId = fileId,
+                Title = ResolveKnownWorkshopTitle(fileId),
+                IsDownloading = isActivelyDownloading,
+                IsQueued = isQueued,
+                DownloadedBytes = (long)Math.Min(st.DownloadedBytes, (ulong)long.MaxValue),
+                TotalBytes = (long)Math.Min(st.TotalBytes, (ulong)long.MaxValue),
+                ProgressPercent = pct,
+            });
+        }
+
+        result.Sort((a, b) =>
+        {
+            int dlCmp = b.IsDownloading.CompareTo(a.IsDownloading);
+            if (dlCmp != 0) return dlCmp;
+
+            if (a.IsDownloading && b.IsDownloading)
+            {
+                int pctCmp = b.ProgressPercent.CompareTo(a.ProgressPercent);
+                if (pctCmp != 0) return pctCmp;
+                return a.PublishedFileId.CompareTo(b.PublishedFileId);
+            }
+
+            // Preserve exact FIFO order for items waiting in _downloadQueue
+            int qa = _downloadQueue.IndexOf(a.PublishedFileId);
+            int qb = _downloadQueue.IndexOf(b.PublishedFileId);
+            int qaOrder = qa >= 0 ? qa : int.MaxValue;
+            int qbOrder = qb >= 0 ? qb : int.MaxValue;
+            int qCmp = qaOrder.CompareTo(qbOrder);
+            if (qCmp != 0) return qCmp;
+
+            return a.PublishedFileId.CompareTo(b.PublishedFileId);
+        });
+
+        return result;
+    }
+
+    private string ResolveKnownWorkshopTitle(ulong fileId)
+    {
+        if (_detailsCache.TryGetValue(fileId, out WorkshopItemDetails? det) && !string.IsNullOrWhiteSpace(det.Title))
+        {
+            return WorkshopFormatting.SanitizeExternalUgcText(det.Title);
+        }
+
+        foreach (CachedBrowsePage page in _browseCache.Values)
+        {
+            WorkshopItemEntry? hit = page.Result?.Items.FirstOrDefault(x => x.PublishedFileId == fileId);
+            if (hit != null && !string.IsNullOrWhiteSpace(hit.Title))
+            {
+                return WorkshopFormatting.SanitizeExternalUgcText(hit.Title);
+            }
+        }
+
+        try
+        {
+            CatalogModEntry? local = InGameStateStore.Instance.FindLocalModByIdOrWorkshopId(fileId.ToString(CultureInfo.InvariantCulture));
+            if (local != null && !string.IsNullOrWhiteSpace(local.Name))
+            {
+                return WorkshopFormatting.SanitizeExternalUgcText(local.Name);
+            }
+        }
+        catch
+        {
+            // Ignore store lookup race
+        }
+
+        return $"#{fileId}";
+    }
 
     public void RecordSsrOutcome(bool succeeded, bool isTimeout = false)
     {
@@ -915,8 +1087,234 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 3. 1-Click Subscribe / Download / Live Progress / Unsubscribe / Overlay
+    // 3. 1-Click Subscribe / Anti-Preemption FIFO Download Scheduler / Unsubscribe / Overlay
     // ==================================================================
+
+    /// <summary>
+    /// Returns true if any Workshop item other than <paramref name="excludeFileId"/> is currently
+    /// actively downloading (or holds the priority download slot within its 4s startup grace window).
+    /// Prevents ISteamUGC::DownloadItem(highPriority: true) from preempting and resetting an active download.
+    /// </summary>
+    public bool HasAnotherActiveDownload(ulong excludeFileId)
+    {
+        float now = GetSafeUnscaledTime();
+
+        if (_currentPriorityDownloadId != 0UL && _currentPriorityDownloadId != excludeFileId)
+        {
+            bool curStateKnown = SteamNativeApi.TryGetItemState(_currentPriorityDownloadId, out uint curFlags);
+            if (curStateKnown)
+            {
+                bool curDownloading = (curFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0;
+                bool curInstalled = (curFlags & (uint)SteamItemStateFlags.k_EItemStateInstalled) != 0;
+                bool curNeedsUpdate = (curFlags & (uint)SteamItemStateFlags.k_EItemStateNeedsUpdate) != 0;
+                if (curDownloading)
+                {
+                    return true;
+                }
+                if ((now - _currentPriorityStartedAt) < PriorityDownloadGraceSeconds &&
+                    (!curInstalled || curNeedsUpdate))
+                {
+                    return true;
+                }
+            }
+            else if ((now - _currentPriorityStartedAt) < PriorityDownloadGraceSeconds)
+            {
+                return true;
+            }
+        }
+
+        foreach (ulong otherId in _activeDownloads)
+        {
+            if (otherId == 0UL || otherId == excludeFileId)
+            {
+                continue;
+            }
+            if (SteamNativeApi.TryGetItemState(otherId, out uint otherFlags) &&
+                (otherFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0)
+            {
+                return true;
+            }
+        }
+
+        if (SteamNativeApi.IsSteamAvailable() &&
+            SteamNativeApi.TryGetSubscribedItems(out ulong[] subscribedIds, includeLocallyDisabled: false))
+        {
+            try
+            {
+                foreach (ulong sid in subscribedIds)
+                {
+                    if (sid == 0UL || sid == excludeFileId)
+                    {
+                        continue;
+                    }
+                    if (SteamNativeApi.TryGetItemState(sid, out uint sidFlags) &&
+                        (sidFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // Best-effort Steam subscribed scan
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Coordinates Steam Workshop downloads through an anti-preemption FIFO queue:
+    /// - Never re-invokes TryDownloadItem on an already-downloading item (avoids progress reset)
+    /// - Enqueues behind any other active download without calling DownloadItem(highPriority: true)
+    /// - Calls DownloadItem(highPriority: true) ONLY when no other item is actively downloading
+    /// </summary>
+    public bool RequestManagedDownload(ulong fileId, out bool queuedBehindOther)
+    {
+        queuedBehindOther = false;
+        if (fileId == 0UL)
+        {
+            return false;
+        }
+
+        float now = GetSafeUnscaledTime();
+
+        bool selfDownloading = SteamNativeApi.TryGetItemState(fileId, out uint selfFlags) &&
+                               (selfFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0;
+        bool selfOwnsPriorityGrace = _currentPriorityDownloadId == fileId &&
+                                     _currentPriorityDownloadAccepted &&
+                                     (now - _currentPriorityStartedAt) < PriorityDownloadGraceSeconds;
+
+        if (selfDownloading || selfOwnsPriorityGrace)
+        {
+            _downloadQueue.Remove(fileId);
+            _activeDownloads.Add(fileId);
+            if (_currentPriorityDownloadId == 0UL || _currentPriorityDownloadId == fileId)
+            {
+                _currentPriorityDownloadId = fileId;
+                _currentPriorityLastSeenActiveAt = now;
+            }
+            return true;
+        }
+
+        if (HasAnotherActiveDownload(fileId))
+        {
+            if (!_downloadQueue.Contains(fileId))
+            {
+                _downloadQueue.Add(fileId);
+            }
+            _activeDownloads.Add(fileId);
+            queuedBehindOther = true;
+            return true;
+        }
+
+        _downloadQueue.Remove(fileId);
+        _currentPriorityDownloadId = fileId;
+        _currentPriorityStartedAt = now;
+        _currentPriorityLastSeenActiveAt = now;
+        _activeDownloads.Add(fileId);
+
+        bool accepted = SteamNativeApi.TryDownloadItem(fileId, highPriority: true);
+        _currentPriorityDownloadAccepted = accepted;
+
+        if (!accepted && !_pendingSubscribeIds.Contains(fileId))
+        {
+            // Item is already up-to-date or Steam rejected download outside a fresh subscribe callback
+            _currentPriorityDownloadId = 0UL;
+            _activeDownloads.Remove(fileId);
+            return false;
+        }
+
+        return true;
+    }
+
+    private void PumpDownloadQueue(float now)
+    {
+        // 1. Check whether current priority download finished, unsubscribed, or stalled > 8s
+        if (_currentPriorityDownloadId != 0UL)
+        {
+            ulong curId = _currentPriorityDownloadId;
+            bool clearCurrent = false;
+
+            if (_unsubscribedInSession.ContainsKey(curId))
+            {
+                clearCurrent = true;
+            }
+            else if (SteamNativeApi.TryGetItemState(curId, out uint curFlags))
+            {
+                bool isDl = (curFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0;
+                bool isPend = (curFlags & (uint)SteamItemStateFlags.k_EItemStateDownloadPending) != 0;
+                bool isSub = (curFlags & (uint)SteamItemStateFlags.k_EItemStateSubscribed) != 0 ||
+                             _pendingSubscribeIds.Contains(curId);
+                bool isInst = (curFlags & (uint)SteamItemStateFlags.k_EItemStateInstalled) != 0;
+                bool needsUpd = (curFlags & (uint)SteamItemStateFlags.k_EItemStateNeedsUpdate) != 0;
+
+                if (isDl || isPend)
+                {
+                    _currentPriorityLastSeenActiveAt = now;
+                }
+                else if (!isSub || (isInst && !needsUpd))
+                {
+                    clearCurrent = true;
+                }
+                else if ((now - _currentPriorityLastSeenActiveAt) >= PriorityDownloadStallTimeoutSeconds &&
+                         (now - _currentPriorityStartedAt) >= PriorityDownloadStallTimeoutSeconds)
+                {
+                    clearCurrent = true;
+                }
+            }
+            else if ((now - _currentPriorityLastSeenActiveAt) >= PriorityDownloadStallTimeoutSeconds)
+            {
+                clearCurrent = true;
+            }
+
+            if (clearCurrent)
+            {
+                _currentPriorityDownloadId = 0UL;
+                _currentPriorityDownloadAccepted = false;
+            }
+        }
+
+        // 2. When priority slot is free and no other item is actively downloading, promote FIFO head
+        if (_currentPriorityDownloadId != 0UL || _downloadQueue.Count == 0 || HasAnotherActiveDownload(0UL))
+        {
+            return;
+        }
+
+        while (_downloadQueue.Count > 0)
+        {
+            ulong nextId = _downloadQueue[0];
+            _downloadQueue.RemoveAt(0);
+
+            if (nextId == 0UL || _unsubscribedInSession.ContainsKey(nextId))
+            {
+                _activeDownloads.Remove(nextId);
+                _lastKnownDownloadProgress.Remove(nextId);
+                continue;
+            }
+
+            if (SteamNativeApi.TryGetItemState(nextId, out uint nextFlags))
+            {
+                bool isDl = (nextFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0;
+                bool isPend = (nextFlags & (uint)SteamItemStateFlags.k_EItemStateDownloadPending) != 0;
+                bool isInst = (nextFlags & (uint)SteamItemStateFlags.k_EItemStateInstalled) != 0;
+                bool needsUpd = (nextFlags & (uint)SteamItemStateFlags.k_EItemStateNeedsUpdate) != 0;
+
+                if (isInst && !needsUpd && !isDl && !isPend && !_pendingSubscribeIds.Contains(nextId))
+                {
+                    _lastKnownDownloadProgress.Remove(nextId);
+                    continue;
+                }
+            }
+
+            _currentPriorityDownloadId = nextId;
+            _currentPriorityStartedAt = now;
+            _currentPriorityLastSeenActiveAt = now;
+            _activeDownloads.Add(nextId);
+            _currentPriorityDownloadAccepted = SteamNativeApi.TryDownloadItem(nextId, highPriority: true);
+            break;
+        }
+    }
 
     public bool SubscribeItem(ulong fileId) => SubscribeItem(fileId, out _);
 
@@ -936,10 +1334,8 @@ public sealed class SteamWorkshopService
         }
 
         bool subOk = SteamNativeApi.TrySubscribeItem(fileId, out ulong apiCall);
-        SteamNativeApi.TryDownloadItem(fileId, highPriority: true);
         _unsubscribedInSession.TryRemove(fileId, out _);
 
-        _activeDownloads.Add(fileId);
         if (subOk && apiCall != SteamNativeApi.InvalidApiCall)
         {
             _pendingSubscribeIds.Add(fileId);
@@ -952,7 +1348,10 @@ public sealed class SteamWorkshopService
             });
         }
 
-        message = "已发起一键订阅并启动高速下载";
+        RequestManagedDownload(fileId, out bool queuedBehindOther);
+        message = queuedBehindOther
+            ? "已订阅并加入下载队列（等待当前下载完成后自动开始）"
+            : "已发起一键订阅并启动高速下载";
         return true;
     }
 
@@ -971,10 +1370,30 @@ public sealed class SteamWorkshopService
             return false;
         }
 
-        bool started = SteamNativeApi.TryDownloadItem(fileId, highPriority: true);
-        _activeDownloads.Add(fileId);
-        message = started ? "已请求 Steam 优先下载或更新模组文件" : "该模组已是最新状态";
-        return started;
+        bool alreadyDownloading =
+            (SteamNativeApi.TryGetItemState(fileId, out uint curFlags) &&
+             (curFlags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0) ||
+            (_currentPriorityDownloadId == fileId &&
+             _currentPriorityDownloadAccepted &&
+             (GetSafeUnscaledTime() - _currentPriorityStartedAt) < PriorityDownloadGraceSeconds);
+
+        if (alreadyDownloading)
+        {
+            message = "该模组正在下载中，无需重复触发";
+            return true;
+        }
+
+        bool started = RequestManagedDownload(fileId, out bool queuedBehindOther);
+        if (!started)
+        {
+            message = "该模组已是最新状态";
+            return false;
+        }
+
+        message = queuedBehindOther
+            ? "已加入下载队列（等待当前下载完成后自动开始）"
+            : "已请求 Steam 优先下载或更新模组文件";
+        return true;
     }
 
     public const ulong SelfManagerWorkshopId = 3863786193UL;
@@ -997,6 +1416,15 @@ public sealed class SteamWorkshopService
 
         _activeDownloads.Remove(fileId);
         _pendingSubscribeIds.Remove(fileId);
+        _downloadQueue.Remove(fileId);
+        _lastKnownDownloadProgress.Remove(fileId);
+
+        bool wasCurrentPriority = _currentPriorityDownloadId == fileId;
+        if (wasCurrentPriority)
+        {
+            _currentPriorityDownloadId = 0UL;
+            _currentPriorityDownloadAccepted = false;
+        }
 
         bool nativeOk = false;
         if (SteamNativeApi.IsSteamAvailable())
@@ -1025,12 +1453,21 @@ public sealed class SteamWorkshopService
 
         if (!nativeOk)
         {
+            if (wasCurrentPriority)
+            {
+                PumpDownloadQueue(GetSafeUnscaledTime());
+            }
             InGameStateStore.OpenUrlOrFile($"steam://url/CommunityFilePage/{fileId}");
             message = "已标记停用并打开 Steam 工坊页面确认取消订阅";
             return false;
         }
 
         _unsubscribedInSession[fileId] = 1;
+
+        if (wasCurrentPriority)
+        {
+            PumpDownloadQueue(GetSafeUnscaledTime());
+        }
 
         bool isLocalCodeMod = localMod != null &&
             (localMod.IsCodeMod || localMod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase));
@@ -1054,11 +1491,13 @@ public sealed class SteamWorkshopService
         }
 
         string idStr = fileId.ToString(CultureInfo.InvariantCulture);
+        bool inDownloadQueue = _downloadQueue.Contains(fileId);
 
         if (SteamNativeApi.TryGetItemState(fileId, out uint flags))
         {
             bool subscribed = (flags & (uint)SteamItemStateFlags.k_EItemStateSubscribed) != 0 ||
-                              _pendingSubscribeIds.Contains(fileId);
+                              _pendingSubscribeIds.Contains(fileId) ||
+                              inDownloadQueue;
             bool installed = (flags & (uint)SteamItemStateFlags.k_EItemStateInstalled) != 0;
             bool needsUpdate = (flags & (uint)SteamItemStateFlags.k_EItemStateNeedsUpdate) != 0;
             bool downloading = (flags & (uint)SteamItemStateFlags.k_EItemStateDownloading) != 0;
@@ -1070,10 +1509,29 @@ public sealed class SteamWorkshopService
             string installFolder = "";
             uint installTs = 0u;
 
-            if (downloading || downloadPending || (needsUpdate && _activeDownloads.Contains(fileId)))
+            if (downloading || downloadPending || inDownloadQueue || (needsUpdate && _activeDownloads.Contains(fileId)))
             {
-                if (SteamNativeApi.TryGetItemDownloadInfo(fileId, out downloadedBytes, out totalBytes) &&
-                    totalBytes > 0UL)
+                SteamNativeApi.TryGetItemDownloadInfo(fileId, out downloadedBytes, out totalBytes);
+
+                // High-water mark cache: prevent transient Steam 0/0 or 0/total reads from flashing progress back to 0%
+                if (totalBytes > 0UL)
+                {
+                    if (downloadedBytes == 0UL &&
+                        _lastKnownDownloadProgress.TryGetValue(fileId, out var prev) &&
+                        prev.Total == totalBytes &&
+                        prev.Downloaded > 0UL)
+                    {
+                        downloadedBytes = prev.Downloaded;
+                    }
+                    _lastKnownDownloadProgress[fileId] = (downloadedBytes, totalBytes);
+                }
+                else if (_lastKnownDownloadProgress.TryGetValue(fileId, out var cached) && cached.Total > 0UL)
+                {
+                    downloadedBytes = cached.Downloaded;
+                    totalBytes = cached.Total;
+                }
+
+                if (totalBytes > 0UL)
                 {
                     progress01 = (float)Math.Clamp((double)downloadedBytes / totalBytes, 0.0, 1.0);
                 }
@@ -1089,7 +1547,7 @@ public sealed class SteamWorkshopService
             {
                 kind = WorkshopLiveStateKind.Downloading;
             }
-            else if (downloadPending || (_pendingSubscribeIds.Contains(fileId) && !installed))
+            else if (inDownloadQueue || downloadPending || (_pendingSubscribeIds.Contains(fileId) && !installed))
             {
                 kind = WorkshopLiveStateKind.Pending;
             }
@@ -1103,6 +1561,7 @@ public sealed class SteamWorkshopService
             {
                 kind = WorkshopLiveStateKind.Installed;
                 progress01 = 1f;
+                _lastKnownDownloadProgress.Remove(fileId);
             }
             else if (subscribed)
             {
@@ -1111,6 +1570,7 @@ public sealed class SteamWorkshopService
             else
             {
                 kind = WorkshopLiveStateKind.NotSubscribed;
+                _lastKnownDownloadProgress.Remove(fileId);
             }
 
             return new WorkshopLiveItemStatus
@@ -1129,7 +1589,33 @@ public sealed class SteamWorkshopService
             };
         }
 
-        // Offline / non-Steam fallback: check local catalog & workshop folder on disk
+        // Offline / non-Steam fallback: honor in-memory queue state first, then local disk
+        if (inDownloadQueue)
+        {
+            ulong dl = 0UL;
+            ulong tot = 0UL;
+            float p01 = 0f;
+            if (_lastKnownDownloadProgress.TryGetValue(fileId, out var cached) && cached.Total > 0UL)
+            {
+                dl = cached.Downloaded;
+                tot = cached.Total;
+                p01 = (float)Math.Clamp((double)dl / tot, 0.0, 1.0);
+            }
+            return new WorkshopLiveItemStatus
+            {
+                PublishedFileId = fileId,
+                State = WorkshopLiveStateKind.Pending,
+                RawStateFlags = (uint)(SteamItemStateFlags.k_EItemStateSubscribed | SteamItemStateFlags.k_EItemStateDownloadPending),
+                IsSubscribed = true,
+                IsInstalled = false,
+                NeedsUpdate = false,
+                DownloadedBytes = dl,
+                TotalBytes = tot,
+                Progress01 = p01,
+                InstallFolder = "",
+            };
+        }
+
         string diskFolder = TryResolveLocalWorkshopFolder(idStr);
         bool existsLocally = !string.IsNullOrEmpty(diskFolder) || FindMatchingLocalCatalogMod(idStr) != null;
 
@@ -1255,13 +1741,25 @@ public sealed class SteamWorkshopService
                 {
                     if (eResult == SteamNativeApi.EResultOK)
                     {
-                        SteamNativeApi.TryDownloadItem(op.PublishedFileId, highPriority: true);
-                        _activeDownloads.Add(op.PublishedFileId);
-                        SafeInvokeSubscriptionChanged(op.PublishedFileId, true, "已订阅成功，正在下载创意工坊内容");
+                        RequestManagedDownload(op.PublishedFileId, out bool queuedBehindOther);
+                        SafeInvokeSubscriptionChanged(
+                            op.PublishedFileId,
+                            true,
+                            queuedBehindOther
+                                ? "已订阅并加入下载队列（等待当前下载完成后自动开始）"
+                                : "已订阅成功，正在下载创意工坊内容");
                     }
                     else
                     {
                         _activeDownloads.Remove(op.PublishedFileId);
+                        _downloadQueue.Remove(op.PublishedFileId);
+                        _lastKnownDownloadProgress.Remove(op.PublishedFileId);
+                        if (_currentPriorityDownloadId == op.PublishedFileId)
+                        {
+                            _currentPriorityDownloadId = 0UL;
+                            _currentPriorityDownloadAccepted = false;
+                            PumpDownloadQueue(now);
+                        }
                         SafeInvokeSubscriptionChanged(op.PublishedFileId, false, $"订阅请求未成功 (状态码 {eResult})");
                     }
                 }
@@ -1417,6 +1915,14 @@ public sealed class SteamWorkshopService
                 foreach (ulong completedId in finishedNow)
                 {
                     _activeDownloads.Remove(completedId);
+                    _downloadQueue.Remove(completedId);
+                    _lastKnownDownloadProgress.Remove(completedId);
+                    if (_currentPriorityDownloadId == completedId)
+                    {
+                        _currentPriorityDownloadId = 0UL;
+                        _currentPriorityDownloadAccepted = false;
+                    }
+
                     WorkshopLiveItemStatus finalStatus = GetLiveItemStatus(completedId);
                     string folder = !string.IsNullOrWhiteSpace(finalStatus.InstallFolder)
                         ? finalStatus.InstallFolder
@@ -1442,7 +1948,18 @@ public sealed class SteamWorkshopService
                         Plugin.LogSource?.LogWarning($"[WorkshopService] ItemDownloadCompleted handler error: {ex.Message}");
                     }
                 }
+
+                // Immediately promote next FIFO queued download when a slot frees up
+                PumpDownloadQueue(now);
             }
+        }
+
+        // 7) Periodic FIFO Download Queue Pump (every 0.50s) to auto-relay queued downloads without preemption
+        if ((_downloadQueue.Count > 0 || _currentPriorityDownloadId != 0UL) &&
+            (now - _lastDownloadQueuePumpTime) >= DownloadQueuePumpIntervalSeconds)
+        {
+            _lastDownloadQueuePumpTime = now;
+            PumpDownloadQueue(now);
         }
     }
 

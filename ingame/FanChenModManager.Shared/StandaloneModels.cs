@@ -364,6 +364,9 @@ public sealed class StandaloneModRecord
     public string? MirrorRoot { get; set; }
     public bool IsDisabledOnDisk { get; set; }
     public bool IsUgcDisabledOnDisk { get; set; }
+    public string NativeModId { get; set; } = "";
+    public List<string> UgcSubtypes { get; set; } = new();
+    public bool AffectsSave { get; set; }
 
     public List<string> UgcTargets { get; set; } = new();
     public List<string> PluginDirs { get; set; } = new();
@@ -436,6 +439,9 @@ public sealed class StandaloneModRecord
             ["mirror_root"] = MirrorRoot,
             ["is_disabled_on_disk"] = IsDisabledOnDisk,
             ["is_ugc_disabled_on_disk"] = IsUgcDisabledOnDisk,
+            ["native_mod_id"] = NativeModId,
+            ["ugc_subtypes"] = StandaloneJsonHelper.ToJsonArray(UgcSubtypes),
+            ["affects_save"] = AffectsSave,
             ["ugc_targets"] = StandaloneJsonHelper.ToJsonArray(UgcTargets),
             ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(PluginDirs),
             ["contracts"] = StandaloneJsonHelper.ToJsonArray(Contracts),
@@ -834,7 +840,19 @@ public sealed class StandaloneAiSettingsSnapshot
     public bool IsLocalGateway { get; set; }
     public bool SupportsReasoningEffort { get; set; }
     public bool HasDedicatedKeyForProvider { get; set; }
+    public bool DisableThinking { get; set; }
     public string? Error { get; set; }
+}
+
+public sealed class NativeRegistryPrefsPayload
+{
+    public List<string> EnabledEntriesV2 { get; } = new();
+    public List<string> ModOrderV1 { get; } = new();
+    public List<string> DisabledPackagesV1 { get; } = new();
+
+    public string EnabledEntriesText => string.Join("\n", EnabledEntriesV2);
+    public string ModOrderText => string.Join("\n", ModOrderV1);
+    public string DisabledPackagesText => string.Join("\n", DisabledPackagesV1);
 }
 
 /// <summary>

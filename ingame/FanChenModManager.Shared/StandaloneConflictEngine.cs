@@ -1074,6 +1074,7 @@ public static class StandaloneConflictEngine
 
             if (!string.IsNullOrWhiteSpace(paths.GameDir))
             {
+                bool touchedUgc = false;
                 foreach (string mid in toDisable)
                 {
                     StandaloneModRecord? modObj = mods.FirstOrDefault(m => m.Id == mid);
@@ -1083,11 +1084,20 @@ public static class StandaloneConflictEngine
                         {
                             StandaloneFullDeployer.ToggleInstalledPluginDlls(paths.GameDir!, modObj, enable: false, rules);
                         }
-                        else if (modObj.IsNativeUgc && !string.IsNullOrWhiteSpace(modObj.SourcePath))
+                        else if (modObj.IsNativeUgc)
                         {
-                            StandaloneFullDeployer.DisableUgcPackOnDisk(modObj.SourcePath);
+                            if (!string.IsNullOrWhiteSpace(modObj.SourcePath) && Directory.Exists(modObj.SourcePath))
+                            {
+                                StandaloneFullDeployer.EnableUgcPackOnDisk(modObj.SourcePath);
+                            }
+                            modObj.Enabled = false;
+                            touchedUgc = true;
                         }
                     }
+                }
+                if (touchedUgc)
+                {
+                    StandaloneFullDeployer.SynthesizeUgcOverridePack(paths, mods, state);
                 }
             }
             message = $"已停用冲突模组（{string.Join(", ", toDisable)}）。";

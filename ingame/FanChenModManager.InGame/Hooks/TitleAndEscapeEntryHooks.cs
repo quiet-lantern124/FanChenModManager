@@ -305,6 +305,7 @@ public static class TitleAndEscapeEntryHooks
             if (__instance is Component panelComp)
             {
                 _activeMainMenuPanel = panelComp;
+                NativeGameBridgeService.HarvestNativeUiAudioFromPanel(panelComp.gameObject);
             }
 
             HarvestFontFromPanel(__instance);
@@ -351,6 +352,7 @@ public static class TitleAndEscapeEntryHooks
             if (__instance is Component escComp)
             {
                 _activeEscapeMenuPanel = escComp;
+                NativeGameBridgeService.HarvestNativeUiAudioFromPanel(escComp.gameObject);
             }
 
             HarvestFontFromPanel(__instance);

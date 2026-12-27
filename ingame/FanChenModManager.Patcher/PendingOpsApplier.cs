@@ -1000,19 +1000,10 @@ public static class PendingOpsApplier
         }
         else
         {
-            string disJson = Path.Combine(modDir, "mod.json.fanchen_disabled");
-            if (File.Exists(activeJson))
-            {
-                File.Move(activeJson, disJson, overwrite: true);
-                Info(result, logInfo, $"Disabled UGC mod.json in {folderName}");
-            }
-
-            string disSpaces = Path.Combine(modDir, "spaces.fanchen_disabled");
-            if (Directory.Exists(activeSpaces) && !Directory.Exists(disSpaces))
-            {
-                Directory.Move(activeSpaces, disSpaces);
-                Info(result, logInfo, $"Disabled UGC spaces/ in {folderName}");
-            }
+            // v1.3.0: Never rename Workshop mod.json -> mod.json.fanchen_disabled anymore.
+            // Disabling a native_ugc package is handled natively via HKCU\Software\Nuverse\WorldApart
+            // MOD_DISABLED_PACKAGES_V1 / MOD_ENABLED_ENTRIES_V2 during preloader sync.
+            Info(result, logInfo, $"Kept native mod.json intact for {folderName} (v1.3.0 registry sync handles disable state)");
         }
     }
 
@@ -1024,49 +1015,20 @@ public static class PendingOpsApplier
         string? workshopDir,
         string? managerDataDir)
     {
+        // v1.3.0: NEVER synthesize AppData/Mods/_fanchen_override anymore.
+        // Clean any legacy pseudo-override directory; RunPreloaderThirdPartyModSync writes native PlayerPrefs instead.
         if (string.IsNullOrWhiteSpace(appdataDir) || !Directory.Exists(appdataDir))
         {
             return;
         }
-
-        string? srcRoot = ResolveUgcSourcePath(null, winnerModId, modLookup, workshopDir, appdataDir, managerDataDir);
-        if (string.IsNullOrWhiteSpace(srcRoot) || !Directory.Exists(srcRoot))
+        foreach (string folder in new[] { "_fanchen_override", "__FanChenMergedOverride" })
         {
-            return;
-        }
-
-        string relSlot = targetKey.Replace('/', Path.DirectorySeparatorChar);
-        string srcSlot = Path.Combine(srcRoot, relSlot);
-        if (!Directory.Exists(srcSlot))
-        {
-            return;
-        }
-
-        string overrideRoot = Path.Combine(appdataDir, "Mods", "_fanchen_override");
-        Directory.CreateDirectory(overrideRoot);
-        string modJsonPath = Path.Combine(overrideRoot, "mod.json");
-        if (!File.Exists(modJsonPath))
-        {
-            var modJson = new JsonObject
+            string legacyDir = Path.Combine(appdataDir, "Mods", folder);
+            if (Directory.Exists(legacyDir))
             {
-                ["schemaVersion"] = 5,
-                ["modId"] = "local.fanchen_override",
-                ["title"] = "凡尘模组盒子·角色优选覆盖",
-                ["author"] = "FanChenModManager",
-                ["version"] = "1.0.0",
-                ["priority"] = 9999,
-                ["publishedFileId"] = 0,
-                ["units"] = new JsonArray(),
-            };
-            AtomicWriteJson(modJsonPath, modJson);
+                try { Directory.Delete(legacyDir, recursive: true); } catch { }
+            }
         }
-
-        string dstSlot = Path.Combine(overrideRoot, relSlot);
-        if (Directory.Exists(dstSlot))
-        {
-            Directory.Delete(dstSlot, recursive: true);
-        }
-        CopyDirectoryRecursive(srcSlot, dstSlot);
     }
 
     private static void CopyDirectoryRecursive(string srcDir, string dstDir)

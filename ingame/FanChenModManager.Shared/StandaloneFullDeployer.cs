@@ -4,21 +4,58 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace FanChenModManager.Shared;
 
 /// <summary>
-/// Full native C# deployment engine for FanChenModManager v1.0.0.
-/// Extracts bepinex_zip (GB18030/UTF-8), deploys bepinex_mirror/direct while stripping bundled BepInEx core,
+/// Full native C# deployment engine for FanChenModManager v1.3.0.
+/// Extracts bepinex_zip (GB18030/UTF-8), deploys bepinex_mirror/direct/payload while stripping bundled BepInEx core,
 /// protects shared *.Contracts.dll/*.Abstractions.dll with reference counting, copies UI skin PNGs & companion GUI tools,
-/// synthesizes AppData/Mods/_fanchen_override (schemaVersion 5, priority 9999) cleanly without stale files,
-/// supports reversible native_ugc/plugin toggles & RescueToVanilla, and writes 100% Python-compatible state/manifest/catalog JSON.
+/// syncs native WorldApart PlayerPrefs registry keys (MOD_ENABLED_ENTRIES_V2 / MOD_ORDER_V1 / MOD_DISABLED_PACKAGES_V1),
+/// auto-heals legacy mod.json.fanchen_disabled & cleans legacy _fanchen_override directories,
+/// supports reversible plugin toggles & RescueToVanilla, and writes 100% Python-compatible state/manifest/catalog JSON.
 /// </summary>
 public static class StandaloneFullDeployer
 {
     private const string DefaultBepInExVersion = "6.0.0-be.788";
     private const string BaselineCfgRelPath = "bepinex/config/bepinex.cfg";
     public const string InteropRebuiltNoticeFileName = "interop_rebuilt_notice.json";
+
+    public const string NativeRegistrySubKey = @"Software\Nuverse\WorldApart";
+    public const string PrefKeyModEnabledEntriesV2 = "MOD_ENABLED_ENTRIES_V2_h2913630511";
+    public const string PrefKeyModOrderV1 = "MOD_ORDER_V1_h2735767082";
+    public const string PrefKeyModDisabledPackagesV1 = "MOD_DISABLED_PACKAGES_V1_h2297876066";
+
+    private static readonly Regex NpcDigitsRegex = new(@"npc_(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly IntPtr HkeyCurrentUser = new(unchecked((int)0x80000001));
+    private const uint KeyWrite = 0x20006;
+    private const uint RegBinary = 3;
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegCreateKeyExW(
+        IntPtr hKey,
+        string lpSubKey,
+        uint reserved,
+        string? lpClass,
+        uint dwOptions,
+        uint samDesired,
+        IntPtr lpSecurityAttributes,
+        out IntPtr phkResult,
+        out uint lpdwDisposition);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegSetValueExW(
+        IntPtr hKey,
+        string lpValueName,
+        uint reserved,
+        uint dwType,
+        byte[] lpData,
+        uint cbData);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -56,6 +93,13 @@ public static class StandaloneFullDeployer
     {
         "source",
         "src",
+        "05-源码",
+        "源码",
+        "源代码",
+        "03-工具",
+        "02-素材模板",
+        "backup",
+        "backups",
         ".git",
         ".github",
         "docs",
@@ -247,8 +291,8 @@ public static class StandaloneFullDeployer
                         }
                         else if (!string.IsNullOrWhiteSpace(srcPath) && Directory.Exists(srcPath))
                         {
-                            if (en) EnableUgcPackOnDisk(srcPath!);
-                            else DisableUgcPackOnDisk(srcPath!);
+                            // v1.3.0: Never rename Workshop mod.json -> mod.json.fanchen_disabled; only heal legacy files.
+                            EnableUgcPackOnDisk(srcPath!);
                             appliedCount++;
                         }
                         break;
@@ -571,6 +615,12 @@ public static class StandaloneFullDeployer
                             mod,
                             resolvedRules,
                             result);
+                        if (filesCopied.Count == 0)
+                        {
+                            string zeroWarn = $"模组「{mod.Name}」({mod.Id}) 压缩包剥离 BepInEx 底座后实际部署了 0 个文件，可能是纯底座压缩包或目录结构不规范。";
+                            result.Warnings.Add(zeroWarn);
+                            logWarn?.Invoke(zeroWarn);
+                        }
                     }
                     else if (mod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase))
                     {
@@ -789,8 +839,14 @@ public static class StandaloneFullDeployer
             }
         }
 
+        TrySyncNativeRegistryPrefsToWindows(
+            new NativeRegistryPrefsPayload(),
+            out _,
+            allowRegistryWrite: ShouldWriteRealHostRegistry(paths));
+
         manifest["disabled_ugc_mods"] = new JsonObject();
         manifest["ugc_override_state"] = null;
+        manifest["native_registry_prefs"] = null;
         StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
 
         logInfo?.Invoke("Executed RescueToVanilla cleanly.");
@@ -1337,12 +1393,394 @@ public static class StandaloneFullDeployer
         return changed;
     }
 
+    /// <summary>
+    /// Pure function building the exact WorldApart native Unity PlayerPrefs registry values
+    /// (MOD_ENABLED_ENTRIES_V2 / MOD_ORDER_V1 / MOD_DISABLED_PACKAGES_V1) without touching HKCU.
+    /// 100% aligned with Python build_native_mod_registry_prefs and safe for isolated unit tests.
+    /// </summary>
+    public static NativeRegistryPrefsPayload BuildNativeRegistryPrefsPayload(
+        IReadOnlyList<StandaloneModRecord> mods,
+        JsonObject state)
+    {
+        var payload = new NativeRegistryPrefsPayload();
+        var enabledMap = new Dictionary<string, bool>(StringComparer.Ordinal);
+        if (state["enabled_mods"] is JsonObject emObj)
+        {
+            foreach (var kv in emObj)
+            {
+                enabledMap[kv.Key] = StandaloneJsonHelper.GetBool(emObj, kv.Key, false);
+            }
+        }
+
+        List<StandaloneModRecord> ugcMods = mods.Where(m => m.IsNativeUgc).ToList();
+        var enabledUgcMods = new List<StandaloneModRecord>();
+        var disabledSeen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (StandaloneModRecord mod in ugcMods)
+        {
+            bool wantEnabled = enabledMap.TryGetValue(mod.Id, out bool explicitEn) ? explicitEn : mod.Enabled;
+            string nativeModId = ResolveNativeModIdForMod(mod);
+            if (wantEnabled)
+            {
+                enabledUgcMods.Add(mod);
+            }
+            else if (!string.IsNullOrWhiteSpace(nativeModId) && disabledSeen.Add(nativeModId))
+            {
+                payload.DisabledPackagesV1.Add(nativeModId);
+            }
+        }
+
+        // Compute ordered mod list (state ugc_priority first, then remaining enabled UGC mods by Priority desc, Id asc)
+        var enabledById = enabledUgcMods.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var orderSeen = new HashSet<string>(StringComparer.Ordinal);
+        var orderedModRecords = new List<StandaloneModRecord>();
+
+        if (state["ugc_priority"] is JsonArray prioArr)
+        {
+            foreach (string mid in StandaloneJsonHelper.ReadStringList(prioArr))
+            {
+                if (enabledById.TryGetValue(mid, out StandaloneModRecord? m) && orderSeen.Add(m.Id))
+                {
+                    orderedModRecords.Add(m);
+                }
+            }
+        }
+
+        foreach (StandaloneModRecord m in enabledUgcMods
+            .OrderByDescending(x => x.Priority)
+            .ThenBy(x => x.Id, StringComparer.Ordinal))
+        {
+            if (orderSeen.Add(m.Id))
+            {
+                orderedModRecords.Add(m);
+            }
+        }
+
+        var nativeOrderSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (StandaloneModRecord m in orderedModRecords)
+        {
+            string nativeId = ResolveNativeModIdForMod(m);
+            if (!string.IsNullOrWhiteSpace(nativeId) && nativeOrderSeen.Add(nativeId))
+            {
+                payload.ModOrderV1.Add(nativeId);
+            }
+        }
+
+        // Compute effective winner for every NPC slot across enabled UGC mods (both overlapped and unique slots)
+        var manualWinners = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (state["ugc_winners"] is JsonObject winObj)
+        {
+            foreach (var kv in winObj)
+            {
+                string normKey = kv.Key.Replace('\\', '/').Trim('/');
+                string wid = (StandaloneJsonHelper.GetString(winObj, kv.Key) ?? "").Trim();
+                if (!string.IsNullOrEmpty(normKey) && !string.IsNullOrEmpty(wid))
+                {
+                    manualWinners[normKey] = wid;
+                }
+            }
+        }
+
+        // Group all enabled UGC slots strictly by npcId so MOD_ENABLED_ENTRIES_V2 emits at most 1 active entry per npcId.
+        // Priority per npcId:
+        //   1) Winning mod: explicit state["ugc_winners"] match for this npcId (preferring canonical npc_<id> key),
+        //      otherwise the highest-priority enabled mod in orderedModRecords.
+        //   2) Winning slot within that mod: canonical folder name `npc_<id>` (no `_02`/`_2` variant suffix) first,
+        //      then explicit manual winner key, then shortest folder name, then ordinal targetKey.
+        var npcCandidates = new SortedDictionary<string, List<(string TargetKey, bool IsCanonical, StandaloneModRecord Mod, int ModRank)>>(StringComparer.Ordinal);
+        for (int modRank = 0; modRank < orderedModRecords.Count; modRank++)
+        {
+            StandaloneModRecord mod = orderedModRecords[modRank];
+            foreach (string rawTarget in mod.UgcTargets)
+            {
+                string normTarget = rawTarget.Replace('\\', '/').Trim('/');
+                if (!normTarget.StartsWith("spaces/", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string leaf = normTarget.Contains('/') ? normTarget[(normTarget.LastIndexOf('/') + 1)..] : normTarget;
+                Match npcMatch = NpcDigitsRegex.Match(leaf);
+                if (!npcMatch.Success)
+                {
+                    npcMatch = NpcDigitsRegex.Match(normTarget);
+                }
+                if (!npcMatch.Success)
+                {
+                    continue;
+                }
+
+                string npcDigits = npcMatch.Groups[1].Value;
+                bool isCanonical = leaf.Equals($"npc_{npcDigits}", StringComparison.OrdinalIgnoreCase);
+
+                if (!npcCandidates.TryGetValue(npcDigits, out var list))
+                {
+                    list = new List<(string, bool, StandaloneModRecord, int)>();
+                    npcCandidates[npcDigits] = list;
+                }
+                if (!list.Any(x => x.TargetKey.Equals(normTarget, StringComparison.Ordinal) &&
+                                   x.Mod.Id.Equals(mod.Id, StringComparison.Ordinal)))
+                {
+                    list.Add((normTarget, isCanonical, mod, modRank));
+                }
+            }
+        }
+
+        // Pre-index manual winners by npcId so explicit ugc_winners always governs the winning mod for that character
+        var manualWinnersByNpc = new Dictionary<string, List<(string TargetKey, bool IsCanonical, string WinnerModId)>>(StringComparer.Ordinal);
+        foreach (var kv in manualWinners)
+        {
+            string normKey = kv.Key;
+            string leaf = normKey.Contains('/') ? normKey[(normKey.LastIndexOf('/') + 1)..] : normKey;
+            Match npcMatch = NpcDigitsRegex.Match(leaf);
+            if (!npcMatch.Success)
+            {
+                npcMatch = NpcDigitsRegex.Match(normKey);
+            }
+            if (!npcMatch.Success)
+            {
+                continue;
+            }
+            string npcDigits = npcMatch.Groups[1].Value;
+            bool isCanonical = leaf.Equals($"npc_{npcDigits}", StringComparison.OrdinalIgnoreCase);
+            if (!manualWinnersByNpc.TryGetValue(npcDigits, out var wList))
+            {
+                wList = new List<(string, bool, string)>();
+                manualWinnersByNpc[npcDigits] = wList;
+            }
+            wList.Add((normKey, isCanonical, kv.Value));
+        }
+
+        var emittedEntries = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var kv in npcCandidates)
+        {
+            string npcDigits = kv.Key;
+            var cands = kv.Value;
+            if (cands.Count == 0)
+            {
+                continue;
+            }
+
+            // 1) Resolve winning mod for this npcId
+            StandaloneModRecord? winningMod = null;
+            string? explicitWinningKey = null;
+
+            if (manualWinnersByNpc.TryGetValue(npcDigits, out var manualList))
+            {
+                foreach (var mw in manualList
+                    .OrderByDescending(x => x.IsCanonical)
+                    .ThenBy(x => x.TargetKey, StringComparer.Ordinal))
+                {
+                    var matchedCand = cands.FirstOrDefault(c => c.Mod.Id.Equals(mw.WinnerModId, StringComparison.Ordinal));
+                    if (matchedCand.Mod != null)
+                    {
+                        winningMod = matchedCand.Mod;
+                        explicitWinningKey = mw.TargetKey;
+                        break;
+                    }
+                }
+            }
+
+            if (winningMod == null)
+            {
+                winningMod = cands
+                    .OrderBy(c => c.ModRank)
+                    .ThenByDescending(c => c.IsCanonical)
+                    .ThenBy(c => c.TargetKey, StringComparer.Ordinal)
+                    .First().Mod;
+            }
+
+            string winnerNativeId = ResolveNativeModIdForMod(winningMod);
+            if (string.IsNullOrWhiteSpace(winnerNativeId))
+            {
+                continue;
+            }
+
+            // 2) Among winningMod's slots for this npcId, strictly prefer canonical `npc_<id>` (no _02/_2 suffix)
+            var bestSlot = cands
+                .Where(c => c.Mod.Id.Equals(winningMod.Id, StringComparison.Ordinal))
+                .OrderByDescending(c => c.IsCanonical)
+                .ThenByDescending(c => !string.IsNullOrEmpty(explicitWinningKey) &&
+                                       c.TargetKey.Equals(explicitWinningKey, StringComparison.Ordinal))
+                .ThenBy(c => c.TargetKey.Length)
+                .ThenBy(c => c.TargetKey, StringComparer.Ordinal)
+                .First();
+
+            string unitId = bestSlot.TargetKey.Replace('/', '.');
+            string entryLine = $"{winnerNativeId}:{unitId}#{npcDigits}";
+            if (emittedEntries.Add(entryLine))
+            {
+                payload.EnabledEntriesV2.Add(entryLine);
+            }
+        }
+
+        return payload;
+    }
+
+    public static bool ShouldWriteRealHostRegistry(StandalonePaths? paths = null)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            return false;
+        }
+        foreach (string envName in new[] { "FANCHEN_DISABLE_REGISTRY_SYNC", "FANCHEN_DISABLE_REGISTRY_WRITE" })
+        {
+            string? disabledEnv = Environment.GetEnvironmentVariable(envName);
+            if (!string.IsNullOrWhiteSpace(disabledEnv) &&
+                (disabledEnv.Trim().Equals("1", StringComparison.Ordinal) ||
+                 disabledEnv.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                 disabledEnv.Trim().Equals("yes", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+        }
+
+        // Safety net: never pollute real HKCU when running against synthetic temp workspaces
+        string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        if (paths != null)
+        {
+            foreach (string? probe in new[] { paths.AppDataDir, paths.GameDir, paths.ManagerDataDir })
+            {
+                if (!string.IsNullOrWhiteSpace(probe))
+                {
+                    try
+                    {
+                        string full = Path.GetFullPath(probe!).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                        if (full.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed path
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Writes WorldApart's 3 native Unity PlayerPrefs keys as UTF-8 + NUL REG_BINARY values under
+    /// HKCU\Software\Nuverse\WorldApart. Strictly gated by allowRegistryWrite and FANCHEN_DISABLE_REGISTRY_SYNC.
+    /// </summary>
+    public static bool TrySyncNativeRegistryPrefsToWindows(
+        NativeRegistryPrefsPayload payload,
+        out string message,
+        bool allowRegistryWrite = true)
+    {
+        if (!allowRegistryWrite || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            message = "已跳过写入 Windows 注册表（非生产或非 Windows 环境）。";
+            return false;
+        }
+
+        foreach (string envName in new[] { "FANCHEN_DISABLE_REGISTRY_SYNC", "FANCHEN_DISABLE_REGISTRY_WRITE" })
+        {
+            string? disabledEnv = Environment.GetEnvironmentVariable(envName);
+            if (!string.IsNullOrWhiteSpace(disabledEnv) &&
+                (disabledEnv.Trim().Equals("1", StringComparison.Ordinal) ||
+                 disabledEnv.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                 disabledEnv.Trim().Equals("yes", StringComparison.OrdinalIgnoreCase)))
+            {
+                message = $"已跳过写入 Windows 注册表（{envName}）。";
+                return false;
+            }
+        }
+
+        IntPtr hKey = IntPtr.Zero;
+        try
+        {
+            int rc = RegCreateKeyExW(
+                HkeyCurrentUser,
+                NativeRegistrySubKey,
+                0,
+                null,
+                0,
+                KeyWrite,
+                IntPtr.Zero,
+                out hKey,
+                out _);
+            if (rc != 0 || hKey == IntPtr.Zero)
+            {
+                message = $"打开注册表路径 HKCU\\{NativeRegistrySubKey} 失败（错误码 {rc}）。";
+                return false;
+            }
+
+            WriteUnityPlayerPrefBinaryString(hKey, PrefKeyModEnabledEntriesV2, payload.EnabledEntriesText);
+            WriteUnityPlayerPrefBinaryString(hKey, PrefKeyModOrderV1, payload.ModOrderText);
+            WriteUnityPlayerPrefBinaryString(hKey, PrefKeyModDisabledPackagesV1, payload.DisabledPackagesText);
+
+            message = $"已同步原生游戏注册表偏好（{payload.EnabledEntriesV2.Count} 条化身、{payload.ModOrderV1.Count} 个顺序、{payload.DisabledPackagesV1.Count} 个停用包）。";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = $"写入原生注册表偏好异常：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            if (hKey != IntPtr.Zero)
+            {
+                RegCloseKey(hKey);
+            }
+        }
+    }
+
+    private static void WriteUnityPlayerPrefBinaryString(IntPtr hKey, string valueName, string text)
+    {
+        byte[] utf8 = Utf8NoBom.GetBytes(text ?? "");
+        byte[] withNull = new byte[utf8.Length + 1];
+        Buffer.BlockCopy(utf8, 0, withNull, 0, utf8.Length);
+        withNull[utf8.Length] = 0;
+
+        int rc = RegSetValueExW(hKey, valueName, 0, RegBinary, withNull, (uint)withNull.Length);
+        if (rc != 0)
+        {
+            throw new IOException($"RegSetValueExW({valueName}) failed with code {rc}");
+        }
+    }
+
+    private static string ResolveNativeModIdForMod(StandaloneModRecord mod)
+    {
+        if (!string.IsNullOrWhiteSpace(mod.NativeModId))
+        {
+            return mod.NativeModId.Trim();
+        }
+        if (!string.IsNullOrWhiteSpace(mod.SourcePath))
+        {
+            string modJson = Path.Combine(mod.SourcePath, "mod.json");
+            if (File.Exists(modJson))
+            {
+                JsonObject? meta = StandaloneJsonHelper.TryParseJsonObjectFile(modJson);
+                string? mid = StandaloneJsonHelper.GetString(meta, "modId");
+                if (!string.IsNullOrWhiteSpace(mid))
+                {
+                    return mid!.Trim();
+                }
+            }
+        }
+        return mod.Id;
+    }
+
+    /// <summary>
+    /// v1.3.0 native integration: NEVER synthesizes fake AppData/Mods/_fanchen_override directories anymore.
+    /// Removes any legacy _fanchen_override / __FanChenMergedOverride folders and syncs native WorldApart
+    /// PlayerPrefs registry keys (MOD_ENABLED_ENTRIES_V2 / MOD_ORDER_V1 / MOD_DISABLED_PACKAGES_V1).
+    /// </summary>
     internal static int SynthesizeUgcOverridePack(
         StandalonePaths paths,
         IReadOnlyList<StandaloneModRecord> ugcMods,
         JsonObject state,
         JsonObject? manifest = null)
     {
+        // Always clean legacy pseudo-override directories so the in-game Avatar list stays spotless
+        RemoveManagedUgcOverridePack(paths);
+
         StandaloneUgcOverlapsResult overlapInfo = StandaloneModScanner.ComputeUgcOverlaps(ugcMods, state);
         var winningSlots = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (StandaloneUgcOverlap ov in overlapInfo.Overlaps)
@@ -1350,81 +1788,8 @@ public static class StandaloneFullDeployer
             winningSlots[ov.TargetKey] = ov.EffectiveWinnerModId;
         }
 
-        Dictionary<string, StandaloneModRecord> activeById = ugcMods
-            .Where(m => m.Enabled)
-            .ToDictionary(m => m.Id, StringComparer.Ordinal);
-
-        if (winningSlots.Count == 0 || string.IsNullOrWhiteSpace(paths.AppDataDir))
-        {
-            RemoveManagedUgcOverridePack(paths);
-            if (manifest != null)
-            {
-                manifest["ugc_override_state"] = new JsonObject
-                {
-                    ["priority_order"] = StandaloneJsonHelper.ToJsonArray(overlapInfo.PriorityOrder),
-                    ["per_npc_overrides"] = ToJsonStringMap(overlapInfo.PerNpcOverrides),
-                    ["winning_slots"] = new JsonObject(),
-                };
-            }
-            return 0;
-        }
-
-        string overrideRoot = Path.Combine(paths.AppDataDir!, "Mods", "_fanchen_override");
-        string overrideSpaces = Path.Combine(overrideRoot, "spaces");
-        Directory.CreateDirectory(overrideRoot);
-
-        var overrideModJson = new JsonObject
-        {
-            ["schemaVersion"] = 5,
-            ["modId"] = "local.fanchen_override",
-            ["title"] = "凡尘模组盒子·角色优选覆盖",
-            ["author"] = "FanChenModManager",
-            ["version"] = "1.0.0",
-            ["priority"] = 9999,
-            ["publishedFileId"] = 0,
-            ["units"] = new JsonArray(),
-        };
-        StandaloneJsonHelper.AtomicWriteJson(Path.Combine(overrideRoot, "mod.json"), overrideModJson);
-
-        // Strictly clear entire spaces/ tree before repopulating so stale npc.json or idle*.wav NEVER leak!
-        if (Directory.Exists(overrideSpaces))
-        {
-            Directory.Delete(overrideSpaces, recursive: true);
-        }
-
-        int synthesizedCount = 0;
-        foreach (var kv in winningSlots.OrderBy(x => x.Key, StringComparer.Ordinal))
-        {
-            string targetKey = kv.Key;
-            string winnerId = kv.Value;
-            if (!activeById.TryGetValue(winnerId, out StandaloneModRecord? winnerMod) ||
-                string.IsNullOrWhiteSpace(winnerMod.SourcePath))
-            {
-                continue;
-            }
-
-            string relWin = targetKey.Replace('/', Path.DirectorySeparatorChar);
-            string srcSlot = Path.Combine(winnerMod.SourcePath, relWin);
-            if (!Directory.Exists(srcSlot))
-            {
-                continue;
-            }
-
-            string dstSlot = Path.Combine(overrideRoot, relWin);
-            if (Directory.Exists(dstSlot))
-            {
-                Directory.Delete(dstSlot, recursive: true);
-            }
-            Directory.CreateDirectory(dstSlot);
-
-            foreach (string srcFile in Directory.EnumerateFiles(srcSlot, "*", SearchOption.AllDirectories))
-            {
-                string relInsideSlot = Path.GetRelativePath(srcSlot, srcFile);
-                string dstFile = Path.Combine(dstSlot, relInsideSlot);
-                LinkOrCopyFile(srcFile, dstFile);
-            }
-            synthesizedCount++;
-        }
+        NativeRegistryPrefsPayload prefs = BuildNativeRegistryPrefsPayload(ugcMods, state);
+        TrySyncNativeRegistryPrefsToWindows(prefs, out _, allowRegistryWrite: ShouldWriteRealHostRegistry(paths));
 
         if (manifest != null)
         {
@@ -1434,9 +1799,15 @@ public static class StandaloneFullDeployer
                 ["per_npc_overrides"] = ToJsonStringMap(overlapInfo.PerNpcOverrides),
                 ["winning_slots"] = ToJsonStringMap(winningSlots),
             };
+            manifest["native_registry_prefs"] = new JsonObject
+            {
+                ["enabled_entries_v2"] = StandaloneJsonHelper.ToJsonArray(prefs.EnabledEntriesV2),
+                ["mod_order_v1"] = StandaloneJsonHelper.ToJsonArray(prefs.ModOrderV1),
+                ["disabled_packages_v1"] = StandaloneJsonHelper.ToJsonArray(prefs.DisabledPackagesV1),
+            };
         }
 
-        return synthesizedCount;
+        return prefs.EnabledEntriesV2.Count;
     }
 
     private static void DeployNativeUgcAndOverrides(
@@ -1456,26 +1827,28 @@ public static class StandaloneFullDeployer
             }
         }
 
-        JsonObject disabledUgcRecords = manifest["disabled_ugc_mods"] is JsonObject du
-            ? (JsonObject)JsonNode.Parse(du.ToJsonString())!
-            : new JsonObject();
         JsonObject ugcSourceFingerprints = manifest["ugc_source_fingerprints"] is JsonObject existingUgcFp
             ? (JsonObject)JsonNode.Parse(existingUgcFp.ToJsonString())!
             : new JsonObject();
 
+        var disabledUgcManifestMap = new JsonObject();
+        // v1.3.0: Auto-heal ALL legacy mod.json.fanchen_disabled -> mod.json; NEVER rename Workshop mod.json again!
         foreach (StandaloneModRecord mod in ugcMods)
         {
+            if (!string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath))
+            {
+                if (EnableUgcPackOnDisk(mod.SourcePath))
+                {
+                    logInfo?.Invoke($"Healed legacy disabled mod.json for '{mod.Name}' ({mod.Id}).");
+                }
+            }
+
             bool wantEnabled = enabledMap.TryGetValue(mod.Id, out bool explicitEn) ? explicitEn : mod.Enabled;
+            mod.IsUgcDisabledOnDisk = false;
             if (wantEnabled)
             {
-                if (!string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath))
-                {
-                    EnableUgcPackOnDisk(mod.SourcePath);
-                }
-                disabledUgcRecords.Remove(mod.Id);
                 mod.Enabled = true;
                 mod.Deployed = true;
-                mod.IsUgcDisabledOnDisk = false;
                 string? ugcFp = ComputeModSourceFingerprint(mod);
                 if (!string.IsNullOrEmpty(ugcFp))
                 {
@@ -1484,36 +1857,25 @@ public static class StandaloneFullDeployer
             }
             else
             {
-                bool wasActive = !mod.IsUgcDisabledOnDisk;
-                if (!string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath))
+                if (mod.Enabled && !result.DisabledMods.Contains(mod.Id, StringComparer.Ordinal))
                 {
-                    if (DisableUgcPackOnDisk(mod.SourcePath) || wasActive)
-                    {
-                        if (!result.DisabledMods.Contains(mod.Id, StringComparer.Ordinal))
-                        {
-                            result.DisabledMods.Add(mod.Id);
-                        }
-                    }
-                    disabledUgcRecords[mod.Id] = new JsonObject
-                    {
-                        ["source_path"] = mod.SourcePath,
-                        ["disabled_at"] = StandaloneJsonHelper.NowIsoUtc(),
-                    };
+                    result.DisabledMods.Add(mod.Id);
                 }
                 ugcSourceFingerprints.Remove(mod.Id);
+                disabledUgcManifestMap[mod.Id] = ResolveNativeModIdForMod(mod);
                 mod.Enabled = false;
                 mod.Deployed = false;
-                mod.IsUgcDisabledOnDisk = true;
             }
         }
 
-        manifest["disabled_ugc_mods"] = disabledUgcRecords;
+        manifest["disabled_ugc_mods"] = disabledUgcManifestMap;
         manifest["ugc_source_fingerprints"] = ugcSourceFingerprints;
-        int slots = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
-        result.UgcOverrideSlots = slots;
-        if (slots > 0)
+
+        int syncedEntries = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
+        result.UgcOverrideSlots = syncedEntries;
+        if (syncedEntries > 0)
         {
-            logInfo?.Invoke($"Synthesized _fanchen_override with {slots} winning character slot(s).");
+            logInfo?.Invoke($"Synced native WorldApart ModRegistry prefs ({syncedEntries} active avatar entries).");
         }
     }
 
@@ -1534,6 +1896,11 @@ public static class StandaloneFullDeployer
 
         bool isDirectMod = mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase);
         bool hasRootBepInEx = isDirectMod && FindChildDirCaseInsensitive(sourceRoot, "BepInEx") != null;
+        if (isDirectMod && !hasRootBepInEx && IsSubdirDirectPluginMod(sourceRoot, mod))
+        {
+            return DeploySubdirDirectPlugins(sourceRoot, gameDir, mod, rules, result);
+        }
+
         bool looseDirectMode = isDirectMod && !hasRootBepInEx;
         string defaultDirectSubdir = DeriveDirectPluginSubdir(mod, sourceRoot);
 
@@ -1547,7 +1914,10 @@ public static class StandaloneFullDeployer
                 result.StrippedBepInExFiles++;
                 continue;
             }
-            if (isDirectMod && IsTopLevelClutterRelPath(rawRel))
+            if (isDirectMod &&
+                (IsTopLevelClutterRelPath(rawRel) ||
+                 StandaloneModScanner.IsPureBaselineZipFileName(fname) ||
+                 StandaloneModScanner.IsBackupArtifactName(fname)))
             {
                 continue;
             }
@@ -1607,6 +1977,258 @@ public static class StandaloneFullDeployer
         }
 
         return (deployedFiles, deployedContracts.OrderBy(x => x, StringComparer.Ordinal).ToList());
+    }
+
+    private static bool IsSubdirDirectPluginMod(string sourceRoot, StandaloneModRecord mod)
+    {
+        if (mod.DllFiles.Any(d => d.Contains('/') || d.Contains('\\')))
+        {
+            return true;
+        }
+        try
+        {
+            bool hasRootDll = Directory.EnumerateFiles(sourceRoot, "*.dll", SearchOption.TopDirectoryOnly)
+                .Any(f =>
+                {
+                    string fn = Path.GetFileName(f);
+                    return !fn.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                           !StandaloneModScanner.IsBackupArtifactName(fn);
+                });
+            if (hasRootDll)
+            {
+                return false;
+            }
+            return Directory.GetDirectories(sourceRoot)
+                .Where(d => !StandaloneModScanner.IsExcludedDirectPluginSubdirName(Path.GetFileName(d)))
+                .Any(d => Directory.EnumerateFiles(d, "*.dll", SearchOption.TopDirectoryOnly)
+                    .Any(f =>
+                    {
+                        string fn = Path.GetFileName(f);
+                        return !fn.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                               !StandaloneModScanner.IsBackupArtifactName(fn);
+                    }));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Deploys subdirectory bepinex_direct packages (e.g. 3848562250 with 01-插件/*.dll + 02-素材模板/ + BepInEx-runtime.zip):
+    /// - Copies each non-contract DLL to BepInEx/plugins/&lt;dll_stem&gt;/&lt;dll_name&gt; (and shared contracts to BepInEx/plugins/).
+    /// - Strictly skips 05-源码/, 03-工具/, pure-baseline zips, *.bak*, *.ps1, *.bat.
+    /// - If sibling 02-素材模板/ exists and &lt;game_dir&gt;/&lt;primary_dll_stem&gt;/ does NOT yet exist, initializes it without overwriting!
+    /// </summary>
+    private static (List<string> DeployedFiles, List<string> DeployedContracts) DeploySubdirDirectPlugins(
+        string sourceRoot,
+        string gameDir,
+        StandaloneModRecord mod,
+        StandaloneNpcAndRulesDb rules,
+        StandaloneDeployResult result)
+    {
+        var deployedFiles = new List<string>();
+        var deployedContracts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string resolvedSourceRoot = Path.GetFullPath(sourceRoot).TrimEnd('\\') + "\\";
+        string resolvedGameRoot = Path.GetFullPath(gameDir).TrimEnd('\\') + "\\";
+        var sourceDllPaths = new List<string>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Prefer relative DLL paths already identified by scanner (e.g. "01-插件/DualCultivationVideo.dll")
+        foreach (string relDll in mod.DllFiles)
+        {
+            string norm = relDll.Replace('\\', '/').TrimStart('/');
+            if (string.IsNullOrWhiteSpace(norm) || ContainsTraversalSegment(norm))
+            {
+                continue;
+            }
+            string full = Path.GetFullPath(Path.Combine(sourceRoot, norm.Replace('/', Path.DirectorySeparatorChar)));
+            if (full.StartsWith(resolvedSourceRoot, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(full) &&
+                seenPaths.Add(full))
+            {
+                sourceDllPaths.Add(full);
+            }
+        }
+
+        // Also pick up any shared contract DLLs residing in the same plugin subfolder(s)
+        List<string> pluginParentDirs = sourceDllPaths
+            .Select(Path.GetDirectoryName)
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(d => d!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (pluginParentDirs.Count == 0)
+        {
+            try
+            {
+                pluginParentDirs = Directory.GetDirectories(sourceRoot)
+                    .Where(d => !StandaloneModScanner.IsExcludedDirectPluginSubdirName(Path.GetFileName(d)))
+                    .OrderBy(d => StandaloneModScanner.IsPreferredPluginSubdirName(Path.GetFileName(d)) ? 0 : 1)
+                    .ThenBy(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            catch
+            {
+                pluginParentDirs = new List<string>();
+            }
+        }
+
+        foreach (string pdir in pluginParentDirs)
+        {
+            if (string.IsNullOrWhiteSpace(pdir) || !Directory.Exists(pdir))
+            {
+                continue;
+            }
+            try
+            {
+                string[] dlls = Directory.GetFiles(pdir!, "*.dll", SearchOption.TopDirectoryOnly);
+                Array.Sort(dlls, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+                bool foundInDir = false;
+                foreach (string full in dlls)
+                {
+                    string fname = Path.GetFileName(full);
+                    if (fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                        StandaloneModScanner.IsBackupArtifactName(fname))
+                    {
+                        continue;
+                    }
+                    foundInDir = true;
+                    if (seenPaths.Add(full))
+                    {
+                        sourceDllPaths.Add(full);
+                    }
+                }
+                if (foundInDir && StandaloneModScanner.IsPreferredPluginSubdirName(Path.GetFileName(pdir!)))
+                {
+                    break;
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible dir
+            }
+        }
+
+        // Count pure-baseline zips skipped for transparency
+        try
+        {
+            foreach (string z in Directory.EnumerateFiles(sourceRoot, "*.zip", SearchOption.TopDirectoryOnly))
+            {
+                if (StandaloneModScanner.IsPureBaselineZipFileName(Path.GetFileName(z)))
+                {
+                    result.StrippedBepInExFiles++;
+                }
+            }
+        }
+        catch
+        {
+            // Best effort
+        }
+
+        string? primaryStem = null;
+        foreach (string srcDll in sourceDllPaths)
+        {
+            string fname = Path.GetFileName(srcDll);
+            if (string.IsNullOrWhiteSpace(fname) ||
+                fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                StandaloneModScanner.IsBackupArtifactName(fname))
+            {
+                continue;
+            }
+
+            string relDest;
+            if (rules.IsSharedContract(fname))
+            {
+                relDest = $"BepInEx/plugins/{fname}";
+                deployedContracts.Add(fname);
+            }
+            else
+            {
+                string stem = Path.GetFileNameWithoutExtension(fname);
+                if (string.IsNullOrWhiteSpace(stem))
+                {
+                    continue;
+                }
+                primaryStem ??= stem;
+                relDest = $"BepInEx/plugins/{stem}/{fname}";
+            }
+
+            string dest = Path.GetFullPath(Path.Combine(gameDir, relDest.Replace('/', Path.DirectorySeparatorChar)));
+            if (!dest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string? destParent = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrWhiteSpace(destParent))
+            {
+                Directory.CreateDirectory(destParent);
+            }
+            File.Copy(srcDll, dest, overwrite: true);
+            RemoveStaleDisabledTwins(dest);
+            deployedFiles.Add(relDest);
+        }
+
+        // 2. First-time non-destructive template initialization: 02-素材模板/ -> <game_dir>/<dll_stem>/
+        string? templateDir = FindChildDirCaseInsensitive(sourceRoot, "02-素材模板");
+        if (!string.IsNullOrWhiteSpace(templateDir) &&
+            Directory.Exists(templateDir) &&
+            !string.IsNullOrWhiteSpace(primaryStem) &&
+            !ContainsTraversalSegment(primaryStem!))
+        {
+            string targetTemplateDir = Path.GetFullPath(Path.Combine(gameDir, primaryStem!));
+            if (targetTemplateDir.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase) &&
+                !Directory.Exists(targetTemplateDir))
+            {
+                string effectiveTemplateSrc = templateDir!;
+                try
+                {
+                    string[] topFiles = Directory.GetFiles(templateDir!);
+                    string[] topDirs = Directory.GetDirectories(templateDir!);
+                    if (topFiles.Length == 0 &&
+                        topDirs.Length == 1 &&
+                        Path.GetFileName(topDirs[0]).Equals(primaryStem, StringComparison.OrdinalIgnoreCase))
+                    {
+                        effectiveTemplateSrc = topDirs[0];
+                    }
+                }
+                catch
+                {
+                    // Fallback to templateDir directly
+                }
+                CopyTemplateDirectoryFirstTime(effectiveTemplateSrc, targetTemplateDir);
+            }
+        }
+
+        return (deployedFiles, deployedContracts.OrderBy(x => x, StringComparer.Ordinal).ToList());
+    }
+
+    private static void CopyTemplateDirectoryFirstTime(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        foreach (string srcFile in Directory.EnumerateFiles(srcDir, "*", SearchOption.AllDirectories))
+        {
+            string fname = Path.GetFileName(srcFile);
+            if (StandaloneModScanner.IsBackupArtifactName(fname) ||
+                fname.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase) ||
+                fname.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string rel = Path.GetRelativePath(srcDir, srcFile);
+            string dest = Path.Combine(dstDir, rel);
+            string? parent = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+            if (!File.Exists(dest))
+            {
+                File.Copy(srcFile, dest, overwrite: false);
+            }
+        }
     }
 
     private static (List<string> DeployedFiles, List<string> DeployedContracts) DeployFromZip(
@@ -3050,6 +3672,12 @@ public static class StandaloneFullDeployer
                         mod,
                         rules,
                         tempDeployRes);
+                    if (filesCopied.Count == 0)
+                    {
+                        string zeroWarn = $"Preloader hot-sync warning: '{mod.Name}' ({mod.Id}) zip deployed 0 files after stripping BepInEx baseline.";
+                        syncRes.Warnings.Add(zeroWarn);
+                        logWarn?.Invoke(zeroWarn);
+                    }
                 }
                 else if (mod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase))
                 {
@@ -3156,18 +3784,36 @@ public static class StandaloneFullDeployer
             }
         }
 
+        // Always clean any legacy _fanchen_override / __FanChenMergedOverride & heal legacy mod.json.fanchen_disabled on boot
+        RemoveManagedUgcOverridePack(paths);
+        foreach (StandaloneModRecord mod in ugcMods)
+        {
+            if (mod.IsUgcDisabledOnDisk && !string.IsNullOrWhiteSpace(mod.SourcePath) && Directory.Exists(mod.SourcePath))
+            {
+                try
+                {
+                    EnableUgcPackOnDisk(mod.SourcePath);
+                    mod.IsUgcDisabledOnDisk = false;
+                }
+                catch
+                {
+                    // Best effort legacy heal
+                }
+            }
+        }
+
         if (needRefreshUgcOverride)
         {
             try
             {
-                int slots = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
+                int entries = SynthesizeUgcOverridePack(paths, ugcMods, state, manifest);
                 syncRes.RefreshedUgcOverrides = true;
                 manifestChanged = true;
-                logInfo?.Invoke($"Preloader refreshed _fanchen_override ({slots} winning slot(s)).");
+                logInfo?.Invoke($"Preloader synced native ModRegistry prefs ({entries} active avatar entries).");
             }
             catch (Exception ex)
             {
-                string w = $"Skipped preloader _fanchen_override refresh: {ex.Message}";
+                string w = $"Skipped preloader native ModRegistry sync: {ex.Message}";
                 syncRes.Warnings.Add(w);
                 logWarn?.Invoke(w);
             }

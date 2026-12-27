@@ -447,18 +447,11 @@ class TestV2WorkshopAndStandaloneEngine(unittest.TestCase):
             self.assertIn("Enabled = false", cfg_str)
             self.assertNotIn("Enabled = true", cfg_str)
 
-            # 5) _fanchen_override synthesized with schemaVersion 5, priority 9999, winning 3800000002, and zero stale files
+            # 5) v1.3.0: Legacy pre-seeded _fanchen_override is auto-cleaned; native_registry_prefs holds winner 3800000002!
             ov_root = ws.appdata_dir / "Mods" / "_fanchen_override"
-            self.assertTrue((ov_root / "mod.json").is_file())
-            ov_meta = json.loads((ov_root / "mod.json").read_text(encoding="utf-8-sig"))
-            self.assertEqual(ov_meta["priority"], 9999)
-            self.assertEqual(ov_meta["schemaVersion"], 5)
-            self.assertIn(
-                "苏晚-重制",
-                (ov_root / "spaces" / "10005" / "npc_100000" / "npc.json").read_text(encoding="utf-8"),
-            )
-            self.assertFalse(stale_slot_file.exists(), "Stale files inside winning character slot must be wiped")
-            self.assertFalse(stale_other_npc.exists(), "Stale non-overlapping character slots must be wiped")
+            self.assertFalse(ov_root.exists(), "v1.3.0 DeployMods must remove legacy _fanchen_override directory")
+            self.assertFalse(stale_slot_file.exists())
+            self.assertFalse(stale_other_npc.exists())
             self.assertTrue(interop_sentinel.is_file(), "BepInEx/interop must remain untouched")
 
             # 6) Both pending_ops.json files deleted; catalog & state written with 37-NPC Chinese names (苏倾盏)
@@ -509,8 +502,9 @@ class TestV2WorkshopAndStandaloneEngine(unittest.TestCase):
             self.assertTrue((plugins_dir / "LocalModManager.Abstractions.dll").is_file())
             self.assertTrue((plugins_dir / "A1Tts.Contracts.dll").is_file())
             self.assertTrue((plugins_dir / "BuWenFanChen.Contracts.dll").is_file())
-            self.assertTrue((ws.workshop_dir / "3800000001" / "mod.json.fanchen_disabled").is_file())
-            self.assertFalse(ov_root.exists(), "_fanchen_override should be cleaned when only 1 UGC pack remains active")
+            self.assertTrue((ws.workshop_dir / "3800000001" / "mod.json").is_file(), "v1.3.0 must NOT rename Workshop mod.json")
+            self.assertFalse((ws.workshop_dir / "3800000001" / "mod.json.fanchen_disabled").exists())
+            self.assertFalse(ov_root.exists())
 
     # ------------------------------------------------------------------
     # 2. Pure C# RestartHelper Save Backup Restore & Vanilla Rescue
@@ -917,7 +911,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
                 appdata_dir=ws.appdata_dir,
                 manager_data_dir=ws.manager_data_dir,
             )
-            self.assertEqual(APP_VERSION, "1.2.1")
+            self.assertEqual(APP_VERSION, "1.3.0")
             gateway = LocalAIGateway(host="127.0.0.1", port=0, use_system_proxy=False)
             app = create_app(paths=paths, gateway=gateway, host="127.0.0.1", port=0, workshop_opener=mock_opener)
             app.start_in_background()
@@ -926,7 +920,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
                 code, status_res = _http_get_json(f"{base}/api/status")
                 self.assertEqual(code, 200)
-                self.assertEqual(status_res["version"], "1.2.1")
+                self.assertEqual(status_res["version"], "1.3.0")
 
                 # Browse: toprated + all
                 code, browse_res = _http_get_json(f"{base}/api/workshop/browse?sort=toprated&category=all&page=1")
@@ -1163,7 +1157,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
         # 6) Verify UguiFactory procedural star sprite, WorkshopThumbnailCache 64-LRU eviction, and v2.0 6-section flagship UI
         plugin_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Plugin.cs").read_text(encoding="utf-8")
-        self.assertIn('PluginVersion = "1.2.1"', plugin_text)
+        self.assertIn('PluginVersion = "1.3.0"', plugin_text)
 
         factory_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "UI" / "UguiFactory.cs").read_text(encoding="utf-8")
         self.assertIn("public static Sprite GetStarSprite()", factory_text)
@@ -1177,7 +1171,9 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
         thumb_cache_text = (
             INGAME_SRC_DIR / "FanChenModManager.InGame" / "Services" / "WorkshopThumbnailCache.cs"
         ).read_text(encoding="utf-8")
-        self.assertIn("MaxCachedSprites = 64", thumb_cache_text)
+        self.assertIn("MaxCachedSprites = 256", thumb_cache_text)
+        self.assertIn("HasAnyLiveBoundImage", thumb_cache_text)
+        self.assertIn("EvictUnreferencedEntriesOnMainThread", thumb_cache_text)
         self.assertIn("UnityEngine.Object.Destroy", thumb_cache_text)
         self.assertIn("imw=", thumb_cache_text)
 

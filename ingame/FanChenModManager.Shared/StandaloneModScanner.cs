@@ -247,17 +247,51 @@ public static class StandaloneModScanner
         List<StandaloneModRecord> extraInstalled = ScanInstalledPlugins(paths, mods, resolvedRules);
         mods.AddRange(extraInstalled);
 
-        // 5. Apply persisted enabled state
+        // 5. Apply persisted enabled state & reconcile native_ugc Deployed against native_registry_prefs / disabled_ugc_mods
+        var manifestDisabledNativeIds = new HashSet<string>(StringComparer.Ordinal);
+        JsonObject? manifestObj = StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveManifestPath);
+        if (manifestObj?["native_registry_prefs"] is JsonObject nrp &&
+            nrp["disabled_packages_v1"] is JsonArray disArr)
+        {
+            foreach (string nid in StandaloneJsonHelper.ReadStringList(disArr))
+            {
+                manifestDisabledNativeIds.Add(nid);
+            }
+        }
+        if (manifestObj?["disabled_ugc_mods"] is JsonObject disUgcObj)
+        {
+            foreach (var kv in disUgcObj)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    manifestDisabledNativeIds.Add(kv.Key);
+                }
+                string? val = StandaloneJsonHelper.GetString(disUgcObj, kv.Key);
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    manifestDisabledNativeIds.Add(val!.Trim());
+                }
+            }
+        }
+
         foreach (StandaloneModRecord mod in mods)
         {
-            mod.CategoryLabel = CategoryLabelForType(mod.ModType);
+            mod.CategoryLabel = CategoryLabelForMod(mod);
+            if (mod.IsNativeUgc)
+            {
+                string effectiveNativeId = !string.IsNullOrWhiteSpace(mod.NativeModId) ? mod.NativeModId : mod.Id;
+                bool disabledInManifest = manifestDisabledNativeIds.Contains(effectiveNativeId) ||
+                                          manifestDisabledNativeIds.Contains(mod.Id);
+                mod.Deployed = !mod.IsUgcDisabledOnDisk && !disabledInManifest;
+            }
+
             if (enabledMap.TryGetValue(mod.Id, out bool explicitEnabled))
             {
                 mod.Enabled = explicitEnabled;
             }
             else if (mod.IsNativeUgc)
             {
-                mod.Enabled = !mod.IsUgcDisabledOnDisk;
+                mod.Enabled = mod.Deployed;
             }
             else
             {
@@ -864,25 +898,44 @@ public static class StandaloneModScanner
         string quotedId = Uri.EscapeDataString(modId);
         string folderName = Path.GetFileName(modDir.TrimEnd('\\', '/'));
 
-        // 1. Native UGC: active mod.json OR disabled mod.json.fanchen_disabled
+        // 1. Native UGC: active mod.json OR legacy disabled mod.json.fanchen_disabled
+        // Guardrail (v1.3.0): Mixed packages like YanLing 1.4.3 that contain Payload/ or BepInEx/ plus an empty
+        // `units: []` mod.json (and zero spaces/cine/assets/tables) MUST fall through to code-mod classification!
         (string? modJsonPath, string? spacesDir, bool isUgcDisabled) = LocateUgcManifestAndSpaces(modDir);
         if (modJsonPath != null)
         {
             JsonObject? meta = StandaloneJsonHelper.TryParseJsonObjectFile(modJsonPath);
-            bool validUgc = (meta != null && (meta.ContainsKey("schemaVersion") || meta.ContainsKey("modId")))
-                            || (!string.IsNullOrWhiteSpace(spacesDir) && Directory.Exists(spacesDir));
+            bool hasSpaces = !string.IsNullOrWhiteSpace(spacesDir) && Directory.Exists(spacesDir);
+            bool hasCine = FindChildCaseInsensitive(modDir, "cine", expectDirectory: true) != null;
+            bool hasAssets = FindChildCaseInsensitive(modDir, "assets", expectDirectory: true) != null;
+            bool hasTables = FindChildCaseInsensitive(modDir, "tables", expectDirectory: true) != null;
+            bool hasDeclaredUnits = meta?["units"] is JsonArray unitsArr && unitsArr.Count > 0;
+            bool hasRealUgcContent = hasSpaces || hasCine || hasAssets || hasTables || hasDeclaredUnits;
+
+            bool hasCodeModPayload =
+                FindChildCaseInsensitive(modDir, "Payload", expectDirectory: true) != null ||
+                FindChildCaseInsensitive(modDir, "BepInEx", expectDirectory: true) != null ||
+                HasMirrorBepInExChild(modDir);
+
+            bool validUgc = (hasRealUgcContent || (!hasCodeModPayload && meta != null && (meta.ContainsKey("schemaVersion") || meta.ContainsKey("modId"))));
             if (validUgc)
             {
                 List<(string SpaceId, string NpcFolder, string SlotDir)> rawSlots = ScanUgcRawSlots(spacesDir);
                 List<string> ugcTargets = rawSlots.Select(s => $"spaces/{s.SpaceId}/{s.NpcFolder}").ToList();
+                List<string> ugcSubtypes = DetectUgcSubtypes(hasSpaces, hasCine, hasAssets, hasTables, meta);
+                bool affectsSave = ugcSubtypes.Contains("TablePatch", StringComparer.OrdinalIgnoreCase);
+                string nativeModId = (StandaloneJsonHelper.GetString(meta, "modId") ?? "").Trim();
 
                 string name = (
                     StandaloneJsonHelper.GetString(meta, "name") ??
                     StandaloneJsonHelper.GetString(meta, "title") ??
                     StandaloneJsonHelper.GetString(meta, "modName") ??
-                    StandaloneJsonHelper.GetString(meta, "modId") ??
-                    folderName
+                    nativeModId
                 ).Trim();
+                if (string.IsNullOrEmpty(name))
+                {
+                    name = folderName;
+                }
                 string version = (
                     StandaloneJsonHelper.GetString(meta, "version") ??
                     StandaloneJsonHelper.GetString(meta, "modVersion") ??
@@ -909,14 +962,24 @@ public static class StandaloneModScanner
                     }
                 }
 
+                string ugcCatLabel = affectsSave
+                    ? "配表修改"
+                    : (ugcSubtypes.Contains("CineVideo", StringComparer.OrdinalIgnoreCase) &&
+                       !ugcSubtypes.Contains("NpcAvatar", StringComparer.OrdinalIgnoreCase)
+                        ? "过场影像"
+                        : (ugcSubtypes.Contains("AssetOverride", StringComparer.OrdinalIgnoreCase) &&
+                           !ugcSubtypes.Contains("NpcAvatar", StringComparer.OrdinalIgnoreCase)
+                            ? "资源替换"
+                            : "角色外观"));
+
                 return new StandaloneModRecord
                 {
                     Id = modId,
-                    Name = string.IsNullOrEmpty(name) ? folderName : name,
+                    Name = name,
                     Source = source,
                     WorkshopId = workshopId,
                     ModType = "native_ugc",
-                    CategoryLabel = "角色外观",
+                    CategoryLabel = ugcCatLabel,
                     Version = version,
                     Author = author,
                     Priority = rawPrio,
@@ -926,6 +989,9 @@ public static class StandaloneModScanner
                     Enabled = !isUgcDisabled,
                     Deployed = !isUgcDisabled,
                     IsUgcDisabledOnDisk = isUgcDisabled,
+                    NativeModId = nativeModId,
+                    UgcSubtypes = ugcSubtypes,
+                    AffectsSave = affectsSave,
                     Component = component,
                     UgcTargets = ugcTargets,
                     CoverFile = resolvedCover,
@@ -1105,7 +1171,9 @@ public static class StandaloneModScanner
         {
             rootDlls = Directory.GetFiles(modDir, "*.dll", SearchOption.TopDirectoryOnly)
                 .Select(Path.GetFileName)
-                .Where(n => !string.IsNullOrEmpty(n))
+                .Where(n => !string.IsNullOrEmpty(n) &&
+                            !n!.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                            !IsBackupArtifactName(n!))
                 .Select(n => n!)
                 .ToList();
         }
@@ -1136,12 +1204,40 @@ public static class StandaloneModScanner
                     PluginDirs = new List<string> { primaryStem },
                     Contracts = contracts,
                     DllFiles = nonContracts,
-                    HasBundledBepInEx = HasBundledBepInExDirectory(modDir),
+                    HasBundledBepInEx = HasBundledBepInExDirectory(modDir) || HasPureBaselineZipInRoot(modDir),
                     CoverFile = rootCover,
                     CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                     HasReadme = dirReadme != null,
                 };
             }
+        }
+
+        // 5b. Direct plugin DLL(s) placed in a first-level plugin subdirectory (e.g. 01-插件/*.dll, plugin/*.dll, plugins/*.dll)
+        // Handles real Workshop packages like 3848562250 that bundle BepInEx-runtime.zip + 01-插件/*.dll + 02-素材模板/ + 05-源码/.
+        SubdirDirectPluginInfo? subdirDirectInfo = InspectDirectPluginSubdirs(modDir, rules);
+        if (subdirDirectInfo != null)
+        {
+            string primaryStem = subdirDirectInfo.PluginDirs[0];
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = primaryStem,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "bepinex_direct",
+                CategoryLabel = "功能扩展",
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Component = component,
+                PluginDirs = subdirDirectInfo.PluginDirs,
+                Contracts = subdirDirectInfo.Contracts,
+                DllFiles = subdirDirectInfo.DllFiles,
+                HasBundledBepInEx = HasBundledBepInExDirectory(modDir) || HasPureBaselineZipInRoot(modDir),
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+            };
         }
 
         // 6. External standalone tool: contains .exe without BepInEx/plugins/
@@ -1214,6 +1310,199 @@ public static class StandaloneModScanner
             Component = component,
             HasReadme = dirReadme != null,
             Summary = "未识别结构的模组目录。",
+        };
+    }
+
+    private sealed class SubdirDirectPluginInfo
+    {
+        public List<string> PluginDirs { get; init; } = new();
+        public List<string> Contracts { get; init; } = new();
+        public List<string> DllFiles { get; init; } = new();
+    }
+
+    internal static bool IsPureBaselineZipFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+        string low = fileName!.Trim().ToLowerInvariant();
+        if (!low.EndsWith(".zip", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return low.StartsWith("bepinex-runtime", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex_runtime", StringComparison.Ordinal) ||
+               low.StartsWith("unity-libs", StringComparison.Ordinal) ||
+               low.StartsWith("unity_libs", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex-il2cpp", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex_il2cpp", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex-unity", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex_unity", StringComparison.Ordinal);
+    }
+
+    internal static bool IsBackupArtifactName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+        string low = name!.Trim().ToLowerInvariant();
+        return low.Contains(".bak", StringComparison.Ordinal) ||
+               low.EndsWith(".backup", StringComparison.Ordinal) ||
+               low.EndsWith(".old", StringComparison.Ordinal);
+    }
+
+    internal static bool IsExcludedDirectPluginSubdirName(string? folderName)
+    {
+        if (string.IsNullOrWhiteSpace(folderName))
+        {
+            return true;
+        }
+        string clean = folderName!.Trim();
+        string low = clean.ToLowerInvariant();
+        if (clean.StartsWith(".", StringComparison.Ordinal) || IsBackupArtifactName(clean))
+        {
+            return true;
+        }
+        if (low is "05-源码" or "源码" or "源代码" or "source" or "src" or "bepinex" or "dotnet" or
+            "docs" or "doc" or "licenses" or "03-工具" or "tools" or "tool" or "02-素材模板" or
+            "04-说明" or "04-文档" or "backup" or "backups" or "spaces" or "cine" or "assets" or "tables")
+        {
+            return true;
+        }
+        if (low.Contains("源码", StringComparison.Ordinal) ||
+            low.Contains("source", StringComparison.Ordinal) ||
+            low.Contains("素材模板", StringComparison.Ordinal) ||
+            low.Contains("工具", StringComparison.Ordinal) ||
+            low.Contains("backup", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool IsPreferredPluginSubdirName(string folderName)
+    {
+        string low = (folderName ?? "").Trim().ToLowerInvariant();
+        return low is "01-插件" or "插件" or "plugin" or "plugins" ||
+               low.Contains("插件", StringComparison.Ordinal) ||
+               low.Contains("plugin", StringComparison.Ordinal);
+    }
+
+    private static bool HasPureBaselineZipInRoot(string modDir)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(modDir, "*.zip", SearchOption.TopDirectoryOnly)
+                .Any(f => IsPureBaselineZipFileName(Path.GetFileName(f)));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static SubdirDirectPluginInfo? InspectDirectPluginSubdirs(string modDir, StandaloneNpcAndRulesDb rules)
+    {
+        string[] childDirs;
+        try
+        {
+            childDirs = Directory.GetDirectories(modDir);
+        }
+        catch
+        {
+            return null;
+        }
+
+        List<string> candidates = childDirs
+            .Where(d => !IsExcludedDirectPluginSubdirName(Path.GetFileName(d)))
+            .OrderBy(d => IsPreferredPluginSubdirName(Path.GetFileName(d)) ? 0 : 1)
+            .ThenBy(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var pluginDirs = new List<string>();
+        var pluginDirsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var contracts = new List<string>();
+        var contractsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dllFiles = new List<string>();
+
+        foreach (string childDir in candidates)
+        {
+            string childName = Path.GetFileName(childDir);
+            string[] dlls;
+            try
+            {
+                dlls = Directory.GetFiles(childDir, "*.dll", SearchOption.TopDirectoryOnly);
+                Array.Sort(dlls, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+            }
+            catch
+            {
+                continue;
+            }
+
+            var localNonContracts = new List<string>();
+            var localContracts = new List<string>();
+            foreach (string dllPath in dlls)
+            {
+                string fname = Path.GetFileName(dllPath);
+                if (string.IsNullOrWhiteSpace(fname) ||
+                    fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                    IsBackupArtifactName(fname))
+                {
+                    continue;
+                }
+                if (rules.IsSharedContract(fname))
+                {
+                    localContracts.Add(fname);
+                }
+                else
+                {
+                    localNonContracts.Add(fname);
+                }
+            }
+
+            if (localNonContracts.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (string c in localContracts)
+            {
+                if (contractsSeen.Add(c))
+                {
+                    contracts.Add(c);
+                }
+            }
+
+            foreach (string dllName in localNonContracts)
+            {
+                string rel = $"{childName}/{dllName}";
+                dllFiles.Add(rel);
+                string stem = Path.GetFileNameWithoutExtension(dllName);
+                if (!string.IsNullOrWhiteSpace(stem) && pluginDirsSeen.Add(stem))
+                {
+                    pluginDirs.Add(stem);
+                }
+            }
+
+            // If we hit a dedicated plugin subdirectory (like 01-插件 / plugins), stop here so sibling folders don't bleed in
+            if (IsPreferredPluginSubdirName(childName))
+            {
+                break;
+            }
+        }
+
+        if (dllFiles.Count == 0 || pluginDirs.Count == 0)
+        {
+            return null;
+        }
+
+        return new SubdirDirectPluginInfo
+        {
+            PluginDirs = pluginDirs,
+            Contracts = contracts,
+            DllFiles = dllFiles,
         };
     }
 
@@ -1459,8 +1748,14 @@ public static class StandaloneModScanner
                 fileEntries++;
             }
             string norm = entryName.TrimStart('/');
+            bool isBaselinePath =
+                norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
+                norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase) ||
+                norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase);
+
             int idx = norm.IndexOf("bepinex/plugins/", StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0)
+            if (idx >= 0 && !isBaselinePath)
             {
                 hasBepInExPlugins = true;
                 string prefix = norm.Substring(0, idx);
@@ -1472,7 +1767,9 @@ public static class StandaloneModScanner
                     if (parts.Length == 1 && !isDir)
                     {
                         string fname = parts[0];
-                        if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                            !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                            !IsBackupArtifactName(fname))
                         {
                             if (rules.IsSharedContract(fname))
                             {
@@ -1486,10 +1783,21 @@ public static class StandaloneModScanner
                     }
                     else if (parts.Length >= 2)
                     {
-                        pluginDirs.Add(parts[0]);
-                        if (!isDir && parts[^1].EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        string fname = parts[^1];
+                        if (!isDir &&
+                            fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                            !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                            !IsBackupArtifactName(fname))
                         {
-                            dllFiles.Add(parts[^1]);
+                            pluginDirs.Add(parts[0]);
+                            if (rules.IsSharedContract(fname))
+                            {
+                                contracts.Add(fname);
+                            }
+                            else
+                            {
+                                dllFiles.Add(fname);
+                            }
                         }
                     }
                 }
@@ -1511,6 +1819,7 @@ public static class StandaloneModScanner
                 norm.EndsWith("/doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
                 norm.Equals("doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
                 norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
+                norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
                 norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase) ||
                 norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase))
             {
@@ -1518,7 +1827,13 @@ public static class StandaloneModScanner
             }
         }
 
-        if (!hasBepInExPlugins)
+        // Guardrail: Pure-baseline archives (e.g. BepInEx-runtime.zip, unity-libs-*.zip) with an empty
+        // BepInEx/plugins/ folder and zero non-baseline plugin DLLs MUST NOT be classified as bepinex_zip!
+        if (!hasBepInExPlugins || (dllFiles.Count == 0 && contracts.Count == 0))
+        {
+            return null;
+        }
+        if (IsPureBaselineZipFileName(Path.GetFileName(zipPath)) && dllFiles.Count == 0)
         {
             return null;
         }
@@ -2380,7 +2695,9 @@ public static class StandaloneModScanner
             {
                 if (wm.DllFiles.Any(d =>
                         d.Equals(fname, StringComparison.OrdinalIgnoreCase) ||
-                        d.Equals($"{stem}.dll", StringComparison.OrdinalIgnoreCase)))
+                        d.Equals($"{stem}.dll", StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(d).Equals(fname, StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(d).Equals($"{stem}.dll", StringComparison.OrdinalIgnoreCase)))
                 {
                     wm.Deployed = isActive;
                     wm.IsDisabledOnDisk = isDisabled;
@@ -2751,6 +3068,109 @@ public static class StandaloneModScanner
             // Return partial stats safely
         }
         return (totalSize, count);
+    }
+
+    private static bool HasMirrorBepInExChild(string modDir)
+    {
+        try
+        {
+            foreach (string child in Directory.GetDirectories(modDir))
+            {
+                string? subBep = FindChildCaseInsensitive(child, "BepInEx", expectDirectory: true);
+                if (subBep != null && FindChildCaseInsensitive(subBep, "plugins", expectDirectory: true) != null)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore probe errors
+        }
+        return false;
+    }
+
+    private static List<string> DetectUgcSubtypes(
+        bool hasSpaces,
+        bool hasCine,
+        bool hasAssets,
+        bool hasTables,
+        JsonObject? meta)
+    {
+        var subtypes = new List<string>();
+        void AddUnique(string s)
+        {
+            if (!subtypes.Contains(s, StringComparer.OrdinalIgnoreCase))
+            {
+                subtypes.Add(s);
+            }
+        }
+
+        if (hasSpaces) AddUnique("NpcAvatar");
+        if (hasCine) AddUnique("CineVideo");
+        if (hasAssets) AddUnique("AssetOverride");
+        if (hasTables) AddUnique("TablePatch");
+
+        if (meta?["units"] is JsonArray unitsArr)
+        {
+            foreach (JsonNode? n in unitsArr)
+            {
+                if (n is JsonObject uo)
+                {
+                    string kind = (StandaloneJsonHelper.GetString(uo, "kind")
+                                   ?? StandaloneJsonHelper.GetString(uo, "type")
+                                   ?? "").Trim();
+                    string relDir = (StandaloneJsonHelper.GetString(uo, "rootDir")
+                                     ?? StandaloneJsonHelper.GetString(uo, "path")
+                                     ?? "").Replace('\\', '/').TrimStart('/');
+                    if (kind.Equals("NpcAvatar", StringComparison.OrdinalIgnoreCase) ||
+                        relDir.StartsWith("spaces/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddUnique("NpcAvatar");
+                    }
+                    else if (kind.Equals("CineVideo", StringComparison.OrdinalIgnoreCase) ||
+                             relDir.StartsWith("cine/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddUnique("CineVideo");
+                    }
+                    else if (kind.Equals("AssetOverride", StringComparison.OrdinalIgnoreCase) ||
+                             relDir.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddUnique("AssetOverride");
+                    }
+                    else if (kind.Equals("TablePatch", StringComparison.OrdinalIgnoreCase) ||
+                             relDir.StartsWith("tables/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddUnique("TablePatch");
+                    }
+                }
+            }
+        }
+
+        return subtypes;
+    }
+
+    private static string CategoryLabelForMod(StandaloneModRecord mod)
+    {
+        if (mod.IsNativeUgc)
+        {
+            if (mod.AffectsSave || mod.UgcSubtypes.Contains("TablePatch", StringComparer.OrdinalIgnoreCase))
+            {
+                return "配表修改";
+            }
+            if (mod.UgcSubtypes.Contains("CineVideo", StringComparer.OrdinalIgnoreCase) &&
+                !mod.UgcSubtypes.Contains("NpcAvatar", StringComparer.OrdinalIgnoreCase))
+            {
+                return "过场影像";
+            }
+            if (mod.UgcSubtypes.Contains("AssetOverride", StringComparer.OrdinalIgnoreCase) &&
+                !mod.UgcSubtypes.Contains("NpcAvatar", StringComparer.OrdinalIgnoreCase))
+            {
+                return "资源替换";
+            }
+            return "角色外观";
+        }
+        return CategoryLabelForType(mod.ModType);
     }
 
     private static string CategoryLabelForType(string modType)

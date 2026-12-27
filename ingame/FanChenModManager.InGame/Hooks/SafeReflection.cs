@@ -49,7 +49,12 @@ public static class SafeReflection
             }
         }
 
-        string interopDir = Path.Combine(Paths.BepInExRootPath, "interop");
+        string? bepRoot = Paths.BepInExRootPath;
+        if (string.IsNullOrWhiteSpace(bepRoot))
+        {
+            return null;
+        }
+        string interopDir = Path.Combine(bepRoot, "interop");
         foreach (string hint in interopAssemblyHints)
         {
             if (string.IsNullOrWhiteSpace(hint))

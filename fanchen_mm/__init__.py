@@ -1,8 +1,8 @@
-"""凡尘模组盒子 (FanChenModManager) v1.2.1 — Core Engine & Steam Workshop Package."""
+"""凡尘模组盒子 (FanChenModManager) v1.3.0 — Core Engine & Steam Workshop Package."""
 
 from __future__ import annotations
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 from .backups import create_backup, delete_backup, list_backups, restore_backup
 from .config_editor import (
@@ -11,11 +11,20 @@ from .config_editor import (
     read_config_detail,
     update_config_values,
 )
+from .config_sync import (
+    detect_ai_provider,
+    sanitize_ainpc_custom_for_provider,
+)
 from .conflicts import analyze_conflicts
 from .deployer import (
+    NATIVE_PREF_DISABLED_PACKAGES_KEY,
+    NATIVE_PREF_ENABLED_ENTRIES_KEY,
+    NATIVE_PREF_MOD_ORDER_KEY,
+    NATIVE_REGISTRY_SUBKEY,
     apply_conflict_fix,
     apply_pending_operations,
     apply_profile,
+    build_native_mod_registry_prefs,
     clean_interop,
     compute_dirty_state,
     compute_mod_source_fingerprint,
@@ -38,6 +47,7 @@ from .deployer import (
     set_ingame_ui_enabled,
     set_ugc_priority,
     set_ugc_winner,
+    sync_native_mod_registry_prefs,
     write_bridge_config,
 )
 from .models import ConflictItem, DeployResult, ModInfo, ProfileInfo
@@ -131,6 +141,12 @@ __all__ = [
     # conflicts
     "analyze_conflicts",
     # deployer, UGC, local import, auto-fix & M2 in-game bridge
+    "NATIVE_REGISTRY_SUBKEY",
+    "NATIVE_PREF_ENABLED_ENTRIES_KEY",
+    "NATIVE_PREF_MOD_ORDER_KEY",
+    "NATIVE_PREF_DISABLED_PACKAGES_KEY",
+    "build_native_mod_registry_prefs",
+    "sync_native_mod_registry_prefs",
     "load_state",
     "save_state",
     "load_manifest",
@@ -157,7 +173,9 @@ __all__ = [
     "write_bridge_config",
     "export_ingame_catalog",
     "apply_pending_operations",
-    # config_editor
+    # config_editor & config_sync
+    "detect_ai_provider",
+    "sanitize_ainpc_custom_for_provider",
     "list_config_files",
     "read_config_detail",
     "update_config_values",

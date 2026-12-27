@@ -17,12 +17,12 @@ namespace FanChenModManager.InGame.Services;
 ///   with atomic writes (*.tmp.&lt;guid&gt; + File.Move overwrite) and throttled background trim to 40 MB
 /// - ZERO main-thread disk I/O or directory scanning; all disk read/write/prune executes inside Task.Run
 /// - Dark warm-obsidian PlaceholderTint (#1C1915) preventing #FFFFFF white flashes
-/// - 64-sprite in-memory LRU cache explicitly calling UnityEngine.Object.Destroy on evicted textures
+/// - 256-sprite reference-aware in-memory LRU cache calling UnityEngine.Object.Destroy only on unreferenced evicted textures
 /// - Top-12 background thumbnail prefetch via PrefetchThumbnails(...)
 /// </summary>
 public sealed class WorkshopThumbnailCache
 {
-    public const int MaxCachedSprites = 64;
+    public const int MaxCachedSprites = 256;
     public const int DefaultThumbSize = 180;
     public const int DefaultMaxUploadsPerFrame = 5;
     public const int DefaultPrefetchCount = 12;
@@ -58,11 +58,12 @@ public sealed class WorkshopThumbnailCache
 
     public static WorkshopThumbnailCache Instance { get; } = new();
 
-    private readonly struct LruEntry
+    private sealed class LruEntry
     {
-        public string CacheKey { get; init; }
-        public Texture2D Texture { get; init; }
-        public Sprite Sprite { get; init; }
+        public string CacheKey { get; init; } = "";
+        public Texture2D Texture { get; init; } = null!;
+        public Sprite Sprite { get; init; } = null!;
+        public List<Image> BoundImages { get; } = new();
     }
 
     private readonly struct MainThreadDecodeJob
@@ -78,6 +79,7 @@ public sealed class WorkshopThumbnailCache
     // Main-thread-only LRU structures
     private readonly Dictionary<string, LinkedListNode<LruEntry>> _lruMap = new(StringComparer.Ordinal);
     private readonly LinkedList<LruEntry> _lruList = new();
+    private bool _pendingDeferredSweep;
 
     // Thread-safe fast mirrors so PrefetchThumbnails can run safely from any thread without locking _lruMap
     private readonly ConcurrentDictionary<string, byte> _ramCachedKeys = new(StringComparer.Ordinal);
@@ -383,7 +385,7 @@ public sealed class WorkshopThumbnailCache
             if (TryTouchLruOnMainThread(localKey, out Sprite? localCached) && localCached != null)
             {
                 _boundKeyByImageId[imageId] = localKey;
-                AssignRealThumbnailSprite(targetImage, localCached);
+                ApplySpriteToTarget(targetImage, localCached, localKey);
                 return;
             }
 
@@ -423,7 +425,7 @@ public sealed class WorkshopThumbnailCache
             TryTouchLruOnMainThread(normalized, out Sprite? hit) &&
             hit != null)
         {
-            AssignRealThumbnailSprite(targetImage, hit);
+            ApplySpriteToTarget(targetImage, hit, normalized);
             return;
         }
 
@@ -451,7 +453,7 @@ public sealed class WorkshopThumbnailCache
                 }
                 if (loadedSprite != null && !loadedSprite.WasCollected)
                 {
-                    AssignRealThumbnailSprite(targetImage, loadedSprite);
+                    ApplySpriteToTarget(targetImage, loadedSprite, normalized);
                 }
             },
             targetWidth,
@@ -482,7 +484,7 @@ public sealed class WorkshopThumbnailCache
             }
             if (loadedSprite != null && !loadedSprite.WasCollected)
             {
-                AssignRealThumbnailSprite(targetImage, loadedSprite);
+                ApplySpriteToTarget(targetImage, loadedSprite, localKey);
             }
             else if (!string.IsNullOrWhiteSpace(fallbackRemoteUrl))
             {
@@ -546,19 +548,96 @@ public sealed class WorkshopThumbnailCache
         targetImage.color = PlaceholderTint;
     }
 
-    private static void AssignRealThumbnailSprite(Image targetImage, Sprite realSprite)
+    private void ApplySpriteToTarget(Image targetImage, Sprite realSprite, string cacheKey)
     {
         targetImage.type = Image.Type.Simple;
         targetImage.sprite = realSprite;
         targetImage.color = Color.white;
+
+        if (string.IsNullOrEmpty(cacheKey) ||
+            !_lruMap.TryGetValue(cacheKey, out LinkedListNode<LruEntry>? node))
+        {
+            return;
+        }
+
+        LruEntry entry = node.Value;
+        if (entry.Sprite == null || entry.Sprite.WasCollected ||
+            realSprite == null || realSprite.WasCollected)
+        {
+            return;
+        }
+
+        int entrySpriteId;
+        int targetId;
+        try
+        {
+            entrySpriteId = entry.Sprite.GetInstanceID();
+            if (entrySpriteId != realSprite.GetInstanceID())
+            {
+                return;
+            }
+            targetId = targetImage.GetInstanceID();
+        }
+        catch
+        {
+            return;
+        }
+
+        bool alreadyTracked = false;
+        for (int i = entry.BoundImages.Count - 1; i >= 0; i--)
+        {
+            Image? existing = entry.BoundImages[i];
+            bool alive = false;
+            int existingId = 0;
+            try
+            {
+                if (existing != null && !existing.WasCollected)
+                {
+                    existingId = existing.GetInstanceID();
+                    Sprite? existingSprite = existing.sprite;
+                    if (existingSprite != null &&
+                        !existingSprite.WasCollected &&
+                        existingSprite.GetInstanceID() == entrySpriteId)
+                    {
+                        alive = true;
+                    }
+                }
+            }
+            catch
+            {
+                alive = false;
+            }
+
+            if (!alive)
+            {
+                entry.BoundImages.RemoveAt(i);
+                continue;
+            }
+
+            if (existingId == targetId)
+            {
+                alreadyTracked = true;
+            }
+        }
+
+        if (!alreadyTracked)
+        {
+            entry.BoundImages.Add(targetImage);
+        }
     }
 
     /// <summary>
     /// Must be called every frame from ModManagerModalHost.Update() on the Unity main thread.
-    /// Decodes downloaded/disk-loaded PNG/JPEG byte buffers into Texture2D + Sprite and runs 64-entry LRU eviction.
+    /// Decodes downloaded/disk-loaded PNG/JPEG byte buffers into Texture2D + Sprite and runs reference-aware LRU eviction.
     /// </summary>
     public void TickMainThreadQueue(int maxUploadsPerFrame = DefaultMaxUploadsPerFrame)
     {
+        if (_pendingDeferredSweep)
+        {
+            _pendingDeferredSweep = false;
+            EvictUnreferencedEntriesOnMainThread();
+        }
+
         int limit = Math.Max(1, maxUploadsPerFrame);
         int processed = 0;
 
@@ -603,6 +682,21 @@ public sealed class WorkshopThumbnailCache
         }
     }
 
+    /// <summary>
+    /// Main-thread eviction sweep for callers (e.g. ModManagerModalHost) to invoke after destroying old tab hierarchies.
+    /// Reclaims unreferenced LRU entries above <see cref="MaxCachedSprites"/> while never destroying sprites still
+    /// displayed by any live UGUI Image (including inactive Keep-Alive tabs). If capacity is still exceeded because
+    /// UnityEngine.Object.Destroy defers finalization to end-of-frame, schedules one deferred sweep on the next frame.
+    /// </summary>
+    public void SweepUnreferencedEvictionsOnMainThread()
+    {
+        EvictUnreferencedEntriesOnMainThread();
+        if (_lruList.Count > MaxCachedSprites)
+        {
+            _pendingDeferredSweep = true;
+        }
+    }
+
     public void ClearFailedCache()
     {
         _failedKeys.Clear();
@@ -610,6 +704,7 @@ public sealed class WorkshopThumbnailCache
 
     public void ClearAll()
     {
+        _pendingDeferredSweep = false;
         _failedKeys.Clear();
         _ramCachedKeys.Clear();
         _boundKeyByImageId.Clear();
@@ -1023,15 +1118,7 @@ public sealed class WorkshopThumbnailCache
             _lruMap[cacheKey] = node;
             _ramCachedKeys[cacheKey] = 1;
 
-            while (_lruList.Count > MaxCachedSprites && _lruList.Last != null)
-            {
-                LinkedListNode<LruEntry> victimNode = _lruList.Last;
-                LruEntry victim = victimNode.Value;
-                _lruList.RemoveLast();
-                _lruMap.Remove(victim.CacheKey);
-                _ramCachedKeys.TryRemove(victim.CacheKey, out _);
-                DestroyEntryOnMainThread(victim);
-            }
+            EvictUnreferencedEntriesOnMainThread(protectedNode: node);
 
             return spr;
         }
@@ -1045,8 +1132,93 @@ public sealed class WorkshopThumbnailCache
         }
     }
 
+    private static bool HasAnyLiveBoundImage(LruEntry entry)
+    {
+        if (entry.BoundImages.Count == 0)
+        {
+            return false;
+        }
+
+        if (entry.Sprite == null || entry.Sprite.WasCollected)
+        {
+            entry.BoundImages.Clear();
+            return false;
+        }
+
+        int entrySpriteId;
+        try
+        {
+            entrySpriteId = entry.Sprite.GetInstanceID();
+        }
+        catch
+        {
+            entry.BoundImages.Clear();
+            return false;
+        }
+
+        for (int i = entry.BoundImages.Count - 1; i >= 0; i--)
+        {
+            Image? img = entry.BoundImages[i];
+            bool alive = false;
+            try
+            {
+                if (img != null && !img.WasCollected)
+                {
+                    Sprite? boundSprite = img.sprite;
+                    if (boundSprite != null &&
+                        !boundSprite.WasCollected &&
+                        boundSprite.GetInstanceID() == entrySpriteId)
+                    {
+                        alive = true;
+                    }
+                }
+            }
+            catch
+            {
+                alive = false;
+            }
+
+            if (!alive)
+            {
+                entry.BoundImages.RemoveAt(i);
+            }
+        }
+
+        return entry.BoundImages.Count > 0;
+    }
+
+    private void EvictUnreferencedEntriesOnMainThread(LinkedListNode<LruEntry>? protectedNode = null)
+    {
+        LinkedListNode<LruEntry>? node = _lruList.Last;
+        while (node != null && _lruList.Count > MaxCachedSprites)
+        {
+            LinkedListNode<LruEntry>? prev = node.Previous;
+            if (node == protectedNode)
+            {
+                node = prev;
+                continue;
+            }
+
+            LruEntry victim = node.Value;
+            if (HasAnyLiveBoundImage(victim))
+            {
+                node = prev;
+                continue;
+            }
+
+            _lruList.Remove(node);
+            _lruMap.Remove(victim.CacheKey);
+            _ramCachedKeys.TryRemove(victim.CacheKey, out _);
+            DestroyEntryOnMainThread(victim);
+
+            node = prev;
+        }
+    }
+
     private static void DestroyEntryOnMainThread(LruEntry entry)
     {
+        entry.BoundImages.Clear();
+
         try
         {
             if (entry.Sprite != null && !entry.Sprite.WasCollected)

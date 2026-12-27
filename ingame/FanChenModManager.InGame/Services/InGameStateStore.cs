@@ -22,9 +22,9 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.2.1 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
-/// StandaloneConflictEngine, StandaloneFullDeployer, and StandaloneSaveAndAiService.
-/// Keeps 100% two-way file parity with Desktop Python while operating 100% standalone when Desktop is closed.
+/// v1.3.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// StandaloneConflictEngine, StandaloneFullDeployer, StandaloneSaveAndAiService, and NativeGameBridgeService.
+/// Keeps 100% two-way file & native WorldApart ModRegistry/SettingsManager parity with Desktop Python.
 /// </summary>
 public sealed class InGameStateStore
 {
@@ -43,11 +43,13 @@ public sealed class InGameStateStore
     public bool IsAiGatewayOnline { get; private set; }
     public bool IsDesktopPanelOnline { get; private set; }
     public bool IsMemoryConsoleOnline { get; private set; }
+    public bool LastAiHotReloaded { get; private set; }
     public string AppDataAiEndpointSummary { get; private set; } = "未检测到配置";
 
     private readonly Dictionary<string, bool> _pendingModEnabled = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _pendingUgcWinners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _readmeCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _hasLocalReadmeCache = new(StringComparer.Ordinal);
     private List<string>? _pendingUgcPriority;
     private string? _pendingProfileName;
     private bool _wroteDraftPendingFile;
@@ -62,6 +64,7 @@ public sealed class InGameStateStore
         Bridge = LoadBridgeConfig();
         StandalonePaths = BuildStandalonePaths(Bridge);
         _readmeCache.Clear();
+        _hasLocalReadmeCache.Clear();
 
         Catalog = ScanLiveCatalogWithFallback(StandalonePaths, Bridge);
         RefreshLiveContractsAndConfigs();
@@ -123,6 +126,15 @@ public sealed class InGameStateStore
             string.Equals(m.Id, $"workshop:{idOrWorkshopId}", StringComparison.OrdinalIgnoreCase));
     }
 
+    public bool HasRealLocalReadme(CatalogModEntry mod)
+    {
+        if (!_hasLocalReadmeCache.ContainsKey(mod.Id))
+        {
+            _ = GetModReadmeText(mod);
+        }
+        return _hasLocalReadmeCache.TryGetValue(mod.Id, out bool hasLocal) && hasLocal;
+    }
+
     public string GetModReadmeText(CatalogModEntry mod)
     {
         if (_readmeCache.TryGetValue(mod.Id, out string? cached))
@@ -131,18 +143,22 @@ public sealed class InGameStateStore
         }
 
         string text = "";
+        bool hasRealDoc = false;
         try
         {
             StandaloneReadmeResult res = StandaloneModScanner.ReadModReadme(StandalonePaths, mod.Id, LiveScan?.Mods);
             if (res.Ok && !string.IsNullOrWhiteSpace(res.Content))
             {
                 text = WorkshopFormatting.SanitizeExternalUgcText(res.Content);
+                hasRealDoc = !string.IsNullOrWhiteSpace(text);
             }
         }
         catch
         {
             // Fallback to summary
         }
+
+        _hasLocalReadmeCache[mod.Id] = hasRealDoc;
 
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -373,6 +389,332 @@ public sealed class InGameStateStore
     {
         _pendingUgcWinners[targetKey] = winnerModId;
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+    }
+
+    // =========================================================================
+    // v1.3.0 Live Zero-Restart Native ModRegistry Bridge Operations
+    // =========================================================================
+
+    public Dictionary<int, (CatalogModEntry? Mod, NativeActiveAvatarInfo Info)> ReconcileNativeActiveAvatars()
+    {
+        var result = new Dictionary<int, (CatalogModEntry? Mod, NativeActiveAvatarInfo Info)>();
+        Dictionary<int, NativeActiveAvatarInfo> liveAvatars = NativeGameBridgeService.GetActiveAvatarsByNpcId();
+        foreach (var kv in liveAvatars)
+        {
+            CatalogModEntry? matched = FindCatalogModByNativeInfo(kv.Value.PublishedFileId, kv.Value.NativeModId);
+            result[kv.Key] = (matched, kv.Value);
+        }
+        return result;
+    }
+
+    public bool ToggleModLiveOrPending(CatalogModEntry mod, bool enabled, out bool appliedLive, out string message)
+    {
+        appliedLive = false;
+        message = "";
+
+        if (mod.IsPureLiveToggleableUgc)
+        {
+            bool liveOk = NativeGameBridgeService.SetUgcPackageEnabledLive(
+                mod.TryGetWorkshopUlong(),
+                mod.NativeModId,
+                enabled,
+                out string liveDetail);
+            if (liveOk)
+            {
+                appliedLive = true;
+                message = liveDetail;
+                _pendingModEnabled.Remove(mod.Id);
+                PersistLiveUgcStateAndManifest(state =>
+                {
+                    if (state["enabled_mods"] is not JsonObject em)
+                    {
+                        em = new JsonObject();
+                        state["enabled_mods"] = em;
+                    }
+                    em[mod.Id] = enabled;
+                });
+                ReloadAll();
+                TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+                return true;
+            }
+        }
+
+        SetModEnabledPending(mod, enabled);
+        message = enabled
+            ? $"已将「{mod.Name}」加入待重启启用队列"
+            : $"已将「{mod.Name}」加入待重启停用队列";
+        return true;
+    }
+
+    public bool SelectUgcWinnerLiveOrPersist(
+        UgcOverlapEntry overlap,
+        string winnerModId,
+        out bool appliedLive,
+        out string message)
+    {
+        appliedLive = false;
+        CatalogModEntry? winnerMod = Catalog.Mods.FirstOrDefault(m =>
+            string.Equals(m.Id, winnerModId, StringComparison.OrdinalIgnoreCase));
+        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(overlap.TargetKey);
+
+        bool liveOk = NativeGameBridgeService.ApplyNpcAvatarSelectionLive(
+            winnerMod?.TryGetWorkshopUlong() ?? 0UL,
+            winnerMod?.NativeModId,
+            overlap.TargetKey,
+            npcId,
+            out string liveDetail);
+
+        if (liveOk)
+        {
+            appliedLive = true;
+            _pendingUgcWinners.Remove(overlap.TargetKey);
+            PersistLiveUgcStateAndManifest(state =>
+            {
+                if (state["ugc_per_npc_overrides"] is not JsonObject perNpc)
+                {
+                    perNpc = new JsonObject();
+                    state["ugc_per_npc_overrides"] = perNpc;
+                }
+                perNpc[overlap.TargetKey] = winnerModId;
+            });
+            ReloadAll();
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+            message = $"已为「{overlap.DisplayName}」即时换装「{winnerMod?.Name ?? winnerModId}」（免重启生效）";
+            return true;
+        }
+
+        SelectUgcWinnerPending(overlap.TargetKey, winnerModId);
+        message = $"已指定「{overlap.DisplayName}」采用「{winnerMod?.Name ?? winnerModId}」立绘（{liveDetail}）";
+        return false;
+    }
+
+    public bool ClearNpcAvatarToVanillaLiveOrPersist(
+        UgcOverlapEntry overlap,
+        out bool appliedLive,
+        out string message)
+    {
+        appliedLive = false;
+        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(overlap.TargetKey);
+
+        bool liveOk = NativeGameBridgeService.ClearNpcAvatarToVanillaLive(npcId, out string liveDetail);
+        if (liveOk)
+        {
+            appliedLive = true;
+            _pendingUgcWinners.Remove(overlap.TargetKey);
+            PersistLiveUgcStateAndManifest(state =>
+            {
+                if (state["ugc_per_npc_overrides"] is JsonObject perNpc)
+                {
+                    perNpc.Remove(overlap.TargetKey);
+                }
+            });
+            ReloadAll();
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+            message = $"已为「{overlap.DisplayName}」恢复官方默认外观（免重启生效）";
+            return true;
+        }
+
+        SelectUgcWinnerPending(overlap.TargetKey, "");
+        message = $"「{overlap.DisplayName}」{liveDetail}";
+        return false;
+    }
+
+    public bool ApplyAllPriorityAvatarsLive(out int appliedCount, out string message)
+    {
+        List<string> fullPriority = GetEffectiveUgcPriority();
+        List<string> enabledPriority = fullPriority
+            .Where(id =>
+            {
+                CatalogModEntry? m = Catalog.Mods.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.Ordinal));
+                return m != null && m.IsNativeUgc && GetEffectiveModEnabled(m);
+            })
+            .ToList();
+
+        var mergedWinners = new Dictionary<string, string>(Catalog.PerNpcOverrides, StringComparer.Ordinal);
+        foreach (var kv in _pendingUgcWinners)
+        {
+            mergedWinners[kv.Key] = kv.Value;
+        }
+
+        bool liveOk = NativeGameBridgeService.ApplyAllPriorityAvatarsLive(
+            enabledPriority,
+            mergedWinners,
+            ResolveCatalogModNativeIdentity,
+            out appliedCount,
+            out message);
+
+        if (liveOk)
+        {
+            _pendingUgcPriority = null;
+            _pendingUgcWinners.Clear();
+            PersistLiveUgcStateAndManifest(state =>
+            {
+                state["ugc_priority"] = StandaloneJsonHelper.ToJsonArray(fullPriority);
+                var perNpcObj = new JsonObject();
+                foreach (var kv in mergedWinners)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        perNpcObj[kv.Key] = kv.Value;
+                    }
+                }
+                state["ugc_per_npc_overrides"] = perNpcObj;
+            });
+            ReloadAll();
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+        }
+        return liveOk;
+    }
+
+    public bool TryApplyProfileAvatarsLive(CatalogProfileEntry profile, out int appliedCount, out string summary)
+    {
+        appliedCount = 0;
+        summary = "";
+        if (!NativeGameBridgeService.IsNativeModRegistryAvailable())
+        {
+            return false;
+        }
+
+        var enabledSet = new HashSet<string>(profile.EnabledIds, StringComparer.Ordinal);
+        foreach (CatalogModEntry mod in Catalog.Mods)
+        {
+            if (!mod.IsPureLiveToggleableUgc)
+            {
+                continue;
+            }
+            bool want = enabledSet.Contains(mod.Id);
+            if (NativeGameBridgeService.SetUgcPackageEnabledLive(mod.TryGetWorkshopUlong(), mod.NativeModId, want, out _))
+            {
+                _pendingModEnabled.Remove(mod.Id);
+            }
+        }
+
+        List<string> enabledPriority = GetEffectiveUgcPriority()
+            .Where(id => enabledSet.Contains(id))
+            .ToList();
+
+        var mergedWinners = new Dictionary<string, string>(Catalog.PerNpcOverrides, StringComparer.Ordinal);
+        foreach (var kv in _pendingUgcWinners)
+        {
+            mergedWinners[kv.Key] = kv.Value;
+        }
+
+        bool ok = NativeGameBridgeService.ApplyAllPriorityAvatarsLive(
+            enabledPriority,
+            mergedWinners,
+            ResolveCatalogModNativeIdentity,
+            out appliedCount,
+            out summary);
+
+        if (ok)
+        {
+            PersistLiveUgcStateAndManifest(state =>
+            {
+                if (state["enabled_mods"] is not JsonObject em)
+                {
+                    em = new JsonObject();
+                    state["enabled_mods"] = em;
+                }
+                foreach (CatalogModEntry mod in Catalog.Mods)
+                {
+                    if (mod.IsPureLiveToggleableUgc)
+                    {
+                        em[mod.Id] = enabledSet.Contains(mod.Id);
+                    }
+                }
+            });
+        }
+
+        return ok;
+    }
+
+    private (ulong PublishedFileId, string? NativeModId) ResolveCatalogModNativeIdentity(string catalogId)
+    {
+        CatalogModEntry? mod = Catalog.Mods.FirstOrDefault(m =>
+            string.Equals(m.Id, catalogId, StringComparison.OrdinalIgnoreCase));
+        if (mod != null)
+        {
+            return (mod.TryGetWorkshopUlong(), string.IsNullOrWhiteSpace(mod.NativeModId) ? null : mod.NativeModId);
+        }
+        if (catalogId.StartsWith("workshop:", StringComparison.OrdinalIgnoreCase) &&
+            ulong.TryParse(catalogId.Substring("workshop:".Length).Trim(), out ulong wid))
+        {
+            return (wid, null);
+        }
+        return (0UL, catalogId);
+    }
+
+    private CatalogModEntry? FindCatalogModByNativeInfo(ulong publishedFileId, string? nativeModId)
+    {
+        if (!string.IsNullOrWhiteSpace(nativeModId))
+        {
+            CatalogModEntry? byNative = Catalog.Mods.FirstOrDefault(m =>
+                string.Equals(m.NativeModId, nativeModId, StringComparison.OrdinalIgnoreCase));
+            if (byNative != null)
+            {
+                return byNative;
+            }
+        }
+        if (publishedFileId > 0UL)
+        {
+            return Catalog.Mods.FirstOrDefault(m => m.TryGetWorkshopUlong() == publishedFileId);
+        }
+        return null;
+    }
+
+    private void PersistLiveUgcStateAndManifest(Action<JsonObject> mutateState)
+    {
+        try
+        {
+            StandalonePaths.FillFallbacks();
+            string statePath = StandalonePaths.EffectiveStatePath;
+            JsonObject state = File.Exists(statePath)
+                ? (StandaloneJsonHelper.TryParseJsonObjectFile(statePath) ?? new JsonObject())
+                : new JsonObject();
+
+            mutateState(state);
+            StandaloneJsonHelper.AtomicWriteJson(statePath, state);
+
+            // Keep deploy_manifest.json in sync so ScanAllMods sees live UGC toggles as already deployed
+            string manifestPath = StandalonePaths.EffectiveManifestPath;
+            JsonObject manifest = File.Exists(manifestPath)
+                ? (StandaloneJsonHelper.TryParseJsonObjectFile(manifestPath) ?? new JsonObject())
+                : new JsonObject();
+
+            List<StandaloneModRecord> ugcMods = LiveScan?.Mods
+                .Where(m => m.IsNativeUgc)
+                .ToList() ?? new List<StandaloneModRecord>();
+
+            if (ugcMods.Count > 0)
+            {
+                NativeRegistryPrefsPayload prefs = StandaloneFullDeployer.BuildNativeRegistryPrefsPayload(ugcMods, state);
+                var disabledUgcMap = new JsonObject();
+                JsonObject? enabledObj = state["enabled_mods"] as JsonObject;
+                foreach (StandaloneModRecord uMod in ugcMods)
+                {
+                    bool want = enabledObj != null
+                        ? StandaloneJsonHelper.GetBool(enabledObj, uMod.Id, uMod.Enabled)
+                        : uMod.Enabled;
+                    if (!want)
+                    {
+                        disabledUgcMap[uMod.Id] = uMod.NativeModId;
+                    }
+                }
+
+                manifest["disabled_ugc_mods"] = disabledUgcMap;
+                manifest["native_registry_prefs"] = new JsonObject
+                {
+                    ["enabled_entries_v2"] = StandaloneJsonHelper.ToJsonArray(prefs.EnabledEntriesV2),
+                    ["mod_order_v1"] = StandaloneJsonHelper.ToJsonArray(prefs.ModOrderV1),
+                    ["disabled_packages_v1"] = StandaloneJsonHelper.ToJsonArray(prefs.DisabledPackagesV1),
+                };
+                StandaloneJsonHelper.AtomicWriteJson(manifestPath, manifest);
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"PersistLiveUgcStateAndManifest skipped: {ex.Message}");
+        }
     }
 
     public void PrepareModRemovalCleanup(CatalogModEntry mod)
@@ -715,12 +1057,20 @@ public sealed class InGameStateStore
     public IReadOnlyList<StandaloneReasoningEffortOption> GetReasoningEffortCatalog() =>
         StandaloneSaveAndAiService.GetReasoningEffortOptions();
 
+    public bool TryReloadGameAiSettingsLive(out string detail)
+    {
+        bool ok = NativeGameBridgeService.ReloadGameAiSettingsLive(out detail);
+        LastAiHotReloaded = ok;
+        return ok;
+    }
+
     public StandaloneAiSettingsSnapshot SwitchAiProviderPreset(string providerId, string? model = null)
     {
         StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.SwitchProviderPreset(
             StandalonePaths,
             providerId,
             model: model);
+        TryReloadGameAiSettingsLive(out _);
         RefreshLiveContractsAndConfigs();
         return snap;
     }
@@ -731,18 +1081,24 @@ public sealed class InGameStateStore
             StandalonePaths,
             providerId,
             rawApiKey);
+        TryReloadGameAiSettingsLive(out _);
         RefreshLiveContractsAndConfigs();
         return snap;
     }
 
-    public StandaloneAiSettingsSnapshot ApplyAiModelAndEffort(string? model = null, string? reasoningEffort = null)
+    public StandaloneAiSettingsSnapshot ApplyAiModelAndEffort(
+        string? model = null,
+        string? reasoningEffort = null,
+        bool? disableThinking = null)
     {
         StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.UpdateAiSettings(
             StandalonePaths,
             model: model,
             apiKey: null,
             reasoningEffort: reasoningEffort,
-            trimUrl: true);
+            trimUrl: true,
+            disableThinking: disableThinking);
+        TryReloadGameAiSettingsLive(out _);
         RefreshLiveContractsAndConfigs();
         return snap;
     }
@@ -846,6 +1202,7 @@ public sealed class InGameStateStore
     public StandaloneAiSettingsSnapshot SyncAiEndpointToLocalGateway(string? model = null)
     {
         StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.SyncToLocalGateway(StandalonePaths, model: model);
+        TryReloadGameAiSettingsLive(out _);
         RefreshLiveContractsAndConfigs();
         return snap;
     }
@@ -853,6 +1210,7 @@ public sealed class InGameStateStore
     public StandaloneAiSettingsSnapshot ApplyRecommendedAiTimeout90s()
     {
         StandaloneAiSettingsSnapshot snap = StandaloneSaveAndAiService.ApplyRecommendedTimeout90s(StandalonePaths);
+        TryReloadGameAiSettingsLive(out _);
         RefreshLiveContractsAndConfigs();
         return snap;
     }
@@ -1443,9 +1801,12 @@ public sealed class InGameStateStore
                 WorkshopId = m.WorkshopId,
                 RuleId = m.RuleId,
                 BepInExGuid = m.BepInExGuid,
+                NativeModId = m.NativeModId ?? "",
                 Name = WorkshopFormatting.SanitizeExternalUgcText(m.Name),
                 ModType = m.ModType,
                 CategoryLabel = m.CategoryLabel,
+                UgcSubtypes = m.UgcSubtypes != null ? new List<string>(m.UgcSubtypes) : new List<string>(),
+                AffectsSave = m.AffectsSave,
                 Version = string.IsNullOrWhiteSpace(m.Version) ? "1.0.0" : m.Version,
                 Author = WorkshopFormatting.SanitizeExternalUgcText(m.Author),
                 Summary = WorkshopFormatting.SanitizeExternalUgcText(m.Summary),
@@ -1653,9 +2014,12 @@ public sealed class InGameStateStore
                         WorkshopId = ReadStr(m, "workshop_id"),
                         RuleId = ReadStr(m, "rule_id"),
                         BepInExGuid = ReadStr(m, "bepinex_guid"),
+                        NativeModId = ReadStr(m, "native_mod_id") ?? "",
                         Name = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "name") ?? id),
                         ModType = modType,
                         CategoryLabel = catLabel,
+                        UgcSubtypes = ReadStrList(m["ugc_subtypes"]),
+                        AffectsSave = ReadBool(m, "affects_save", false),
                         Version = ReadStr(m, "version") ?? "1.0.0",
                         Author = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "author") ?? ""),
                         Summary = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "summary") ?? ""),

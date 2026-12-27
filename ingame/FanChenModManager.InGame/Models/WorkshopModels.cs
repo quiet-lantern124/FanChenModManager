@@ -2,6 +2,41 @@ using System.Text;
 
 namespace FanChenModManager.InGame.Models;
 
+public sealed class WorkshopActiveDownloadEntry
+{
+    public ulong PublishedFileId { get; init; }
+    public string Title { get; set; } = "";
+    public bool IsDownloading { get; init; }
+    public bool IsQueued { get; init; }
+    public long DownloadedBytes { get; init; }
+    public long TotalBytes { get; init; }
+    public int ProgressPercent { get; init; }
+
+    public string FormatCompactItem()
+    {
+        string safeTitle = string.IsNullOrWhiteSpace(Title) ? $"#{PublishedFileId}" : Title;
+        if (safeTitle.Length > 14)
+        {
+            safeTitle = safeTitle.Substring(0, 14) + "...";
+        }
+
+        if (IsDownloading)
+        {
+            if (TotalBytes > 0)
+            {
+                double doneMb = DownloadedBytes / (1024.0 * 1024.0);
+                double totalMb = TotalBytes / (1024.0 * 1024.0);
+                string mbStr = totalMb >= 10.0
+                    ? $"{doneMb:0}/{totalMb:0} MB"
+                    : $"{doneMb:0.0}/{totalMb:0.0} MB";
+                return $"{safeTitle} {ProgressPercent}% ({mbStr})";
+            }
+            return $"{safeTitle} 下载中";
+        }
+        return $"{safeTitle} 排队中";
+    }
+}
+
 public enum WorkshopSortMode
 {
     Trend = 0,

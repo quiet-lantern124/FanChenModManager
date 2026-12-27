@@ -1,3 +1,4 @@
+using FanChenModManager.InGame.Services;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using TMPro;
@@ -575,6 +576,20 @@ public static class UguiFactory
     /// Creates an authentic 1px antique-gold outlined button with strict fixed dimensions (flexibleWidth=0, flexibleHeight=0).
     /// Matches 《不问凡尘》's native 检查连接 / 恢复默认 / 应用 buttons.
     /// </summary>
+    public sealed class PillSwitchHandle
+    {
+        public Button Button { get; init; } = null!;
+        public Image OuterImg { get; init; } = null!;
+        public Image InnerImg { get; init; } = null!;
+        public RectTransform KnobRt { get; init; } = null!;
+        public Image KnobImg { get; init; } = null!;
+
+        public void SetState(bool isOn, bool isPendingRestart = false, bool animate = true)
+        {
+            UpdatePillSwitchVisual(OuterImg, InnerImg, KnobRt, KnobImg, isOn, isPendingRestart, animate);
+        }
+    }
+
     public static (Button Btn, Image Border, Image Fill, TextMeshProUGUI Label) CreateOutlinedButton(
         string name,
         Transform parent,
@@ -584,7 +599,8 @@ public static class UguiFactory
         bool primaryGold = false,
         bool activeState = false,
         float fontSize = InkGoldTheme.FontBadge,
-        Action? onClick = null)
+        Action? onClick = null,
+        bool isOverlayWidget = false)
     {
         Color fillCol = primaryGold
             ? InkGoldTheme.BtnPrimaryFill
@@ -593,6 +609,7 @@ public static class UguiFactory
         Color borderCol = primaryGold
             ? InkGoldTheme.BtnPrimaryBorder
             : (activeState ? InkGoldTheme.CardBorderGold : InkGoldTheme.BtnBorder);
+        Color hoverBorderCol = primaryGold ? InkGoldTheme.TextGold : InkGoldTheme.CardBorderGold;
         Color textCol = primaryGold
             ? InkGoldTheme.BtnPrimaryText
             : (activeState ? InkGoldTheme.TextGold : InkGoldTheme.TextPrimary);
@@ -603,21 +620,21 @@ public static class UguiFactory
         fill.raycastTarget = true;
         Button btn = root.gameObject.AddComponent<Button>();
         btn.targetGraphic = fill;
+        btn.transition = Selectable.Transition.None;
         btn.navigation = new Navigation { mode = Navigation.Mode.None };
 
-        ColorBlock cb = btn.colors;
-        cb.normalColor = Color.white;
-        cb.highlightedColor = new Color(
-            Mathf.Clamp(hoverCol.r / Mathf.Max(0.02f, fillCol.r), 1f, 1.5f),
-            Mathf.Clamp(hoverCol.g / Mathf.Max(0.02f, fillCol.g), 1f, 1.5f),
-            Mathf.Clamp(hoverCol.b / Mathf.Max(0.02f, fillCol.b), 1f, 1.5f),
-            1f);
-        cb.pressedColor = new Color(0.82f, 0.80f, 0.76f, 1f);
-        cb.selectedColor = Color.white;
-        cb.disabledColor = new Color(0.55f, 0.52f, 0.48f, 0.45f);
-        cb.colorMultiplier = 1f;
-        cb.fadeDuration = 0.08f;
-        btn.colors = cb;
+        UiMotionKit.RegisterInteractive(
+            root,
+            border,
+            fill,
+            normalBorder: borderCol,
+            hoverBorder: hoverBorderCol,
+            normalFill: fillCol,
+            hoverFill: hoverCol,
+            pressScale: 0.97f,
+            buttonRef: btn,
+            isOverlayWidget: isOverlayWidget,
+            isSelected: activeState);
 
         TextMeshProUGUI label = CreateText(
             "Label",
@@ -631,7 +648,12 @@ public static class UguiFactory
 
         if (onClick != null)
         {
-            btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(onClick));
+            Action wrappedClick = () =>
+            {
+                NativeGameBridgeService.PlayNativeUiClickSfx();
+                onClick();
+            };
+            btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(wrappedClick));
         }
 
         return (btn, border, fill, label);
@@ -643,26 +665,53 @@ public static class UguiFactory
         RectTransform knobRt,
         Image knobImg,
         bool isOn,
-        bool isPendingRestart = false)
+        bool isPendingRestart = false,
+        bool animate = false)
     {
         const float knobSize = 18f;
-        outerImg.color = isOn
+        Color borderTarget = isOn
             ? InkGoldTheme.SwitchBorderOn
             : (isPendingRestart ? InkGoldTheme.AmberBorder : InkGoldTheme.SwitchBorderOff);
-        innerImg.color = isOn ? InkGoldTheme.SwitchTrackOn : InkGoldTheme.SwitchTrackOff;
-        knobImg.color = isOn ? InkGoldTheme.SwitchKnobOn : InkGoldTheme.SwitchKnobOff;
+        Color trackTarget = isOn ? InkGoldTheme.SwitchTrackOn : InkGoldTheme.SwitchTrackOff;
+        Color knobTarget = isOn ? InkGoldTheme.SwitchKnobOn : InkGoldTheme.SwitchKnobOff;
+        float targetX = isOn ? 37f : 13f;
 
-        knobRt.anchorMin = new Vector2(isOn ? 1f : 0f, 0.5f);
-        knobRt.anchorMax = new Vector2(isOn ? 1f : 0f, 0.5f);
+        // Always keep fixed left-middle anchor (0, 0.5) so AnchoredPosX slides cleanly between 13 and 37
+        knobRt.anchorMin = new Vector2(0f, 0.5f);
+        knobRt.anchorMax = new Vector2(0f, 0.5f);
         knobRt.pivot = new Vector2(0.5f, 0.5f);
         knobRt.sizeDelta = new Vector2(knobSize, knobSize);
-        knobRt.anchoredPosition = new Vector2(isOn ? -13f : 13f, 0f);
+
+        if (animate)
+        {
+            UiMotionKit.TweenAnchoredXSpring(knobRt, targetX, omega: 34f);
+            UiMotionKit.TweenColorExp(outerImg, borderTarget, lambda: 26f);
+            UiMotionKit.TweenColorExp(innerImg, trackTarget, lambda: 26f);
+            UiMotionKit.TweenColorExp(knobImg, knobTarget, lambda: 26f);
+        }
+        else
+        {
+            outerImg.color = borderTarget;
+            innerImg.color = trackTarget;
+            knobImg.color = knobTarget;
+            knobRt.anchoredPosition = new Vector2(targetX, 0f);
+        }
     }
 
     /// <summary>
     /// Procedural high-contrast Jade-Emerald Pill Toggle Switch (50x26 track + 18x18 sliding circular knob).
     /// </summary>
     public static Button CreatePillSwitch(
+        string name,
+        Transform parent,
+        bool isOn,
+        bool isPendingRestart = false,
+        Action? onToggle = null)
+    {
+        return CreatePillSwitchWithHandle(name, parent, isOn, isPendingRestart, onToggle).Button;
+    }
+
+    public static PillSwitchHandle CreatePillSwitchWithHandle(
         string name,
         Transform parent,
         bool isOn,
@@ -692,18 +741,31 @@ public static class UguiFactory
         knobImg.sprite = GetCircleSprite();
         knobImg.raycastTarget = false;
 
-        UpdatePillSwitchVisual(outerImg, innerImg, knobRt, knobImg, isOn, isPendingRestart);
+        UpdatePillSwitchVisual(outerImg, innerImg, knobRt, knobImg, isOn, isPendingRestart, animate: false);
 
         Button btn = outerRt.gameObject.AddComponent<Button>();
         btn.targetGraphic = outerImg;
+        btn.transition = Selectable.Transition.None;
         btn.navigation = new Navigation { mode = Navigation.Mode.None };
 
         if (onToggle != null)
         {
-            btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(onToggle));
+            Action wrappedToggle = () =>
+            {
+                NativeGameBridgeService.PlayNativeUiClickSfx();
+                onToggle();
+            };
+            btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(wrappedToggle));
         }
 
-        return btn;
+        return new PillSwitchHandle
+        {
+            Button = btn,
+            OuterImg = outerImg,
+            InnerImg = innerImg,
+            KnobRt = knobRt,
+            KnobImg = knobImg,
+        };
     }
 
     /// <summary>
@@ -760,12 +822,12 @@ public static class UguiFactory
         scroll.horizontal = false;
         scroll.vertical = true;
         scroll.movementType = ScrollRect.MovementType.Clamped;
-        scroll.scrollSensitivity = 38f;
+        scroll.scrollSensitivity = 0f;
         scroll.inertia = true;
         scroll.decelerationRate = 0.12f;
 
         RectTransform viewportRt = CreateRect("Viewport", rootRt);
-        StretchFull(viewportRt);
+        StretchFull(viewportRt, left: 0f, bottom: 0f, right: 10f, top: 0f);
         viewportRt.gameObject.AddComponent<RectMask2D>();
         Image vpImg = viewportRt.gameObject.AddComponent<Image>();
         vpImg.sprite = GetWhiteSprite();
@@ -784,8 +846,46 @@ public static class UguiFactory
         fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
         fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
+        // 6px antique-gold thin vertical Scrollbar with idle fade CanvasGroup
+        RectTransform sbRoot = CreateRect("VScrollbar", rootRt);
+        sbRoot.anchorMin = new Vector2(1f, 0f);
+        sbRoot.anchorMax = new Vector2(1f, 1f);
+        sbRoot.pivot = new Vector2(1f, 0.5f);
+        sbRoot.anchoredPosition = new Vector2(-2f, 0f);
+        sbRoot.sizeDelta = new Vector2(6f, -8f);
+        CanvasGroup sbCg = sbRoot.gameObject.AddComponent<CanvasGroup>();
+        sbCg.alpha = 0.18f;
+
+        Image sbTrack = sbRoot.gameObject.AddComponent<Image>();
+        sbTrack.sprite = GetPillSprite();
+        sbTrack.type = Image.Type.Sliced;
+        sbTrack.color = new Color(0.08f, 0.07f, 0.06f, 0.45f);
+        sbTrack.raycastTarget = true;
+
+        RectTransform slidingArea = CreateRect("SlidingArea", sbRoot);
+        StretchFull(slidingArea, 0f, 2f, 0f, 2f);
+
+        RectTransform handleRt = CreateRect("Handle", slidingArea);
+        StretchFull(handleRt);
+        Image handleImg = handleRt.gameObject.AddComponent<Image>();
+        handleImg.sprite = GetPillSprite();
+        handleImg.type = Image.Type.Sliced;
+        handleImg.color = InkGoldTheme.CardBorderGold;
+        handleImg.raycastTarget = true;
+
+        Scrollbar sb = sbRoot.gameObject.AddComponent<Scrollbar>();
+        sb.handleRect = handleRt;
+        sb.targetGraphic = handleImg;
+        sb.direction = Scrollbar.Direction.BottomToTop;
+        sb.transition = Selectable.Transition.None;
+        sb.navigation = new Navigation { mode = Navigation.Mode.None };
+
         scroll.viewport = viewportRt;
         scroll.content = contentRt;
+        scroll.verticalScrollbar = sb;
+        scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.Permanent;
+
+        UiMotionKit.RegisterScrollRect(scroll, viewportRt, contentRt, sbCg, sbRoot);
         return (scroll, contentRt);
     }
 
@@ -942,22 +1042,26 @@ public static class UguiFactory
         Color fillCol = isActive ? InkGoldTheme.TabActiveFill : InkGoldTheme.TabInactiveFill;
         Color borderCol = isActive ? InkGoldTheme.TabActiveBorder : InkGoldTheme.CardBorderSubtle;
 
-        var (root, _, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: true, rounded: true);
+        var (root, border, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: true, rounded: true);
         SetLayout(root.gameObject, preferredWidth: 156f, minWidth: 156f, preferredHeight: 44f, minHeight: 44f, flexibleWidth: 0f, flexibleHeight: 0f);
 
         fill.raycastTarget = true;
         Button btn = root.gameObject.AddComponent<Button>();
         btn.targetGraphic = fill;
+        btn.transition = Selectable.Transition.None;
         btn.navigation = new Navigation { mode = Navigation.Mode.None };
 
-        ColorBlock cb = btn.colors;
-        cb.normalColor = Color.white;
-        cb.highlightedColor = new Color(1.22f, 1.18f, 1.12f, 1f);
-        cb.pressedColor = new Color(0.86f, 0.84f, 0.80f, 1f);
-        cb.selectedColor = Color.white;
-        cb.colorMultiplier = 1f;
-        cb.fadeDuration = 0.08f;
-        btn.colors = cb;
+        UiMotionKit.RegisterInteractive(
+            root,
+            border,
+            fill,
+            normalBorder: borderCol,
+            hoverBorder: InkGoldTheme.CardBorderGold,
+            normalFill: fillCol,
+            hoverFill: isActive ? InkGoldTheme.TabActiveFill : InkGoldTheme.CardHover,
+            pressScale: 0.97f,
+            buttonRef: btn,
+            isSelected: isActive);
 
         if (isActive)
         {
@@ -992,7 +1096,12 @@ public static class UguiFactory
             CreateBadge("CountPill", contentRow, countText!, badgeFill, badgeBorder, badgeTxt, width: 36f, height: 21f);
         }
 
-        btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(onClick));
+        Action wrappedNavClick = () =>
+        {
+            NativeGameBridgeService.PlayNativeUiClickSfx();
+            onClick();
+        };
+        btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(wrappedNavClick));
         return btn;
     }
 

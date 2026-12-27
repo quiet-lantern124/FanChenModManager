@@ -344,15 +344,11 @@ class TestMilestone2InGameBridge(unittest.TestCase):
                 (ws.game_dir / "BepInEx" / "plugins" / "BuWenFanChen" / "BuWenFanChen.dll").is_file(),
                 "bepinex_zip mod was not extracted by RestartHelper -> Python --apply-pending",
             )
-            # 2) _fanchen_override synthesized with priority 9999 and winning 3800000002 content
+            # 2) v1.3.0: _fanchen_override is retired (must NOT exist); winning 3800000002 recorded in native_registry_prefs!
             ov_root = ws.appdata_dir / "Mods" / "_fanchen_override"
-            self.assertTrue((ov_root / "mod.json").is_file())
-            ov_meta = json.loads((ov_root / "mod.json").read_text(encoding="utf-8-sig"))
-            self.assertEqual(ov_meta["priority"], 9999)
-            self.assertIn(
-                "苏晚-重制",
-                (ov_root / "spaces" / "10005" / "npc_100000" / "npc.json").read_text(encoding="utf-8"),
-            )
+            self.assertFalse(ov_root.exists(), "v1.3.0 must NOT synthesize legacy _fanchen_override")
+            mf_a = json.loads((ws.manager_data_dir / "deploy_manifest.json").read_text(encoding="utf-8-sig"))
+            self.assertIn("native_ugc_registry_prefs", mf_a)
             # 3) .cfg value updated losslessly
             self.assertIn("Enabled = false", cfg_file.read_text(encoding="utf-8"))
             # 4) manager_state.json & ingame_catalog.json synced
@@ -461,11 +457,11 @@ class TestMilestone2InGameBridge(unittest.TestCase):
             self.assertFalse((plugins_root / "A1IndexTTSMod" / "A1IndexTTSMod.dll").exists())
             self.assertTrue((plugins_root / "A1IndexTTSMod" / "A1IndexTTSMod.dll.disabled").is_file())
 
-            # Target native_ugc pack was disabled (mod.json -> mod.json.fanchen_disabled & spaces -> spaces.fanchen_disabled)
+            # v1.3.0: Workshop mod.json is NEVER renamed to .fanchen_disabled; disabled state is tracked via native prefs!
             ugc_dir = ws.workshop_dir / "3800000001"
-            self.assertFalse((ugc_dir / "mod.json").exists())
-            self.assertTrue((ugc_dir / "mod.json.fanchen_disabled").is_file())
-            self.assertTrue((ugc_dir / "spaces.fanchen_disabled").is_dir())
+            self.assertTrue((ugc_dir / "mod.json").is_file(), "v1.3.0 must NOT rename Workshop mod.json")
+            self.assertFalse((ugc_dir / "mod.json.fanchen_disabled").exists())
+            self.assertTrue((ugc_dir / "spaces").is_dir())
 
             # CRITICAL PROTECTIONS: Shared contracts, InGame bridge DLL, and interop/ MUST remain untouched!
             self.assertTrue((plugins_root / "LocalModManager.Abstractions.dll").is_file())

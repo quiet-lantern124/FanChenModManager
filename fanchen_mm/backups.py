@@ -322,10 +322,16 @@ def restore_backup(
                 safety_backup_id = safety_res["backup"].get("id")
 
     restored_files = 0
+    steam_cloud_detected = bool(
+        paths.appdata_dir is not None
+        and (paths.appdata_dir / "StorageV1" / "steam_autocloud.vdf").is_file()
+    )
     with zipfile.ZipFile(zip_path, "r") as zf:
         entries = [n for n in zf.namelist() if not n.endswith("/") and n != _META_ENTRY_NAME]
         has_storage_v1 = any(n.replace("\\", "/").startswith("appdata/StorageV1/") for n in entries)
         has_saves_dir = any(n.replace("\\", "/").startswith("appdata/saves/") for n in entries)
+        if any(n.replace("\\", "/").lower() == "appdata/storagev1/steam_autocloud.vdf" for n in entries):
+            steam_cloud_detected = True
 
         if paths.appdata_dir is not None:
             paths.appdata_dir.mkdir(parents=True, exist_ok=True)
@@ -345,13 +351,21 @@ def restore_backup(
                 _safe_extract_member(zf, raw_name, "manager_data/", paths.manager_data_dir)
                 restored_files += 1
 
+    if paths.appdata_dir is not None and (paths.appdata_dir / "StorageV1" / "steam_autocloud.vdf").is_file():
+        steam_cloud_detected = True
+
+    message = f"已成功恢复备份快照（共还原 {restored_files} 个文件）。"
+    if steam_cloud_detected:
+        message += "下次启动若 Steam 提示云存档冲突，请选择上传本地文件以保留本次回滚结果。"
+
     return {
         "ok": True,
         "success": True,
         "backup_id": backup_id,
         "safety_backup_id": safety_backup_id,
         "restored_files": restored_files,
-        "message": f"已成功恢复备份快照（共还原 {restored_files} 个文件）。",
+        "steam_cloud_detected": steam_cloud_detected,
+        "message": message,
     }
 
 

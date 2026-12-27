@@ -698,12 +698,26 @@ public static class StandaloneSaveAndAiService
             };
         }
 
+        bool hasSteamCloud = false;
+        if (!string.IsNullOrWhiteSpace(paths.AppDataDir))
+        {
+            string vdfPath = Path.Combine(paths.AppDataDir!, "StorageV1", "steam_autocloud.vdf");
+            hasSteamCloud = File.Exists(vdfPath) ||
+                            validEntries.Any(n => n.Equals("appdata/StorageV1/steam_autocloud.vdf", StringComparison.OrdinalIgnoreCase));
+        }
+
+        string baseMsg = $"已成功恢复备份快照（共还原 {restoredFiles} 个文件）。";
+        if (hasSteamCloud)
+        {
+            baseMsg += "下次启动若 Steam 提示云存档冲突，请选择上传本地文件以保留本次回滚结果。";
+        }
+
         return new StandaloneBackupResult
         {
             Ok = true,
             SafetyBackupId = safetyId,
             RestoredFiles = restoredFiles,
-            Message = $"已成功恢复备份快照（共还原 {restoredFiles} 个文件）。",
+            Message = baseMsg,
         };
     }
 
@@ -1113,6 +1127,12 @@ public static class StandaloneSaveAndAiService
                 if (cdata["extra_body"] is JsonObject eb)
                 {
                     snap.ReasoningEffort = StandaloneJsonHelper.GetString(eb, "reasoning_effort") ?? "";
+                    bool thinkingDisabledObj = eb["thinking"] is JsonObject thObj &&
+                                               string.Equals(StandaloneJsonHelper.GetString(thObj, "type"), "disabled", StringComparison.OrdinalIgnoreCase);
+                    bool enableThinkingFalse = eb.ContainsKey("enable_thinking") &&
+                                               eb["enable_thinking"] != null &&
+                                               !StandaloneJsonHelper.GetBool(eb, "enable_thinking", true);
+                    snap.DisableThinking = thinkingDisabledObj || enableThinkingFalse;
                 }
                 int customTimeout = StandaloneJsonHelper.GetInt(cdata, "timeout", 0);
                 if (customTimeout > 0)
@@ -1314,7 +1334,8 @@ public static class StandaloneSaveAndAiService
         string? reasoningEffort = null,
         int? maxTokens = null,
         int? responseTimeoutSeconds = null,
-        bool trimUrl = true)
+        bool trimUrl = true,
+        bool? disableThinking = null)
     {
         paths.FillFallbacks();
         string appData = paths.AppDataDir ?? StandalonePaths.DefaultAppDataDir();
@@ -1391,17 +1412,18 @@ public static class StandaloneSaveAndAiService
             string effectiveProvider = DetectProvider(effectiveUrl, effectiveModel);
             bool effectiveIsGemini = effectiveProvider.Equals("gemini", StringComparison.OrdinalIgnoreCase) ||
                                      IsGeminiModel(effectiveModel);
-            bool effectiveIsGateway = IsLocalGatewayUrl(effectiveUrl);
+            bool effectiveIsQwen = effectiveProvider.Equals("qwen", StringComparison.OrdinalIgnoreCase) ||
+                                   effectiveModel.Trim().StartsWith("qwen", StringComparison.OrdinalIgnoreCase);
+            bool effectiveIsDeepSeekOrDoubao = effectiveProvider.Equals("deepseek", StringComparison.OrdinalIgnoreCase) ||
+                                               effectiveProvider.Equals("doubao", StringComparison.OrdinalIgnoreCase) ||
+                                               effectiveModel.Trim().StartsWith("deepseek", StringComparison.OrdinalIgnoreCase) ||
+                                               effectiveModel.Trim().StartsWith("doubao", StringComparison.OrdinalIgnoreCase);
 
-            // When switching away from Gemini to a non-Gemini non-gateway endpoint, strip stale reasoning_effort so upstream won't HTTP 400.
-            bool shouldStripStaleReasoningEffort =
-                reasoningEffort == null &&
-                (url != null || model != null) &&
-                !effectiveIsGemini &&
-                !effectiveIsGateway &&
-                File.Exists(customPath);
+            // Always sanitize cross-provider stale extra_body fields when provider/URL/model changes!
+            bool shouldSanitizeCrossProviderFields = (url != null || model != null) && File.Exists(customPath);
 
-            bool touchCustom = reasoningEffort != null || maxTokens.HasValue || responseTimeoutSeconds.HasValue || shouldStripStaleReasoningEffort;
+            bool touchCustom = reasoningEffort != null || maxTokens.HasValue || responseTimeoutSeconds.HasValue ||
+                               disableThinking.HasValue || shouldSanitizeCrossProviderFields;
             if (touchCustom)
             {
                 JsonObject cdata = File.Exists(customPath)
@@ -1422,6 +1444,33 @@ public static class StandaloneSaveAndAiService
                         cdata["max_tokens"] = maxTokens.Value;
                     }
                     customChanged = true;
+                }
+
+                // Cross-provider cleanup inside extra_body (prevents HTTP 400 when switching Gemini <-> DeepSeek/Qwen/Doubao)
+                if (shouldSanitizeCrossProviderFields && cdata["extra_body"] is JsonObject existingCleanEb)
+                {
+                    if (!effectiveIsGemini && existingCleanEb.Remove("reasoning_effort"))
+                    {
+                        customChanged = true;
+                    }
+                    if (effectiveIsGemini)
+                    {
+                        if (existingCleanEb.Remove("thinking")) customChanged = true;
+                        if (existingCleanEb.Remove("enable_thinking")) customChanged = true;
+                    }
+                    else if (effectiveIsQwen)
+                    {
+                        if (existingCleanEb.Remove("thinking")) customChanged = true;
+                    }
+                    else if (effectiveIsDeepSeekOrDoubao)
+                    {
+                        if (existingCleanEb.Remove("enable_thinking")) customChanged = true;
+                    }
+                    else
+                    {
+                        if (existingCleanEb.Remove("thinking")) customChanged = true;
+                        if (existingCleanEb.Remove("enable_thinking")) customChanged = true;
+                    }
                 }
 
                 if (reasoningEffort != null)
@@ -1454,15 +1503,41 @@ public static class StandaloneSaveAndAiService
                         {
                             eb["reasoning_effort"] = normEff;
                         }
+                        eb.Remove("thinking");
+                        eb.Remove("enable_thinking");
                         cdata["extra_body"] = eb;
                     }
                     customChanged = true;
                 }
-                else if (shouldStripStaleReasoningEffort &&
-                         cdata["extra_body"] is JsonObject staleEb &&
-                         staleEb.ContainsKey("reasoning_effort"))
+
+                if (disableThinking.HasValue)
                 {
-                    staleEb.Remove("reasoning_effort");
+                    JsonObject eb = cdata["extra_body"] is JsonObject existingEb
+                        ? existingEb
+                        : new JsonObject();
+
+                    if (disableThinking.Value)
+                    {
+                        if (effectiveIsQwen)
+                        {
+                            eb["enable_thinking"] = false;
+                            eb.Remove("thinking");
+                            eb.Remove("reasoning_effort");
+                        }
+                        else if (effectiveIsDeepSeekOrDoubao)
+                        {
+                            eb["thinking"] = new JsonObject { ["type"] = "disabled" };
+                            eb.Remove("enable_thinking");
+                            eb.Remove("reasoning_effort");
+                        }
+                    }
+                    else
+                    {
+                        eb.Remove("thinking");
+                        eb.Remove("enable_thinking");
+                    }
+
+                    cdata["extra_body"] = eb;
                     customChanged = true;
                 }
 

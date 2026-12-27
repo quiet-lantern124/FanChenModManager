@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,87 @@ MODELS_CATALOG: list[dict[str, Any]] = [
 ]
 
 _UNSET = object()
+
+
+def detect_ai_provider(url: str = "", model: str = "") -> str:
+    """Identify the active AI provider from endpoint URL (priority) and model name.
+
+    Returns one of: "gemini", "deepseek", "qwen", "siliconflow", "doubao", "openai_compat", or "".
+    """
+    clean_url = str(url or "").strip()
+    clean_model = str(model or "").strip().lower()
+
+    def _from_model(m: str) -> str:
+        if not m:
+            return ""
+        if "gemini" in m:
+            return "gemini"
+        if "deepseek" in m:
+            return "deepseek"
+        if "qwen" in m or "qwq" in m:
+            return "qwen"
+        if "doubao" in m or m.startswith("ep-"):
+            return "doubao"
+        return ""
+
+    if clean_url:
+        try:
+            parsed = urllib.parse.urlparse(clean_url if "://" in clean_url else f"https://{clean_url}")
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            host = clean_url.lower()
+
+        if host.endswith("googleapis.com"):
+            return "gemini"
+        if host.endswith("deepseek.com"):
+            return "deepseek"
+        if host.endswith("dashscope.aliyuncs.com") or host.endswith("dashscope-intl.aliyuncs.com"):
+            return "qwen"
+        if host.endswith("siliconflow.cn") or host.endswith("siliconflow.com"):
+            return "siliconflow"
+        if host.endswith("volces.com") or host.endswith("volcengine.com"):
+            return "doubao"
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return _from_model(clean_model) or "gemini"
+        return _from_model(clean_model) or "openai_compat"
+
+    return _from_model(clean_model)
+
+
+def sanitize_ainpc_custom_for_provider(paths: Any, provider: str) -> dict[str, Any] | None:
+    """Strip incompatible cross-provider extra_body keys from ainpc_custom.json without losing _examples.
+
+    - Switching to non-Gemini removes stale `reasoning_effort`.
+    - Switching to Gemini removes stale `thinking` and `enable_thinking`.
+    """
+    clean_provider = str(provider or "").strip().lower()
+    if not clean_provider:
+        return None
+    custom_path = resolve_ainpc_custom_path(paths)
+    data, exists, error = _load_json_dict(custom_path)
+    if not exists or error:
+        return None
+    extra_body = data.get("extra_body")
+    if not isinstance(extra_body, dict):
+        return None
+
+    changed = False
+    if clean_provider == "gemini":
+        for stale_key in ("thinking", "enable_thinking"):
+            if stale_key in extra_body:
+                extra_body.pop(stale_key, None)
+                changed = True
+    else:
+        if "reasoning_effort" in extra_body:
+            extra_body.pop("reasoning_effort", None)
+            changed = True
+
+    if not changed:
+        return None
+
+    data["extra_body"] = extra_body
+    _atomic_write_json(custom_path, data)
+    return read_ainpc_custom(paths)
 
 
 def get_models_catalog() -> list[dict[str, Any]]:
@@ -217,6 +299,8 @@ def read_settings(paths: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         mode = 1
 
+    provider = detect_ai_provider(trimmed_url, model)
+
     return {
         "exists": exists,
         "path": str(settings_path),
@@ -225,6 +309,7 @@ def read_settings(paths: Any) -> dict[str, Any]:
         "url_trimmed": trimmed_url,
         "url_has_whitespace": raw_url != trimmed_url,
         "model": model,
+        "provider": provider,
         "context_size": context_size,
         "has_api_key": bool(raw_api_key.strip()),
         "api_key_masked": mask_token(raw_api_key) if raw_api_key.strip() else "",
@@ -305,7 +390,14 @@ def update_settings(
         node["apiKey"] = str(api_key).strip()
 
     _atomic_write_json(settings_path, data)
-    return read_settings(paths)
+    updated = read_settings(paths)
+    if url is not None or model is not None:
+        active_provider = updated.get("provider") or detect_ai_provider(
+            updated.get("url_trimmed", ""), updated.get("model", "")
+        )
+        if active_provider:
+            sanitize_ainpc_custom_for_provider(paths, active_provider)
+    return updated
 
 
 def sync_to_local_gateway(
@@ -326,6 +418,15 @@ def sync_to_local_gateway(
     )
 
 
+def _is_disable_thinking_active(extra_body: dict[str, Any]) -> bool:
+    if extra_body.get("enable_thinking") is False:
+        return True
+    thinking_val = extra_body.get("thinking")
+    if isinstance(thinking_val, dict) and str(thinking_val.get("type", "")).strip().lower() == "disabled":
+        return True
+    return False
+
+
 def read_ainpc_custom(paths: Any) -> dict[str, Any]:
     """Read ainpc_custom.json while surfacing key controls and preserving _examples."""
     custom_path = resolve_ainpc_custom_path(paths)
@@ -334,6 +435,8 @@ def read_ainpc_custom(paths: Any) -> dict[str, Any]:
     headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
     extra_body = data.get("extra_body") if isinstance(data.get("extra_body"), dict) else {}
     reasoning_effort = str(extra_body.get("reasoning_effort", "") or "")
+    settings_info = read_settings(paths)
+    provider = settings_info.get("provider", "") if settings_info.get("exists") else ""
 
     return {
         "exists": exists,
@@ -343,6 +446,8 @@ def read_ainpc_custom(paths: Any) -> dict[str, Any]:
         "headers": dict(headers),
         "extra_body": dict(extra_body),
         "reasoning_effort": reasoning_effort,
+        "disable_thinking": _is_disable_thinking_active(extra_body),
+        "provider": provider,
         "has_examples": "_examples" in data,
         "error": error,
     }
@@ -356,12 +461,23 @@ def update_ainpc_custom(
     headers: Any = _UNSET,
     extra_body: Any = _UNSET,
     reasoning_effort: Any = _UNSET,
+    disable_thinking: Any = _UNSET,
+    provider: Any = _UNSET,
 ) -> dict[str, Any]:
-    """Update ainpc_custom.json while strictly preserving _examples and unknown keys."""
+    """Update ainpc_custom.json while strictly preserving _examples, unknown keys & provider hygiene."""
     custom_path = resolve_ainpc_custom_path(paths)
     data, exists, error = _load_json_dict(custom_path)
     if exists and error:
         raise ValueError(error)
+
+    settings_info = read_settings(paths)
+    active_model = str(settings_info.get("model", "") or "").lower() if settings_info.get("exists") else ""
+    if provider is not _UNSET and str(provider or "").strip():
+        effective_provider = str(provider).strip().lower()
+    elif settings_info.get("exists"):
+        effective_provider = str(settings_info.get("provider") or "").strip().lower()
+    else:
+        effective_provider = ""
 
     if max_tokens is not _UNSET:
         if max_tokens is None or str(max_tokens).strip() == "":
@@ -411,8 +527,53 @@ def update_ainpc_custom(
                 raise ValueError(
                     f"无效的 reasoning_effort: {effort_str}，可选值: {', '.join(VALID_REASONING_EFFORTS)}"
                 )
-            existing_extra["reasoning_effort"] = effort_str
+            if effective_provider and effective_provider != "gemini":
+                existing_extra.pop("reasoning_effort", None)
+            else:
+                existing_extra["reasoning_effort"] = effort_str
             data["extra_body"] = existing_extra
+
+    if disable_thinking is not _UNSET:
+        existing_extra = data.get("extra_body")
+        if not isinstance(existing_extra, dict):
+            existing_extra = {}
+        if bool(disable_thinking):
+            if effective_provider in ("deepseek", "doubao") or (
+                effective_provider in ("siliconflow", "openai_compat", "")
+                and ("deepseek" in active_model or "doubao" in active_model or active_model.startswith("ep-"))
+            ):
+                existing_extra["thinking"] = {"type": "disabled"}
+                existing_extra.pop("enable_thinking", None)
+                existing_extra.pop("reasoning_effort", None)
+            elif effective_provider == "qwen" or (
+                effective_provider in ("siliconflow", "openai_compat", "")
+                and ("qwen" in active_model or "qwq" in active_model)
+            ):
+                existing_extra["enable_thinking"] = False
+                existing_extra.pop("thinking", None)
+                existing_extra.pop("reasoning_effort", None)
+            elif effective_provider == "gemini":
+                existing_extra.pop("thinking", None)
+                existing_extra.pop("enable_thinking", None)
+                existing_extra["reasoning_effort"] = "none"
+            else:
+                existing_extra["enable_thinking"] = False
+                existing_extra.pop("thinking", None)
+                existing_extra.pop("reasoning_effort", None)
+        else:
+            existing_extra.pop("thinking", None)
+            existing_extra.pop("enable_thinking", None)
+        data["extra_body"] = existing_extra
+
+    # Cross-provider dirty field sanitization
+    cur_extra = data.get("extra_body")
+    if isinstance(cur_extra, dict) and effective_provider:
+        if effective_provider == "gemini":
+            cur_extra.pop("thinking", None)
+            cur_extra.pop("enable_thinking", None)
+        else:
+            cur_extra.pop("reasoning_effort", None)
+        data["extra_body"] = cur_extra
 
     _atomic_write_json(custom_path, data)
     return read_ainpc_custom(paths)

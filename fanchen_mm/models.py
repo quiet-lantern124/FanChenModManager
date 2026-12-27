@@ -31,7 +31,7 @@ class ModInfo:
     summary: str = ""
 
     # v1.0 rich UI & asset metadata (100% backward compatible defaults)
-    category_label: str = "功能扩展"  # "功能扩展" | "角色外观" | "辅助工具"
+    category_label: str = "功能扩展"  # "功能扩展" | "角色外观" | "配表修改" | "过场影像" | "资源替换" | "辅助工具"
     dirty: bool = False
     priority: int = 0
     author: str = ""
@@ -40,6 +40,11 @@ class ModInfo:
     cfg_files: list[str] = field(default_factory=list)
     npc_items: list[dict[str, Any]] = field(default_factory=list)
     companion_actions: list[dict[str, Any]] = field(default_factory=list)
+
+    # v1.3.0 native UGC registry & 4-subtype metadata
+    native_mod_id: str = ""
+    ugc_subtypes: list[str] = field(default_factory=list)
+    affects_save: bool = False
 
     # Internal/extended metadata useful for conflict detection, M2 bridge & deployment
     bepinex_guid: Optional[str] = None

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   凡尘模组盒子 (FanChenModManager) v1.0 — Desktop Frontend Application
+   凡尘模组盒子 (FanChenModManager) v1.3.0 — Desktop Frontend Application
    100% Offline Vanilla ES6, Zero External Dependencies
    ========================================================================== */
 
@@ -278,6 +278,13 @@
   /* ========================================================================
      Semantic Classification & Bespoke SVG Emblems (Zero Jargon!)
      ======================================================================== */
+  const UGC_SUBTYPE_META = {
+    NpcAvatar: { key: "NpcAvatar", label: "角色外观", badgeCls: "badge-teal", emblemKind: "ugc" },
+    CineVideo: { key: "CineVideo", label: "过场影像", badgeCls: "badge-violet", emblemKind: "video" },
+    TablePatch: { key: "TablePatch", label: "配表修改", badgeCls: "badge-amber", emblemKind: "table" },
+    AssetOverride: { key: "AssetOverride", label: "资源替换", badgeCls: "badge-sky", emblemKind: "ugc" },
+  };
+
   function isCodeMod(mod) {
     return ["bepinex_mirror", "bepinex_zip", "bepinex_direct", "bepinex_payload"].includes(mod.mod_type);
   }
@@ -290,17 +297,100 @@
     return mod.mod_type === "external_tool";
   }
 
-  function getModCategoryMeta(mod) {
-    if (isUgcMod(mod) || mod.category_label === "角色外观") {
-      return { label: "角色外观", badgeCls: "badge-teal", emblemKind: "ugc" };
+  function getModUgcSubtypes(mod) {
+    const raw = mod && Array.isArray(mod.ugc_subtypes) ? mod.ugc_subtypes : [];
+    const out = [];
+    for (const st of raw) {
+      const key = String(st || "").trim();
+      if (UGC_SUBTYPE_META[key] && !out.includes(key)) {
+        out.push(key);
+      }
     }
-    if (isToolMod(mod) || mod.category_label === "辅助工具") {
+    return out;
+  }
+
+  function modAffectsSave(mod) {
+    if (!mod) return false;
+    return Boolean(mod.affects_save) || getModUgcSubtypes(mod).includes("TablePatch");
+  }
+
+  function getModCategoryMeta(mod) {
+    if (isCodeMod(mod)) {
+      return { label: "功能扩展", badgeCls: "badge-indigo", emblemKind: "code" };
+    }
+    if (isToolMod(mod) || (mod && mod.category_label === "辅助工具")) {
       return { label: "辅助工具", badgeCls: "badge-neutral", emblemKind: "tool" };
     }
+    if (isUgcMod(mod)) {
+      const subtypes = getModUgcSubtypes(mod);
+      if (subtypes.includes("NpcAvatar")) return UGC_SUBTYPE_META.NpcAvatar;
+      if (subtypes.includes("CineVideo")) return UGC_SUBTYPE_META.CineVideo;
+      if (subtypes.includes("TablePatch")) return UGC_SUBTYPE_META.TablePatch;
+      if (subtypes.includes("AssetOverride")) return UGC_SUBTYPE_META.AssetOverride;
+      const catLabel = String(mod.category_label || "").trim();
+      if (catLabel === "过场影像") return UGC_SUBTYPE_META.CineVideo;
+      if (catLabel === "配表修改") return UGC_SUBTYPE_META.TablePatch;
+      if (catLabel === "资源替换") return UGC_SUBTYPE_META.AssetOverride;
+      return UGC_SUBTYPE_META.NpcAvatar;
+    }
+    if (mod && mod.category_label === "过场影像") return UGC_SUBTYPE_META.CineVideo;
+    if (mod && mod.category_label === "配表修改") return UGC_SUBTYPE_META.TablePatch;
+    if (mod && mod.category_label === "角色外观") return UGC_SUBTYPE_META.NpcAvatar;
     return { label: "功能扩展", badgeCls: "badge-indigo", emblemKind: "code" };
   }
 
+  function getModExtraSubtypeMetas(mod) {
+    if (!isUgcMod(mod)) return [];
+    const primary = getModCategoryMeta(mod);
+    const subtypes = getModUgcSubtypes(mod);
+    const extras = [];
+    for (const key of subtypes) {
+      const meta = UGC_SUBTYPE_META[key];
+      if (meta && meta.label !== primary.label) {
+        extras.push(meta);
+      }
+    }
+    return extras;
+  }
+
+  function renderModSubtypeAndSaveBadgesHtml(mod) {
+    const primary = getModCategoryMeta(mod);
+    const extras = getModExtraSubtypeMetas(mod);
+    const parts = [`<span class="badge ${primary.badgeCls}">${escapeHtml(primary.label)}</span>`];
+    for (const ex of extras) {
+      parts.push(`<span class="badge ${ex.badgeCls}">${escapeHtml(ex.label)}</span>`);
+    }
+    if (modAffectsSave(mod)) {
+      parts.push(
+        `<span class="badge badge-amber badge-save-warn" title="此模组包含配表修改，可能会影响游戏存档，建议启用前先备份存档">影响存档</span>`
+      );
+    }
+    return parts.join("");
+  }
+
   function renderCategoryEmblemSvg(emblemKind, size = 30) {
+    if (emblemKind === "video") {
+      // Violet Film Frame Motif for 过场影像
+      return `
+        <div class="mod-cover-emblem emblem-video js-img-fallback">
+          <svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+            <rect x="4.5" y="7" width="23" height="18" rx="4" stroke="currentColor" stroke-width="2" />
+            <path d="M13.5 12.2l7 3.8-7 3.8v-7.6z" fill="currentColor" />
+          </svg>
+        </div>
+      `;
+    }
+    if (emblemKind === "table") {
+      // Amber Data Table Motif for 配表修改
+      return `
+        <div class="mod-cover-emblem emblem-table js-img-fallback">
+          <svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+            <rect x="5" y="6" width="22" height="20" rx="3.5" stroke="currentColor" stroke-width="2" />
+            <path d="M5 12.5h22M5 19h22M13 12.5V26" stroke="currentColor" stroke-width="1.9" />
+          </svg>
+        </div>
+      `;
+    }
     if (emblemKind === "ugc") {
       // Celadon Scroll & Portrait Motif for 角色外观
       return `
@@ -397,8 +487,13 @@
     }
 
     if (!raw) {
-      if (isUgcMod(mod)) raw = "角色动态立绘与外观包";
-      else if (isToolMod(mod)) raw = "独立桌面辅助工具";
+      if (isUgcMod(mod)) {
+        const catLabel = getModCategoryMeta(mod).label;
+        if (catLabel === "过场影像") raw = "过场影像与剧情演出扩展";
+        else if (catLabel === "配表修改") raw = "游戏数据与配表修改扩展";
+        else if (catLabel === "资源替换") raw = "游戏美术与界面资源替换";
+        else raw = "角色动态立绘与外观包";
+      } else if (isToolMod(mod)) raw = "独立桌面辅助工具";
       else raw = "游戏功能与体验扩展";
     }
 
@@ -710,7 +805,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.2.1";
+    const ver = st.version || "1.3.0";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner
@@ -964,11 +1059,14 @@
 
       if (!query) return true;
       const npcNames = (mod.npc_items || []).map((n) => [n.display_name, n.name, n.title, n.subtitle].filter(Boolean).join(" "));
+      const extraSubtypeLabels = getModExtraSubtypeMetas(mod).map((m) => m.label);
       const haystack = [
         mod.name,
         mod.summary,
         mod.author,
         getModCategoryMeta(mod).label,
+        ...extraSubtypeLabels,
+        modAffectsSave(mod) ? "影响存档 配表修改" : "",
         ...npcNames,
       ]
         .filter(Boolean)
@@ -989,7 +1087,7 @@
 
     container.innerHTML = filtered
       .map((mod) => {
-        const catMeta = getModCategoryMeta(mod);
+        const subtypeBadgesHtml = renderModSubtypeAndSaveBadgesHtml(mod);
         const summaryLine = formatCleanModSummary(mod);
         const realIssues = getModRealIssues(mod);
         const overlapCount = getModOverlapCharCount(mod);
@@ -1057,7 +1155,7 @@
               <div class="mod-info-col">
                 <div class="mod-title-row">
                   <span class="mod-name">${escapeHtml(mod.name || mod.id)}</span>
-                  <span class="badge ${catMeta.badgeCls}">${catMeta.label}</span>
+                  ${subtypeBadgesHtml}
                   ${localBadgeHtml}
                   ${dirtyBadgeHtml}
                 </div>
@@ -1184,7 +1282,7 @@
     const mod = findModByKey(state.drawerModId);
     if (!mod) return;
 
-    const catMeta = getModCategoryMeta(mod);
+    const subtypeBadgesHtml = renderModSubtypeAndSaveBadgesHtml(mod);
     const hasCfg = Array.isArray(mod.cfg_files) && mod.cfg_files.length > 0;
     const hasNpcs = isUgcMod(mod) || (Array.isArray(mod.npc_items) && mod.npc_items.length > 0);
     const npcCount = Array.isArray(mod.npc_items) ? mod.npc_items.length : 0;
@@ -1192,7 +1290,7 @@
     $("drawer-cover-box").innerHTML = renderModCoverHtml(mod, 30);
     $("drawer-title").textContent = mod.name || mod.id;
     $("drawer-badges-row").innerHTML = `
-      <span class="badge ${catMeta.badgeCls}">${catMeta.label}</span>
+      ${subtypeBadgesHtml}
       <span class="badge ${mod.enabled ? "badge-emerald" : "badge-neutral"}">${mod.enabled ? "已启用" : "已停用"}</span>
       ${mod.size_bytes > 0 ? `<span class="badge badge-neutral">${formatBytes(mod.size_bytes)}</span>` : ""}
     `;
@@ -1358,8 +1456,18 @@
     const contracts = (mod.contracts || []).join(", ") || "无";
     const ports = (mod.ports || []).join(", ") || "无";
     const hotkeys = (mod.hotkeys || []).join(", ") || "无";
+    const subtypes = getModUgcSubtypes(mod);
+    const affectsSave = modAffectsSave(mod);
+    const nativeModId = String(mod.native_mod_id || "").trim();
 
     panel.innerHTML = `
+      ${
+        affectsSave
+          ? `<div class="inline-alert inline-alert-warning" style="margin-bottom:14px;">
+               此模组包含配表修改（<strong>影响存档</strong>），建议启用或停用前先在「存档备份」创建快照。
+             </div>`
+          : ""
+      }
       <div class="drawer-summary-box">
         <div>${escapeHtml(cleanSummary)}</div>
         ${mod.author ? `<div style="margin-top:6px;font-size:13.5px;color:var(--text-muted);">作者：${escapeHtml(mod.author)}</div>` : ""}
@@ -1379,6 +1487,22 @@
             <span class="tech-kv-label">内部类型</span>
             <code class="tech-kv-val">${escapeHtml(mod.mod_type || "unknown")}</code>
           </div>
+          ${
+            subtypes.length
+              ? `<div class="tech-kv-row">
+                   <span class="tech-kv-label">子类型</span>
+                   <code class="tech-kv-val">${escapeHtml(subtypes.join(", "))}</code>
+                 </div>`
+              : ""
+          }
+          ${
+            nativeModId
+              ? `<div class="tech-kv-row">
+                   <span class="tech-kv-label">原生 ModId</span>
+                   <code class="tech-kv-val">${escapeHtml(nativeModId)}</code>
+                 </div>`
+              : ""
+          }
           <div class="tech-kv-row">
             <span class="tech-kv-label">编号 / 工坊 ID</span>
             <code class="tech-kv-val">${escapeHtml(mod.workshop_id || mod.id)}</code>
@@ -2755,6 +2879,65 @@
   /* ========================================================================
      Section 3, 4, 5 Renderers (AI Gateway, Backups, Advanced)
      ======================================================================== */
+  function detectAiThinkingProvider(settingsUrl = "", modelName = "", upstreamUrl = "") {
+    const rawUrl = String(settingsUrl || "").trim().toLowerCase();
+    const isLocalGw = rawUrl.includes("127.0.0.1") || rawUrl.includes("localhost");
+    const effectiveUrl = isLocalGw ? String(upstreamUrl || "").trim().toLowerCase() : rawUrl;
+    const m = String(modelName || "").trim().toLowerCase();
+    const probe = `${effectiveUrl} ${m}`;
+
+    if (probe.includes("deepseek")) {
+      return {
+        key: "deepseek",
+        label: "已匹配 DeepSeek",
+        badgeCls: "badge-indigo",
+        hint: "已匹配 DeepSeek：开启后写入 extra_body.thinking = disabled，并自动清理残留的 reasoning_effort。",
+      };
+    }
+    if (probe.includes("dashscope") || probe.includes("qwen") || probe.includes("tongyi") || probe.includes("aliyuncs")) {
+      return {
+        key: "qwen",
+        label: "已匹配 通义千问",
+        badgeCls: "badge-teal",
+        hint: "已匹配通义千问：开启后写入 extra_body.enable_thinking = false，并自动清理残留的 reasoning_effort。",
+      };
+    }
+    if (probe.includes("volces") || probe.includes("ark.") || probe.includes("doubao") || probe.includes("bytedance")) {
+      return {
+        key: "doubao",
+        label: "已匹配 火山豆包",
+        badgeCls: "badge-indigo",
+        hint: "已匹配火山豆包：开启后写入 extra_body.thinking = disabled，并自动清理残留的 reasoning_effort。",
+      };
+    }
+    if (probe.includes("googleapis") || probe.includes("gemini")) {
+      return {
+        key: "gemini",
+        label: "Gemini 请用进阶思考档位",
+        badgeCls: "badge-neutral",
+        hint: "当前为 Gemini 服务商，可在「AI 进阶参数」设置 reasoning_effort；切至 DeepSeek / 通义千问 / 火山豆包时本开关生效。",
+      };
+    }
+    return {
+      key: "other",
+      label: "DeepSeek / 通义千问 / 火山豆包",
+      badgeCls: "badge-neutral",
+      hint: "适用于 DeepSeek、通义千问、火山豆包；保存后写入 ainpc_custom.json 并自动清理跨服务商残留字段。",
+    };
+  }
+
+  function updateAiThinkingProviderUi() {
+    const info = detectAiThinkingProvider(
+      $("ai-settings-url").value,
+      getSelectedModelValue(),
+      $("gw-upstream-url").value
+    );
+    const badge = $("ai-thinking-provider-badge");
+    badge.className = `badge ${info.badgeCls}`;
+    badge.textContent = info.label;
+    $("ai-thinking-hint").textContent = info.hint;
+  }
+
   function renderAiConfig() {
     const cfg = state.aiConfig || {};
     const gw = cfg.gateway || (state.status && state.status.gateway) || {};
@@ -2858,6 +3041,17 @@
     const maxTokens = ainpc.max_tokens ?? "";
     $("ainpc-max-tokens").value = maxTokens === null || maxTokens === undefined ? "" : String(maxTokens);
     $("ainpc-structured-output").checked = Boolean(ainpc.structured_output);
+
+    const extraBody = (ainpc.extra_body && typeof ainpc.extra_body === "object") ? ainpc.extra_body : {};
+    const inferredDisableThinking =
+      (extraBody.thinking && typeof extraBody.thinking === "object" && String(extraBody.thinking.type || "").toLowerCase() === "disabled") ||
+      extraBody.enable_thinking === false;
+    const disableThinking = ainpc.disable_thinking !== undefined && ainpc.disable_thinking !== null
+      ? Boolean(ainpc.disable_thinking)
+      : Boolean(inferredDisableThinking);
+    $("ai-disable-thinking").checked = disableThinking;
+    $("ainpc-disable-thinking").checked = disableThinking;
+    updateAiThinkingProviderUi();
   }
 
   function renderAiLogs() {
@@ -3285,7 +3479,7 @@
       await loadStatus();
       renderConflictsAndOverlaps();
       renderMods();
-      showToast("已调整外观包优先级，点击「应用变更」生效", "success", 2400);
+      showToast("已调整外观包优先级，点击「应用变更」同步至官方 ModRegistry 注册表生效", "success", 2600);
     } catch (err) {
       showToast(`调整优先级失败：${err.message}`, "error");
     }
@@ -3311,9 +3505,9 @@
         if (mod) renderDrawerNpcsTab(mod);
       }
       showToast(
-        winnerModId ? "已锁定该角色的生效立绘，点击「应用变更」生效" : "已恢复跟随外观包优先级",
+        winnerModId ? "已锁定该角色生效立绘，点击「应用变更」同步至官方化身注册表" : "已恢复跟随外观包优先级",
         "success",
-        2500
+        2600
       );
     } catch (err) {
       showToast(`设置角色外观失败：${err.message}`, "error");
@@ -3563,7 +3757,7 @@
   async function handleRescueVanilla() {
     const ok = await confirmAction({
       title: "还原原版",
-      message: "将关闭插件注入并还原全部角色外观覆盖，使游戏回到纯净原版状态。",
+      message: "将关闭插件注入并清空官方化身注册表中的模组启用项，使游戏回到纯净原版状态。",
       details: [
         "100% 保留玩家游戏存档与进度",
         "保留创意工坊订阅源文件与已调好的 .cfg 配置",
@@ -3679,12 +3873,16 @@
     const model = getSelectedModelValue();
     const contextSize = Number($("ai-settings-context").value) || 65536;
     const apiKey = $("ai-settings-apikey").value.trim();
+    const disableThinking = Boolean($("ai-disable-thinking").checked);
 
     const payload = {
       settings: {
         url,
         model,
         context_size: contextSize,
+      },
+      ainpc_custom: {
+        disable_thinking: disableThinking,
       },
       sync_to_local_gateway: syncToGateway,
       gateway_url: localUrl,
@@ -3710,6 +3908,7 @@
     const maxTokensRaw = $("ainpc-max-tokens").value.trim();
     const maxTokens = maxTokensRaw === "" ? null : Number(maxTokensRaw);
     const structuredOutput = $("ainpc-structured-output").checked;
+    const disableThinking = Boolean($("ainpc-disable-thinking").checked);
 
     try {
       const res = await api("/api/ai/config", {
@@ -3719,6 +3918,7 @@
             reasoning_effort: reasoningEffort,
             max_tokens: maxTokens,
             structured_output: structuredOutput,
+            disable_thinking: disableThinking,
           },
         },
       });
@@ -4808,6 +5008,15 @@
 
     $("ai-settings-model").addEventListener("change", (e) => {
       $("custom-model-wrap").classList.toggle("hidden", e.target.value !== "__custom__");
+      updateAiThinkingProviderUi();
+    });
+    $("ai-settings-model-custom").addEventListener("input", updateAiThinkingProviderUi);
+    $("ai-settings-url").addEventListener("input", updateAiThinkingProviderUi);
+    $("ai-disable-thinking").addEventListener("change", (e) => {
+      $("ainpc-disable-thinking").checked = Boolean(e.target.checked);
+    });
+    $("ainpc-disable-thinking").addEventListener("change", (e) => {
+      $("ai-disable-thinking").checked = Boolean(e.target.checked);
     });
     $("btn-fix-sync-gateway").addEventListener("click", () => saveAiSettings({ syncToGateway: true }));
     $("btn-save-settings-json").addEventListener("click", () => saveAiSettings({ syncToGateway: false }));
@@ -4945,7 +5154,9 @@
       if (e.target.value !== "custom") {
         $("gw-upstream-url").value = e.target.value;
       }
+      updateAiThinkingProviderUi();
     });
+    $("gw-upstream-url").addEventListener("input", updateAiThinkingProviderUi);
     $("btn-gw-start").addEventListener("click", () => handleGatewayAction("start"));
     $("btn-gw-restart").addEventListener("click", () => handleGatewayAction("restart"));
     $("btn-gw-stop").addEventListener("click", () => handleGatewayAction("stop"));

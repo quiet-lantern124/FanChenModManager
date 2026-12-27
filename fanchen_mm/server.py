@@ -1,4 +1,4 @@
-"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.2.1.
+"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.3.0.
 
 Pure Python 3.12 standard library only (http.server.ThreadingHTTPServer).
 Exposes full local mod management, in-game bridge coordination, AI gateway,
@@ -42,7 +42,7 @@ from .config_sync import (
 )
 
 APP_NAME = "凡尘模组盒子"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 STEAM_APP_ID = "4209920"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18760
@@ -1813,16 +1813,25 @@ class AppContext:
                 )
 
             custom_patch = payload.get("ainpc_custom")
+            _ainpc_fields = (
+                "max_tokens",
+                "structured_output",
+                "headers",
+                "extra_body",
+                "reasoning_effort",
+                "disable_thinking",
+                "provider",
+            )
             if isinstance(custom_patch, dict):
                 kwargs: dict[str, Any] = {}
-                for field in ("max_tokens", "structured_output", "headers", "extra_body", "reasoning_effort"):
+                for field in _ainpc_fields:
                     if field in custom_patch:
                         kwargs[field] = custom_patch[field]
                 if kwargs:
                     update_ainpc_custom(self.paths, **kwargs)
-            elif any(k in payload for k in ("max_tokens", "structured_output", "headers", "extra_body", "reasoning_effort")):
+            elif any(k in payload for k in _ainpc_fields):
                 kwargs = {}
-                for field in ("max_tokens", "structured_output", "headers", "extra_body", "reasoning_effort"):
+                for field in _ainpc_fields:
                     if field in payload:
                         kwargs[field] = payload[field]
                 update_ainpc_custom(self.paths, **kwargs)
