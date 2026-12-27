@@ -54,7 +54,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.2.0"
+_DEFAULT_SELF_RELEASE_VERSION = "1.2.1"
 
 _BASELINE_ROOT_FILES = {
     "winhttp.dll",

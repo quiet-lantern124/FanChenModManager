@@ -76,8 +76,8 @@ public static class StandaloneSaveAndAiService
             Name = "gemini-3.8-flash",
             Tag = "高速 Flash",
             Pricing = "Flash 档",
-            RecommendedReasoningEffort = "minimal",
-            Description = "高速 Flash 模型，适合需要极快流式吐字的对话场景。",
+            RecommendedReasoningEffort = "low",
+            Description = "高速 Flash 模型，推荐 low 思考档位，适合需要极快流式吐字的对话场景。",
         },
     };
 
@@ -86,6 +86,7 @@ public static class StandaloneSaveAndAiService
     private static readonly Regex SecretAIzaRegex = new(@"\b(AIza[A-Za-z0-9_\-]{12,})\b", RegexOptions.Compiled);
     private static readonly Regex SecretAqRegex = new(@"\b(AQ\.[A-Za-z0-9_\-\.]{10,})\b", RegexOptions.Compiled);
     private static readonly Regex SecretSkRegex = new(@"\b(sk-[A-Za-z0-9_\-]{12,})\b", RegexOptions.Compiled);
+    private static readonly Regex ModelVersionNumberRegex = new(@"(?:^|[-_/a-z])(\d+)(?:\.(\d+))?(?=$|[-_a-z])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] NonChatModelKeywords =
     {
@@ -101,6 +102,28 @@ public static class StandaloneSaveAndAiService
         "aqa",
         "audio",
         "transcribe",
+        "-image",
+        "nano-banana",
+        "lyria",
+        "genie-",
+        "robotics",
+        "computer-use",
+        "deep-research",
+        "-live",
+        "live-translate",
+        "gemini-decision",
+        "antigravity",
+        "-customtools",
+        "video",
+        "cogvideo",
+        "wan2",
+        "wan-",
+        "cosyvoice",
+        "fish-speech",
+        "sensevoice",
+        "funasr",
+        "index-tts",
+        "asr",
     };
 
     private static readonly IReadOnlyList<StandaloneAiProviderPreset> ProviderPresetsCatalog = new List<StandaloneAiProviderPreset>
@@ -971,7 +994,11 @@ public static class StandaloneSaveAndAiService
             cleanModel = cleanModel.Substring("models/".Length);
         }
 
-        if (cleanModel.StartsWith("gemini-4", StringComparison.Ordinal))
+        if (cleanModel.StartsWith("gemini-4", StringComparison.Ordinal) ||
+            cleanModel.StartsWith("gemini-3.8", StringComparison.Ordinal) ||
+            cleanModel.StartsWith("gemini-3.9", StringComparison.Ordinal) ||
+            (cleanModel.StartsWith("gemini-", StringComparison.Ordinal) &&
+             cleanModel.Contains("-pro", StringComparison.Ordinal)))
         {
             return cleanEffort is "none" or "minimal" ? "low" : cleanEffort;
         }
@@ -1659,6 +1686,7 @@ public static class StandaloneSaveAndAiService
         // Guardrail: ONLY attach reasoning_effort for Gemini or local gateway forwarding to Gemini.
         bool allowReasoningEffort = providerId.Equals("gemini", StringComparison.OrdinalIgnoreCase) ||
                                     (isLocalGateway && IsGeminiModel(model));
+        string? sentEffort = null;
         if (allowReasoningEffort)
         {
             string rawEffort = overrideReasoningEffort != null ? overrideReasoningEffort : snap.ReasoningEffort;
@@ -1666,6 +1694,7 @@ public static class StandaloneSaveAndAiService
             if (!string.IsNullOrEmpty(normEffort))
             {
                 bodyObj["reasoning_effort"] = normEffort;
+                sentEffort = normEffort;
             }
         }
 
@@ -1681,24 +1710,42 @@ public static class StandaloneSaveAndAiService
             {
                 Timeout = TimeSpan.FromSeconds(clampedTimeoutSec),
             };
-            using var req = new HttpRequestMessage(HttpMethod.Post, targetUri)
+
+            async Task<(bool IsSuccess, int StatusCode, string RespText)> SendOnceAsync(JsonObject payloadObj)
             {
-                Content = new StringContent(bodyObj.ToJsonString(), Encoding.UTF8, "application/json"),
-            };
-            if (!string.IsNullOrWhiteSpace(rawApiKey))
-            {
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawApiKey);
+                using var req = new HttpRequestMessage(HttpMethod.Post, targetUri)
+                {
+                    Content = new StringContent(payloadObj.ToJsonString(), Encoding.UTF8, "application/json"),
+                };
+                if (!string.IsNullOrWhiteSpace(rawApiKey))
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawApiKey);
+                }
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+                string text = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                return (resp.IsSuccessStatusCode, (int)resp.StatusCode, text);
             }
 
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
-            string respText = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            sw.Stop();
-            int statusCode = (int)resp.StatusCode;
+            (bool isSuccess, int statusCode, string respText) = await SendOnceAsync(bodyObj).ConfigureAwait(false);
+            bool autoAdaptedLow = false;
 
-            if (resp.IsSuccessStatusCode)
+            if (!isSuccess &&
+                statusCode == 400 &&
+                string.Equals(sentEffort, "minimal", StringComparison.OrdinalIgnoreCase) &&
+                respText.Contains("Thinking level MINIMAL is not supported", StringComparison.OrdinalIgnoreCase))
+            {
+                bodyObj["reasoning_effort"] = "low";
+                (isSuccess, statusCode, respText) = await SendOnceAsync(bodyObj).ConfigureAwait(false);
+                autoAdaptedLow = isSuccess;
+            }
+
+            sw.Stop();
+
+            if (isSuccess)
             {
                 string reply = ExtractChatReplyPreview(respText);
                 string cleanReply = SanitizeSecretText(reply, rawApiKey, 120);
+                string adaptSuffix = autoAdaptedLow ? "（已自动适配 low 思考档位）" : "";
                 return new StandaloneAiTestResult
                 {
                     Ok = true,
@@ -1709,8 +1756,8 @@ public static class StandaloneSaveAndAiService
                     Model = model,
                     ReplyPreview = cleanReply,
                     Message = string.IsNullOrEmpty(cleanReply)
-                        ? $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）"
-                        : $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）：{cleanReply}",
+                        ? $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）{adaptSuffix}"
+                        : $"连接成功（HTTP {statusCode}，耗时 {sw.ElapsedMilliseconds} ms）{adaptSuffix}：{cleanReply}",
                 };
             }
 
@@ -1842,7 +1889,7 @@ public static class StandaloneSaveAndAiService
 
             if (resp.IsSuccessStatusCode)
             {
-                List<string> models = ParseChatModelIdsFromModelsResponse(respText, maxCount: 12);
+                (List<string> models, int totalChatCount) = ParseChatModelIdsFromModelsResponse(respText, maxCount: 24);
                 if (models.Count == 0)
                 {
                     return new StandaloneAiModelsFetchResult
@@ -1855,6 +1902,10 @@ public static class StandaloneSaveAndAiService
                     };
                 }
 
+                string msg = totalChatCount > models.Count
+                    ? $"已在线拉取 {models.Count} / 共 {totalChatCount} 个对话模型（按最新优先，耗时 {sw.ElapsedMilliseconds} ms）。"
+                    : $"已在线拉取 {models.Count} 个可用对话模型（耗时 {sw.ElapsedMilliseconds} ms）。";
+
                 return new StandaloneAiModelsFetchResult
                 {
                     Ok = true,
@@ -1862,7 +1913,7 @@ public static class StandaloneSaveAndAiService
                     ElapsedMs = (int)sw.ElapsedMilliseconds,
                     EndpointUrl = SanitizeSecretText(endpointUrl, rawApiKey),
                     Models = models,
-                    Message = $"已在线拉取 {models.Count} 个可用模型（耗时 {sw.ElapsedMilliseconds} ms）。",
+                    Message = msg,
                 };
             }
 
@@ -1927,11 +1978,11 @@ public static class StandaloneSaveAndAiService
         }
     }
 
-    private static List<string> ParseChatModelIdsFromModelsResponse(string respText, int maxCount)
+    private static (List<string> Models, int TotalChatCount) ParseChatModelIdsFromModelsResponse(string respText, int maxCount)
     {
         if (string.IsNullOrWhiteSpace(respText))
         {
-            return new List<string>();
+            return (new List<string>(), 0);
         }
 
         try
@@ -1949,7 +2000,7 @@ public static class StandaloneSaveAndAiService
 
             if (items == null || items.Count == 0)
             {
-                return new List<string>();
+                return (new List<string>(), 0);
             }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1998,16 +2049,119 @@ public static class StandaloneSaveAndAiService
                 candidates.Sort((a, b) =>
                 {
                     int cmp = b.Created.CompareTo(a.Created);
+                    if (cmp != 0) return cmp;
+                    cmp = CompareModelRecencyDesc(a.Id, b.Id);
+                    return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+                });
+            }
+            else
+            {
+                candidates.Sort((a, b) =>
+                {
+                    int cmp = CompareModelRecencyDesc(a.Id, b.Id);
                     return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
                 });
             }
 
-            return candidates.Take(Math.Max(1, maxCount)).Select(c => c.Id).ToList();
+            int totalChat = candidates.Count;
+            List<string> top = candidates.Take(Math.Max(1, maxCount)).Select(c => c.Id).ToList();
+            return (top, totalChat);
         }
         catch
         {
-            return new List<string>();
+            return (new List<string>(), 0);
         }
+    }
+
+    private static int CompareModelRecencyDesc(string idA, string idB)
+    {
+        var keyA = ComputeModelRecencyKey(idA);
+        var keyB = ComputeModelRecencyKey(idB);
+        int c = keyB.FamilyTier.CompareTo(keyA.FamilyTier);
+        if (c != 0) return c;
+        c = keyB.VersionScore.CompareTo(keyA.VersionScore);
+        if (c != 0) return c;
+        return keyB.SubRank.CompareTo(keyA.SubRank);
+    }
+
+    private static (int FamilyTier, int VersionScore, int SubRank) ComputeModelRecencyKey(string modelId)
+    {
+        string low = (modelId ?? "").Trim().ToLowerInvariant();
+        if (low.StartsWith("models/", StringComparison.Ordinal))
+        {
+            low = low.Substring("models/".Length);
+        }
+
+        int subRank = ComputeModelSubRank(low);
+
+        // Gemma models always sort AFTER Gemini models
+        if (low.StartsWith("gemma", StringComparison.Ordinal))
+        {
+            return (10, ExtractVersionScore(low), subRank);
+        }
+
+        if (low.StartsWith("gemini-", StringComparison.Ordinal))
+        {
+            if (low.StartsWith("gemini-4", StringComparison.Ordinal))
+            {
+                int vs = ExtractVersionScore(low);
+                return (100, vs > 0 ? vs : 400, subRank);
+            }
+            if (low.StartsWith("gemini-helium", StringComparison.Ordinal))
+            {
+                return (95, 395, subRank);
+            }
+            int gemVer = ExtractVersionScore(low);
+            if (gemVer > 0)
+            {
+                return (80, gemVer, subRank);
+            }
+            if (low.EndsWith("-latest", StringComparison.Ordinal))
+            {
+                // Place gemini-*-latest right after gemini-3-* (300) and ahead of gemini-2.5-* (250)
+                return (80, 290, subRank);
+            }
+            return (70, 0, subRank);
+        }
+
+        // Generic providers (DeepSeek / Qwen / Doubao / OpenAI / custom)
+        return (50, ExtractVersionScore(low), subRank);
+    }
+
+    private static int ExtractVersionScore(string lowModelId)
+    {
+        Match m = ModelVersionNumberRegex.Match(lowModelId);
+        if (!m.Success)
+        {
+            return 0;
+        }
+        int major = int.TryParse(m.Groups[1].Value, out int maj) ? Math.Min(maj, 99) : 0;
+        int minor = 0;
+        if (m.Groups[2].Success && int.TryParse(m.Groups[2].Value, out int min))
+        {
+            minor = Math.Min(min, 99);
+        }
+        return major * 100 + minor;
+    }
+
+    private static int ComputeModelSubRank(string lowModelId)
+    {
+        int score = 0;
+        if (lowModelId.Contains("carbon", StringComparison.Ordinal)) score += 60;
+        else if (lowModelId.Contains("neon", StringComparison.Ordinal)) score += 50;
+        else if (lowModelId.Contains("hydrogen", StringComparison.Ordinal)) score += 40;
+        else if (lowModelId.Contains("astra", StringComparison.Ordinal) || lowModelId.Contains("max", StringComparison.Ordinal)) score += 45;
+        else if (lowModelId.Contains("-pro", StringComparison.Ordinal)) score += 35;
+        else if (lowModelId.Contains("sol", StringComparison.Ordinal) || lowModelId.Contains("plus", StringComparison.Ordinal)) score += 30;
+        else if (lowModelId.Contains("flash-lite", StringComparison.Ordinal)) score += 15;
+        else if (lowModelId.Contains("flash", StringComparison.Ordinal) || lowModelId.Contains("turbo", StringComparison.Ordinal)) score += 25;
+        else if (lowModelId.Contains("mini", StringComparison.Ordinal) || lowModelId.Contains("lite", StringComparison.Ordinal)) score += 10;
+
+        if (!lowModelId.Contains("preview", StringComparison.Ordinal) && !lowModelId.Contains("exp", StringComparison.Ordinal))
+        {
+            score += 5;
+        }
+        return score;
     }
 
     private static bool IsNonChatModelId(string modelId)

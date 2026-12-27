@@ -81,6 +81,22 @@ class _MockUpstreamServer:
                     }
                 )
 
+                if parsed.get("model") == "trigger-minimal-400" and parsed.get("reasoning_effort") == "minimal":
+                    err_payload = json.dumps(
+                        {
+                            "error": {
+                                "message": "Thinking level MINIMAL is not supported for this model.",
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err_payload)
+                    return
+
                 if parsed.get("model") == "trigger-error-echo":
                     err_payload = json.dumps(
                         {
@@ -279,15 +295,25 @@ class TestGatewayAndServer(unittest.TestCase):
             self.assertIsNone(normalize_gemini_reasoning_effort("gemini-helium", off_val))
             self.assertIsNone(normalize_gemini_reasoning_effort("gemini-4-carbon", off_val))
 
-        # Gemini 4: none/minimal -> low; low/medium/high unchanged
-        for g4 in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "models/gemini-4-carbon"):
-            self.assertEqual(normalize_gemini_reasoning_effort(g4, "none"), "low")
-            self.assertEqual(normalize_gemini_reasoning_effort(g4, "minimal"), "low")
-            self.assertEqual(normalize_gemini_reasoning_effort(g4, "low"), "low")
-            self.assertEqual(normalize_gemini_reasoning_effort(g4, "medium"), "medium")
+        # Gemini 4, 3.8+, and all -pro models: none/minimal -> low; low/medium/high unchanged
+        for glow in (
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "models/gemini-4-carbon",
+            "gemini-3.8-flash",
+            "gemini-3.9-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-pro-latest",
+            "gemini-2.5-pro",
+        ):
+            self.assertEqual(normalize_gemini_reasoning_effort(glow, "none"), "low")
+            self.assertEqual(normalize_gemini_reasoning_effort(glow, "minimal"), "low")
+            self.assertEqual(normalize_gemini_reasoning_effort(glow, "low"), "low")
+            self.assertEqual(normalize_gemini_reasoning_effort(glow, "medium"), "medium")
 
-        # Gemini 3 & Helium: none -> minimal; minimal/low/high unchanged
-        for g3 in ("gemini-helium", "gemini-3.5-flash-lite", "gemini-3.8-flash"):
+        # Gemini 3 (<=3.7) & Helium & flash-lite: none -> minimal; minimal/low/high unchanged
+        for g3 in ("gemini-helium", "gemini-3.5-flash-lite", "gemini-3-flash"):
             self.assertEqual(normalize_gemini_reasoning_effort(g3, "none"), "minimal")
             self.assertEqual(normalize_gemini_reasoning_effort(g3, "minimal"), "minimal")
             self.assertEqual(normalize_gemini_reasoning_effort(g3, "low"), "low")
@@ -328,6 +354,28 @@ class TestGatewayAndServer(unittest.TestCase):
                 payload={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]},
             )
             self.assertEqual(code, 200)
+            self.assertEqual(r_g4["received_reasoning_effort"], "low")
+
+            # 2b) v1.2.1 fallback retry: if upstream returns HTTP 400 "Thinking level MINIMAL is not supported",
+            # gateway _proxy AND test_upstream automatically retry with reasoning_effort="low" and succeed with 200!
+            code_retry, r_retry = _http_json(
+                gw_url,
+                method="POST",
+                payload={
+                    "model": "trigger-minimal-400",
+                    "reasoning_effort": "minimal",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            self.assertEqual(code_retry, 200)
+            self.assertEqual(r_retry["received_reasoning_effort"], "low")
+
+            up_test_res = default_gw.test_upstream(
+                api_key="MOCK_KEY",
+                model="trigger-minimal-400",
+            )
+            self.assertTrue(up_test_res.get("ok"), up_test_res)
+            self.assertIn("low", str(up_test_res.get("message", "")))
             self.assertEqual(r_g4["received_reasoning_effort"], "low")
 
             # 3) Client explicitly sending reasoning_effort="none" on gemini-4-neon -> normalized to "low"

@@ -176,6 +176,47 @@ class _MockAiHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
+        if type(self).models_mode == "google_no_created":
+            # Google OpenAI-compat /models omits `created` timestamps and mixes non-chat media/robotics/live models
+            google_items = [
+                {"id": "gemma-3-27b-it"},
+                {"id": "gemini-2.5-flash"},
+                {"id": "gemini-3.1-pro-preview"},
+                {"id": "gemini-3.5-flash-lite"},
+                {"id": "gemini-3.8-flash"},
+                {"id": "gemini-helium"},
+                {"id": "gemini-4-neon"},
+                # Non-chat models that MUST be filtered out (#277 / #278)
+                {"id": "gemini-3.8-flash-image"},
+                {"id": "nano-banana-pro"},
+                {"id": "lyria-2"},
+                {"id": "genie-3-world"},
+                {"id": "gemini-robotics-er-1.5"},
+                {"id": "gemini-computer-use-preview"},
+                {"id": "deep-research-pro-preview"},
+                {"id": "gemini-2.5-flash-live"},
+                {"id": "live-translate-preview"},
+                {"id": "gemini-decision-v1"},
+                {"id": "antigravity-preview"},
+                {"id": "gemini-3-customtools"},
+                {"id": "cogvideox-5b"},
+                {"id": "wan2.1-t2v-14b"},
+                {"id": "wan-video-pro"},
+                {"id": "cosyvoice-v2"},
+                {"id": "fish-speech-1.5"},
+                {"id": "sensevoice-small"},
+                {"id": "funasr-paraformer"},
+                {"id": "index-tts-v2"},
+                {"id": "paraformer-asr"},
+            ]
+            payload = json.dumps({"object": "list", "data": google_items}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         data_items = [
             # Non-chat models that MUST be filtered out
             {"id": "text-embedding-3-large", "created": 1999999999},
@@ -190,7 +231,9 @@ class _MockAiHandler(http.server.BaseHTTPRequestHandler):
             {"id": "aqa", "created": 1999999990},
             {"id": "gpt-audio-preview", "created": 1999999989},
             {"id": "gpt-4-transcribe", "created": 1999999988},
-            # Valid chat models (15 unique + 2 duplicates with varying created timestamps)
+            {"id": "wan2.1-video", "created": 1999999987},
+            {"id": "cosyvoice-v2", "created": 1999999986},
+            # Valid chat models (28 unique + 2 duplicates with varying created timestamps)
             {"id": "deepseek-flash", "created": 1798000500},
             {"id": "deepseek-flash", "created": 1798000100},  # duplicate
             {"id": "deepseek-v4-pro", "created": 1798000490},
@@ -203,11 +246,10 @@ class _MockAiHandler(http.server.BaseHTTPRequestHandler):
             {"id": "doubao-seed-2.1-turbo", "created": 1798000430},
             {"id": "gemini-4-neon", "created": 1798000420},
             {"id": "gemini-4-carbon", "created": 1798000410},
-            {"id": "chat-model-11", "created": 1798000400},
-            {"id": "chat-model-12", "created": 1798000390},
-            {"id": "chat-model-old-13", "created": 1798000100},
-            {"id": "chat-model-old-14", "created": 1798000090},
-            {"id": "chat-model-old-15", "created": 1798000080},
+            *[
+                {"id": f"chat-model-{i:02d}", "created": 1798000400 - i}
+                for i in range(11, 29)
+            ],
         ]
         payload = json.dumps({"object": "list", "data": data_items}, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
@@ -224,6 +266,18 @@ class _MockAiHandler(http.server.BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             body = {}
         type(self).received_bodies.append(body)
+
+        if type(self).status_mode == "minimal_unsupported" and body.get("reasoning_effort") == "minimal":
+            payload = json.dumps(
+                {"error": {"message": "Thinking level MINIMAL is not supported for this model."}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
 
         if type(self).status_mode == "unauthorized":
             auth = self.headers.get("Authorization", "")
@@ -1086,38 +1140,39 @@ Console.WriteLine("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK");
             self.assertIn("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK", proc_cs.stdout)
 
     # ------------------------------------------------------------------
-    # 9. v1.2.0 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
+    # 9. v1.2.1 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
     # ------------------------------------------------------------------
     def test_09_v110_workshop_bbcode_no_inline_code_and_version_changenote(self) -> None:
         root_self = PROJECT_ROOT / "fanchen_manager_self.json"
         self.assertTrue(root_self.is_file(), "Root fanchen_manager_self.json missing")
-        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.2.0")
+        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.2.1")
 
         ws_self = WORKSHOP_CONTENT_DIR / "fanchen_manager_self.json"
         self.assertTrue(ws_self.is_file())
-        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.2.0")
+        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.2.1")
 
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
         self.assertTrue(PLUGIN_ONLY_ZIP.is_file(), f"Missing {PLUGIN_ONLY_ZIP}")
         with zipfile.ZipFile(FULL_RELEASE_ZIP, "r") as zf:
             self_bytes = zf.read("FanChenModManager/fanchen_manager_self.json")
-            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.2.0")
+            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.2.1")
 
         bbcode = WORKSHOP_BBCODE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("[code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain inline [code] tags")
         self.assertNotIn("[/code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain [/code] tags")
         self.assertNotIn('"', bbcode)
-        self.assertIn("v1.2.0", bbcode)
+        self.assertIn("v1.2.1", bbcode)
 
         changenote = DIST_DIR / "workshop_changenote.txt"
         self.assertTrue(changenote.is_file(), "Missing dist/workshop_changenote.txt")
         cn_txt = changenote.read_text(encoding="utf-8")
-        self.assertIn("v1.2.0", cn_txt)
-        self.assertIn("方案分享码", cn_txt)
+        self.assertIn("v1.2.1", cn_txt)
+        self.assertIn("gemini", cn_txt.lower())
         self.assertNotIn('"', cn_txt)
         self.assertNotIn("[code]", cn_txt.lower())
 
         changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.2.1]", changelog)
         self.assertIn("## [1.2.0]", changelog)
         self.assertIn("## [1.1.1]", changelog)
         self.assertIn("## [1.1.0]", changelog)
@@ -1200,12 +1255,13 @@ Assert(StandaloneSaveAndAiService.NormalizeModelsListUrl("https://ark.cn-beijing
 var sp = StandalonePaths.FromGameRoot(args[0], args[2], args[1], null, args[3]);
 var res = StandaloneSaveAndAiService.FetchAvailableModelsAsync(sp, overrideUrl: args[4], timeoutSeconds: 8).GetAwaiter().GetResult();
 Assert(res.Ok && res.HttpStatus == 200, "Expected 200 OK: " + res.Message);
-Assert(res.Models.Count == 12, "Expected exactly 12 capped chat models, got " + res.Models.Count);
+Assert(res.Models.Count == 24, "Expected exactly 24 capped chat models (v1.2.1), got " + res.Models.Count);
+Assert(res.Message.Contains("24 / 共"), "Expected '24 / 共 {total}' hint in message: " + res.Message);
 Assert(res.Models.Distinct(StringComparer.OrdinalIgnoreCase).Count() == res.Models.Count, "Duplicate models survived!");
 Assert(res.Models[0] == "deepseek-flash" && res.Models[1] == "deepseek-v4-pro",
     "Expected newest-first sorting (deepseek-flash, deepseek-v4-pro), got: " + string.Join(", ", res.Models));
 
-string[] forbiddenSubstrings = { "embedding", "whisper", "tts", "dall-e", "moderation", "rerank", "bge-", "imagen", "veo", "aqa", "audio", "transcribe" };
+string[] forbiddenSubstrings = { "embedding", "whisper", "tts", "dall-e", "moderation", "rerank", "bge-", "imagen", "veo", "aqa", "audio", "transcribe", "wan2", "cosyvoice" };
 foreach (string m in res.Models)
 {
     foreach (string bad in forbiddenSubstrings)
@@ -1213,7 +1269,7 @@ foreach (string m in res.Models)
         Assert(!m.Contains(bad, StringComparison.OrdinalIgnoreCase), $"Non-chat model '{m}' leaked through filter!");
     }
 }
-Assert(!res.Models.Contains("chat-model-old-13"), "Oldest models beyond top-12 should be trimmed!");
+Assert(!res.Models.Contains("chat-model-28"), "Oldest models beyond top-24 should be trimmed!");
 Console.WriteLine("CS_FETCH_MODELS_200_OK");
 """
                 proc_200 = _run_csharp_harness(
@@ -1229,6 +1285,56 @@ Console.WriteLine("CS_FETCH_MODELS_200_OK");
                 )
                 self.assertEqual(proc_200.returncode, 0, f"STDOUT:{proc_200.stdout}\nSTDERR:{proc_200.stderr}")
                 self.assertIn("CS_FETCH_MODELS_200_OK", proc_200.stdout)
+
+                # Mode google_no_created (#277/#278): smart version descending sort + 23 non-chat filters + C# Gemini minimal->low 400 retry!
+                _MockAiHandler.models_mode = "google_no_created"
+                _MockAiHandler.status_mode = "minimal_unsupported"
+                program_google = r"""using System;
+using System.Linq;
+using FanChenModManager.Shared;
+static void Assert(bool cond, string msg) { if (!cond) throw new Exception("CS_V121_GEMINI_AND_GOOGLE_MODELS: " + msg); }
+var sp = StandalonePaths.FromGameRoot(args[0], args[2], args[1], null, args[3]);
+
+// 1) NormalizeGeminiReasoningEffort v1.2.1 matrix
+Assert(StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort("gemini-3.8-flash", "minimal") == "low", "gemini-3.8-flash minimal->low failed");
+Assert(StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort("gemini-3.1-pro-preview", "minimal") == "low", "gemini-3.1-pro-preview minimal->low failed");
+Assert(StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort("gemini-2.5-pro", "none") == "low", "gemini-2.5-pro none->low failed");
+Assert(StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort("gemini-4-neon", "minimal") == "low", "gemini-4-neon minimal->low failed");
+Assert(StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort("gemini-helium", "minimal") == "minimal", "gemini-helium should keep minimal");
+
+// 2) Google /models without `created` timestamps: non-chat filtered + smart version descending order!
+var gRes = StandaloneSaveAndAiService.FetchAvailableModelsAsync(sp, overrideUrl: args[4], timeoutSeconds: 8).GetAwaiter().GetResult();
+Assert(gRes.Ok && gRes.Models.Count == 7, $"Expected 7 pure chat models from Google payload, got {gRes.Models.Count}: {string.Join(", ", gRes.Models)}");
+string[] expectedOrder = { "gemini-4-neon", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-2.5-flash", "gemma-3-27b-it" };
+Assert(gRes.Models.SequenceEqual(expectedOrder),
+    $"Google version-descending sort mismatch!\nExpected: {string.Join(", ", expectedOrder)}\nActual:   {string.Join(", ", gRes.Models)}");
+
+// 3) TestAiConnectionAsync auto-retry HTTP 400 "Thinking level MINIMAL is not supported" -> low 200 OK!
+var retryRes = StandaloneSaveAndAiService.TestAiConnectionAsync(
+    sp,
+    overrideUrl: args[4],
+    overrideModel: "gemini-helium",
+    overrideReasoningEffort: "minimal",
+    timeoutSeconds: 8).GetAwaiter().GetResult();
+Assert(retryRes.Ok && retryRes.HttpStatus == 200, "Expected auto-retry low to succeed with 200: " + retryRes.Message);
+Assert(retryRes.Message.Contains("已自动适配 low 思考档位"), "Expected low-fallback hint in message: " + retryRes.Message);
+
+Console.WriteLine("CS_V121_GEMINI_FALLBACK_AND_GOOGLE_MODELS_OK");
+"""
+                proc_g = _run_csharp_harness(
+                    program_google,
+                    [
+                        str(ws.game_dir),
+                        str(ws.workshop_dir),
+                        str(ws.appdata_dir),
+                        str(ws.manager_data_dir),
+                        f"http://127.0.0.1:{mock_port}/v1",
+                    ],
+                    project_name="V121GeminiModelsHarness",
+                )
+                self.assertEqual(proc_g.returncode, 0, f"STDOUT:{proc_g.stdout}\nSTDERR:{proc_g.stderr}")
+                self.assertIn("CS_V121_GEMINI_FALLBACK_AND_GOOGLE_MODELS_OK", proc_g.stdout)
+                _MockAiHandler.status_mode = "ok"
 
                 # Mode 404: clear Chinese manual-entry guidance
                 _MockAiHandler.models_mode = "not_found"

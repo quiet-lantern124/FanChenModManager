@@ -93,7 +93,7 @@ MODELS_CATALOG: list[dict[str, Any]] = [
         "tag": "高速 Flash",
         "pricing": "Flash 档",
         "context_window": "1M",
-        "recommended_reasoning_effort": "minimal",
+        "recommended_reasoning_effort": "low",
         "description": "高速 Flash 模型，适合需要极快流式吐字的对话场景。",
     },
 ]

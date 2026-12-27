@@ -18,7 +18,7 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.UI;
 
 /// <summary>
-/// v1.2.0 Flagship In-Game Mod Manager UI Host:
+/// v1.2.1 Flagship In-Game Mod Manager UI Host:
 /// Authentic 《不问凡尘》 Left-Sidebar 7-Section Workspace (172px fixed rail + spacious content area),
 /// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, AI Chat, and Save Vault.
 /// Zero special Unicode dingbat glyphs; strict zero-stretch LayoutElement constraints on every control.
@@ -625,7 +625,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         TextMeshProUGUI brandTitle = UguiFactory.CreateText(
             "BrandTitle",
             headerBar.transform,
-            "凡尘模组盒子 v1.2.0",
+            "凡尘模组盒子 v1.2.1",
             InkGoldTheme.FontModalTitle,
             InkGoldTheme.TextGold,
             TextAlignmentOptions.MidlineLeft,
@@ -4361,10 +4361,10 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 RefreshEntireModalView();
             });
 
-        // Dynamic Preset Models Card + Custom Model Input + Online Fetched Models Chips (up to 12)
+        // Dynamic Preset Models Card + Custom Model Input + Online Fetched Models Chips (up to 24)
         List<StandaloneAiModelOption> presetModels = activePreset.Models.Take(6).ToList();
         int modelRows = Math.Max(1, (presetModels.Count + 2) / 3);
-        List<string> onlineModels = _fetchedOnlineModels.Take(12).ToList();
+        List<string> onlineModels = _fetchedOnlineModels.Take(24).ToList();
         int onlineRows = onlineModels.Count > 0 ? (onlineModels.Count + 2) / 3 : 0;
         float modelCardH = 74f + modelRows * 40f + (onlineRows > 0 ? (10f + onlineRows * 40f) : 0f);
 
@@ -4503,10 +4503,25 @@ public sealed class ModManagerModalHost : MonoBehaviour
                         activeState: isCurOnline,
                         onClick: () =>
                         {
-                            store.ApplyAiModelAndEffort(model: capturedOnlineId, reasoningEffort: null);
+                            string? adjustedEffort = null;
+                            if (StandaloneSaveAndAiService.IsGeminiModel(capturedOnlineId) &&
+                                !string.IsNullOrWhiteSpace(aiSnap.ReasoningEffort))
+                            {
+                                string? normEff = StandaloneSaveAndAiService.NormalizeGeminiReasoningEffort(
+                                    capturedOnlineId,
+                                    aiSnap.ReasoningEffort);
+                                if (!string.Equals(normEff ?? "", aiSnap.ReasoningEffort.Trim(), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    adjustedEffort = normEff ?? "";
+                                }
+                            }
+                            store.ApplyAiModelAndEffort(model: capturedOnlineId, reasoningEffort: adjustedEffort);
                             _customAiModelDraft = capturedOnlineId;
                             _lastAiTestResult = null;
-                            ShowToast($"已切换为在线模型 {capturedOnlineId}（已保留原 API Key）");
+                            string effNote = !string.IsNullOrEmpty(adjustedEffort)
+                                ? $"（已自动适配 {adjustedEffort} 思考档位，保留原 API Key）"
+                                : "（已保留原 API Key）";
+                            ShowToast($"已切换为在线模型 {capturedOnlineId}{effNote}");
                             RefreshEntireModalView();
                         });
                 }
@@ -5439,11 +5454,14 @@ public sealed class ModManagerModalHost : MonoBehaviour
                 {
                     _fetchedOnlineModels = result.Models
                         .Where(m => !string.IsNullOrWhiteSpace(m))
-                        .Take(12)
+                        .Take(24)
                         .ToList();
                     _fetchedOnlineModelsProviderId = currentProviderId;
                     string secStr = $"{Math.Max(0.1, result.ElapsedMs / 1000.0):0.0}s";
-                    ShowToast($"已拉取 {_fetchedOnlineModels.Count} 个在线模型 ({secStr})，点击下方模型芯片即可切换");
+                    string okSummary = string.IsNullOrWhiteSpace(result.Message)
+                        ? $"已拉取 {_fetchedOnlineModels.Count} 个在线模型"
+                        : result.Message;
+                    ShowToast($"{okSummary} ({secStr})，点击下方模型芯片即可切换");
                 }
                 else
                 {

@@ -1,7 +1,7 @@
 {
   "self_package": true,
   "app": "FanChenModManager",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "steam_app_id": "4209920",
   "repository": "https://github.com/quiet-lantern124/FanChenModManager"
 }

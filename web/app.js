@@ -710,7 +710,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.2.0";
+    const ver = st.version || "1.2.1";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner

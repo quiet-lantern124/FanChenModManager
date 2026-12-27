@@ -199,6 +199,11 @@ def _parse_default_effort(effort: Any) -> str | None:
     return val
 
 
+def _is_minimal_thinking_unsupported_error(err_text: str) -> bool:
+    """Return True if upstream HTTP 400 error indicates `Thinking level MINIMAL is not supported`."""
+    return "thinking level minimal is not supported" in (err_text or "").lower()
+
+
 def normalize_gemini_reasoning_effort(
     model: str,
     effort: str | None,
@@ -208,9 +213,10 @@ def normalize_gemini_reasoning_effort(
 
     Prevents HTTP 400 INVALID_ARGUMENT across model generations while keeping low-latency tiers:
     - "off" / "default" / "" / None -> None (let upstream decide)
-    - gemini-4*: maps "none" or "minimal" -> "low" (Gemini 4 minimum valid tier is "low")
-    - gemini-3* / gemini-helium*: maps "none" -> "minimal" (fastest gaming tier without 400)
-    - gemini-2.5*: "none" stays "none"
+    - gemini-4*, gemini-3.8*, gemini-3.9*, and all *-pro* Gemini models (e.g. gemini-3.1-pro-preview,
+      gemini-pro-latest, gemini-2.5-pro): maps "none" or "minimal" -> "low"
+    - Other gemini-3* (flash-lite, 3-flash, 3.5/3.6/3.7-flash) / gemini-helium*: maps "none" -> "minimal"
+    - gemini-2.5* (non-pro): "none" stays "none"
     - Non-Gemini upstream & non-gemini-* model: returns effort unchanged.
     """
     clean_effort = _parse_default_effort(effort)
@@ -224,7 +230,13 @@ def normalize_gemini_reasoning_effort(
     if not is_gemini:
         return clean_effort
 
-    if clean_model.startswith("gemini-4"):
+    requires_min_low = (
+        clean_model.startswith("gemini-4")
+        or clean_model.startswith("gemini-3.8")
+        or clean_model.startswith("gemini-3.9")
+        or "-pro" in clean_model
+    )
+    if requires_min_low:
         if clean_effort in ("none", "minimal"):
             return "low"
         return clean_effort
@@ -356,11 +368,13 @@ class LocalAIGateway:
                     target_url = map_upstream_url(self.path, upstream_base)
                     model_name = ""
                     is_stream_req = False
+                    parsed_body_dict: dict[str, Any] | None = None
 
                     if body:
                         try:
                             parsed = json.loads(body.decode("utf-8"))
                             if isinstance(parsed, dict):
+                                parsed_body_dict = parsed
                                 mutated = False
                                 model_val = parsed.get("model")
                                 if model_val is not None:
@@ -422,6 +436,64 @@ class LocalAIGateway:
                     if body is not None and not any(k.lower() == "content-type" for k in fwd_headers):
                         fwd_headers["Content-Type"] = "application/json"
 
+                    def _forward_success_response(resp: Any) -> int:
+                        resp_status = resp.status
+                        content_type = resp.headers.get("Content-Type", "application/json")
+                        is_sse = "text/event-stream" in content_type.lower() or is_stream_req
+
+                        if is_sse:
+                            self.send_response(resp_status)
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Transfer-Encoding", "chunked")
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            try:
+                                while True:
+                                    line = resp.readline()
+                                    if not line:
+                                        break
+                                    chunk = f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n"
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                pass
+                        else:
+                            resp_body = resp.read()
+                            self.send_response(resp_status)
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Content-Length", str(len(resp_body)))
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            try:
+                                self.wfile.write(resp_body)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                pass
+                        return resp_status
+
+                    def _forward_http_error(err_obj: urllib.error.HTTPError, err_body_bytes: bytes) -> None:
+                        self.send_response(err_obj.code)
+                        self.send_header(
+                            "Content-Type",
+                            err_obj.headers.get("Content-Type", "application/json")
+                            if err_obj.headers
+                            else "application/json",
+                        )
+                        self.send_header("Content-Length", str(len(err_body_bytes)))
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        try:
+                            self.wfile.write(err_body_bytes)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+
                     req = urllib.request.Request(
                         url=target_url,
                         data=body,
@@ -434,63 +506,53 @@ class LocalAIGateway:
                     error_preview = ""
                     try:
                         with opener.open(req, timeout=timeout) as resp:
-                            status_code = resp.status
-                            content_type = resp.headers.get("Content-Type", "application/json")
-                            is_sse = "text/event-stream" in content_type.lower() or is_stream_req
-
-                            if is_sse:
-                                self.send_response(status_code)
-                                self.send_header("Content-Type", content_type)
-                                self.send_header("Cache-Control", "no-cache")
-                                self.send_header("Transfer-Encoding", "chunked")
-                                self.send_header("Access-Control-Allow-Origin", "*")
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                try:
-                                    while True:
-                                        line = resp.readline()
-                                        if not line:
-                                            break
-                                        chunk = f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n"
-                                        self.wfile.write(chunk)
-                                        self.wfile.flush()
-                                    self.wfile.write(b"0\r\n\r\n")
-                                    self.wfile.flush()
-                                except (BrokenPipeError, ConnectionResetError, OSError):
-                                    pass
-                            else:
-                                resp_body = resp.read()
-                                self.send_response(status_code)
-                                self.send_header("Content-Type", content_type)
-                                self.send_header("Content-Length", str(len(resp_body)))
-                                self.send_header("Access-Control-Allow-Origin", "*")
-                                self.send_header("Connection", "close")
-                                self.end_headers()
-                                try:
-                                    self.wfile.write(resp_body)
-                                    self.wfile.flush()
-                                except (BrokenPipeError, ConnectionResetError, OSError):
-                                    pass
+                            status_code = _forward_success_response(resp)
 
                     except urllib.error.HTTPError as e:
                         status_code = e.code
                         err_body = e.read()
                         err_text = err_body.decode("utf-8", errors="replace")
-                        error_preview = sanitize_secret_text(err_text, max_len=360)
-                        self.send_response(e.code)
-                        self.send_header(
-                            "Content-Type",
-                            e.headers.get("Content-Type", "application/json") if e.headers else "application/json",
-                        )
-                        self.send_header("Content-Length", str(len(err_body)))
-                        self.send_header("Access-Control-Allow-Origin", "*")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        try:
-                            self.wfile.write(err_body)
-                            self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError, OSError):
-                            pass
+
+                        if (
+                            e.code == 400
+                            and _is_minimal_thinking_unsupported_error(err_text)
+                            and parsed_body_dict is not None
+                            and target_url.rstrip("/").endswith("/chat/completions")
+                            and str(parsed_body_dict.get("reasoning_effort") or "").strip().lower() != "low"
+                        ):
+                            retry_payload = dict(parsed_body_dict)
+                            retry_payload["reasoning_effort"] = "low"
+                            retry_req = urllib.request.Request(
+                                url=target_url,
+                                data=json.dumps(retry_payload, ensure_ascii=False).encode("utf-8"),
+                                headers=fwd_headers,
+                                method=method,
+                            )
+                            try:
+                                with opener.open(retry_req, timeout=timeout) as retry_resp:
+                                    status_code = _forward_success_response(retry_resp)
+                                    error_preview = ""
+                            except urllib.error.HTTPError as e2:
+                                status_code = e2.code
+                                err_body2 = e2.read()
+                                err_text2 = err_body2.decode("utf-8", errors="replace")
+                                error_preview = sanitize_secret_text(err_text2, max_len=360)
+                                _forward_http_error(e2, err_body2)
+                            except Exception as e2:
+                                status_code = 502
+                                error_preview = sanitize_secret_text(f"{type(e2).__name__}: {e2}", max_len=360)
+                                self._send_json(
+                                    502,
+                                    {
+                                        "error": {
+                                            "message": f"Gateway retry error: {error_preview}",
+                                            "type": "gateway_error",
+                                        }
+                                    },
+                                )
+                        else:
+                            error_preview = sanitize_secret_text(err_text, max_len=360)
+                            _forward_http_error(e, err_body)
                     except Exception as e:
                         status_code = 502
                         error_preview = sanitize_secret_text(f"{type(e).__name__}: {e}", max_len=360)
@@ -767,6 +829,61 @@ class LocalAIGateway:
                 }
         except urllib.error.HTTPError as e:
             err_text = e.read().decode("utf-8", errors="replace")
+            if (
+                e.code == 400
+                and _is_minimal_thinking_unsupported_error(err_text)
+                and str(payload_dict.get("reasoning_effort") or "").strip().lower() != "low"
+            ):
+                retry_dict = dict(payload_dict)
+                retry_dict["reasoning_effort"] = "low"
+                retry_req = urllib.request.Request(
+                    url=target_url,
+                    data=json.dumps(retry_dict, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Authorization": auth_header,
+                        "Content-Type": "application/json",
+                        "User-Agent": "FanChenModManager-Gateway/1.0",
+                        "Accept-Encoding": "identity",
+                    },
+                    method="POST",
+                )
+                try:
+                    with opener.open(retry_req, timeout=20.0) as retry_resp:
+                        raw2 = retry_resp.read().decode("utf-8", errors="replace")
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        return {
+                            "ok": 200 <= retry_resp.status < 300,
+                            "status": retry_resp.status,
+                            "latency_ms": latency_ms,
+                            "model": model,
+                            "upstream": upstream_base,
+                            "message": f"上游连通成功 (HTTP {retry_resp.status}, {latency_ms}ms，已自动适配 low 思考档位)",
+                            "preview": sanitize_secret_text(raw2, max_len=240),
+                        }
+                except urllib.error.HTTPError as e2:
+                    err_text2 = e2.read().decode("utf-8", errors="replace")
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    return {
+                        "ok": False,
+                        "status": e2.code,
+                        "latency_ms": latency_ms,
+                        "model": model,
+                        "upstream": upstream_base,
+                        "message": f"上游返回 HTTP {e2.code}",
+                        "preview": sanitize_secret_text(err_text2, max_len=240),
+                    }
+                except Exception as e2:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    return {
+                        "ok": False,
+                        "status": 0,
+                        "latency_ms": latency_ms,
+                        "model": model,
+                        "upstream": upstream_base,
+                        "message": f"连接失败: {type(e2).__name__}",
+                        "preview": sanitize_secret_text(str(e2), max_len=240),
+                    }
+
             latency_ms = int((time.monotonic() - t0) * 1000)
             return {
                 "ok": False,
