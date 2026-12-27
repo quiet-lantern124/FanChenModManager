@@ -652,6 +652,11 @@ Console.WriteLine("CS_AI_401_REDACTED_OK");
         self.assertIn('"_menuButtonSelectImages"', hooks_cs)
         self.assertNotIn("Array.Resize", hooks_cs)
         self.assertNotIn('TrySetMemberValue(escapeMenuPanel, "_menuButtonSelectImages"', hooks_cs)
+        # v1.1.1 #213 anti-regression guard: NEVER deactivate/mutate native EscapeMenuPanel select images!
+        self.assertNotIn("DeactivateNativeEscapeSelectImages", hooks_cs)
+        self.assertNotIn("nativeImg.gameObject.SetActive(false)", hooks_cs)
+        self.assertNotIn("nativeImg.enabled = false", hooks_cs)
+        self.assertNotIn(b"DeactivateNativeEscapeSelectImages", INGAME_DLL.read_bytes())
         # Verify ResetEscapeHoverVisual() is called at all 4 required lifecycle sites (plus declaration/hover)
         call_count = hooks_cs.count("ResetEscapeHoverVisual()")
         self.assertGreaterEqual(call_count, 5, f"Expected >=4 ResetEscapeHoverVisual() call sites + def, found {call_count}")
@@ -1081,40 +1086,41 @@ Console.WriteLine("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK");
             self.assertIn("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK", proc_cs.stdout)
 
     # ------------------------------------------------------------------
-    # 9. v1.1.0 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
+    # 9. v1.1.1 Release Metadata, `[code]`-Free Workshop BBCode, Changenote & CHANGELOG.md
     # ------------------------------------------------------------------
     def test_09_v110_workshop_bbcode_no_inline_code_and_version_changenote(self) -> None:
         root_self = PROJECT_ROOT / "fanchen_manager_self.json"
         self.assertTrue(root_self.is_file(), "Root fanchen_manager_self.json missing")
-        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.1.0")
+        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.1.1")
 
         ws_self = WORKSHOP_CONTENT_DIR / "fanchen_manager_self.json"
         self.assertTrue(ws_self.is_file())
-        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.1.0")
+        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.1.1")
 
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
         self.assertTrue(PLUGIN_ONLY_ZIP.is_file(), f"Missing {PLUGIN_ONLY_ZIP}")
         with zipfile.ZipFile(FULL_RELEASE_ZIP, "r") as zf:
             self_bytes = zf.read("FanChenModManager/fanchen_manager_self.json")
-            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.1.0")
+            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.1.1")
 
         bbcode = WORKSHOP_BBCODE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("[code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain inline [code] tags")
         self.assertNotIn("[/code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain [/code] tags")
         self.assertNotIn('"', bbcode)
-        self.assertIn("v1.1.0", bbcode)
+        self.assertIn("v1.1.1", bbcode)
 
         changenote = DIST_DIR / "workshop_changenote.txt"
         self.assertTrue(changenote.is_file(), "Missing dist/workshop_changenote.txt")
         cn_txt = changenote.read_text(encoding="utf-8")
-        self.assertIn("v1.1.0", cn_txt)
-        self.assertGreater(len(cn_txt.strip()), 80)
+        self.assertIn("v1.1.1", cn_txt)
+        self.assertIn("ESC", cn_txt)
+        self.assertNotIn('"', cn_txt)
+        self.assertNotIn("[code]", cn_txt.lower())
 
         changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.1.1]", changelog)
         self.assertIn("## [1.1.0]", changelog)
         self.assertIn("拉取在线模型", changelog)
-        self.assertIn("拉取在线模型", cn_txt)
-        self.assertNotIn("[code]", cn_txt.lower())
 
     # ------------------------------------------------------------------
     # 10. Evergreen `FetchAvailableModelsAsync` (200/404/401) & Zero Retired Model Names (#187/#196)

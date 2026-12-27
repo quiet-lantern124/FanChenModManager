@@ -805,7 +805,6 @@ public static class TitleAndEscapeEntryHooks
             }
             if (isHovered)
             {
-                DeactivateNativeEscapeSelectImages();
                 SetEscapeHoverImageVisible(true);
             }
             else
@@ -816,47 +815,6 @@ public static class TitleAndEscapeEntryHooks
         catch
         {
             // Never throw inside IL2CPP UI hover callback
-        }
-    }
-
-    private static void DeactivateNativeEscapeSelectImages()
-    {
-        try
-        {
-            if (!IsAliveComponent(_activeEscapeMenuPanel))
-            {
-                return;
-            }
-
-            object? selectImgsObj = SafeReflection.TryGetMemberValue(
-                _activeEscapeMenuPanel,
-                "_menuButtonSelectImages",
-                "menuButtonSelectImages");
-            if (selectImgsObj is not IEnumerable imgEnum)
-            {
-                return;
-            }
-
-            foreach (object? rawItem in imgEnum)
-            {
-                Image? nativeImg = rawItem as Image;
-                if (nativeImg == null && rawItem is Il2CppObjectBase il2Obj)
-                {
-                    nativeImg = SafeReflection.WrapIl2CppObject(il2Obj, typeof(Image)) as Image;
-                }
-                if (nativeImg == null || nativeImg.WasCollected || ReferenceEquals(nativeImg, _escapeHoverSelectImage))
-                {
-                    continue;
-                }
-                if (nativeImg.gameObject != null && !nativeImg.gameObject.WasCollected && nativeImg.gameObject.activeSelf)
-                {
-                    nativeImg.gameObject.SetActive(false);
-                }
-            }
-        }
-        catch
-        {
-            // Best-effort single-highlight guard; never mutates native arrays
         }
     }
 

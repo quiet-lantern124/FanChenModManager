@@ -8,6 +8,13 @@
 
 ---
 
+## [1.1.1] - 2026-12-27
+
+### 问题修复 (Fixed)
+- **修复 ESC 暂停菜单悬停「模组盒子」后原版按钮失去悬停高亮的 Bug**：彻底移除 `TitleAndEscapeEntryHooks.cs` 中的 `DeactivateNativeEscapeSelectImages()` 及其调用，绝不修改原版 `_menuButtonSelectImages` 的 `GameObject` 激活状态或组件属性，让原版按钮完全遵循游戏原生 `OnMouseHover` / `ApplyMenuSelection` 逻辑；保留克隆体「模组盒子」自身悬停亮底与 4 处生命周期自动复位。
+
+---
+
 ## [1.1.0] - 2026-12-27
 
 ### 新增功能 (Added)

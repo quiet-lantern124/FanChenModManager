@@ -18,7 +18,7 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.UI;
 
 /// <summary>
-/// v1.1.0 Flagship In-Game Mod Manager UI Host:
+/// v1.1.1 Flagship In-Game Mod Manager UI Host:
 /// Authentic 《不问凡尘》 Left-Sidebar 7-Section Workspace (172px fixed rail + spacious content area),
 /// In-Game Direct Steam Workshop Storefront, Standalone C# Conflict Auto-Fixes, AI Chat, and Save Vault.
 /// Zero special Unicode dingbat glyphs; strict zero-stretch LayoutElement constraints on every control.
@@ -559,7 +559,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         TextMeshProUGUI brandTitle = UguiFactory.CreateText(
             "BrandTitle",
             headerBar.transform,
-            "凡尘模组盒子 v1.1.0",
+            "凡尘模组盒子 v1.1.1",
             InkGoldTheme.FontModalTitle,
             InkGoldTheme.TextGold,
             TextAlignmentOptions.MidlineLeft,

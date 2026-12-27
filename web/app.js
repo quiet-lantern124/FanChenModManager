@@ -706,7 +706,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.1.0";
+    const ver = st.version || "1.1.1";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // Header Profile Switcher

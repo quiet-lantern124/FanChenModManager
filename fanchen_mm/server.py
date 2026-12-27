@@ -1,4 +1,4 @@
-"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.1.0.
+"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.1.1.
 
 Pure Python 3.12 standard library only (http.server.ThreadingHTTPServer).
 Exposes full local mod management, in-game bridge coordination, AI gateway,
@@ -41,7 +41,7 @@ from .config_sync import (
 )
 
 APP_NAME = "凡尘模组盒子"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 STEAM_APP_ID = "4209920"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18760
