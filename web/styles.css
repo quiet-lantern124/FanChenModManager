@@ -641,6 +641,35 @@ code {
   background: var(--bg-canvas-gradient);
 }
 
+/* v1.2.0 Interop Cache Rebuild Reassurance Banner */
+.interop-rebuild-banner {
+  max-width: 1320px;
+  margin: 0 auto 18px;
+  padding: 13px 18px;
+  border-radius: var(--radius-lg);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  box-shadow: var(--shadow-xs);
+}
+
+.interop-banner-content {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.interop-banner-content svg {
+  flex-shrink: 0;
+}
+
 .tab-panel {
   display: none;
   max-width: 1320px;
@@ -3103,6 +3132,145 @@ code {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* v1.2.0 Profile Share Code Card */
+.share-code-card {
+  margin-top: 20px;
+}
+
+.share-card-sub {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+.share-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.share-pane {
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.share-pane-title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.share-checkbox-row {
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.share-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+
+.share-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.share-result-box,
+.share-preflight-box,
+.share-post-import-box {
+  margin-top: 6px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.share-preview-bar {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.share-preflight-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.share-group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.share-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.share-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+  font-size: 13.5px;
+  flex-wrap: wrap;
+}
+
+.share-item-title {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.share-item-reason {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.share-post-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--indigo-text);
+}
+
+.share-missing-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@media (max-width: 1080px) {
+  .share-grid-2 {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Milestone 2: In-Game Title Panel Bridge Card */

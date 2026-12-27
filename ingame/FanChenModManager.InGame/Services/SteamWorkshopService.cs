@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using BepInEx;
@@ -16,13 +17,8 @@ namespace FanChenModManager.InGame.Services;
 
 /// <summary>
 /// In-Game Steam Workshop Browse, Search, Category/Heat/Star Sorting, BBCode Detail Service,
-/// 0ms Warmup Prefetch &amp; Persistent Metadata Cache Sync, and Zero-Crash steam_api64.dll
-/// 1-Click Subscribe / Download / Progress / Unsubscribe Engine.
-///
-/// Dual-Active Query Pipeline:
-///   1) Desktop cache proxy (:18760/api/workshop/browse, 1.5s fast timeout if online)
-///   2) Direct C# HttpClient Steam React SSR (#valve-ssr-data JSON, 6s timeout, system proxy aware)
-///   3) Seamless native SteamNativeApi (ISteamUGC CreateQueryAllUGCRequestPage + TickUpdate polling)
+/// Native-First Fast-Path + Three-Domain Circuit Breaker + Disk SWR Cache, Share-Code Batch Preflight
+/// &amp; Throttled Batch Subscribe Engine (v1.2.0).
 /// </summary>
 public sealed class SteamWorkshopService
 {
@@ -32,8 +28,21 @@ public sealed class SteamWorkshopService
     private const string SteamPublishedFileDetailsUrl =
         "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 
-    private const double BrowseCacheTtlSeconds = 180.0;
+    public const int UnifiedPageSize = 30;
+    public const int NativeMinVotesForFallbackStarRating = 25;
+    public const double BrowseCacheTtlSeconds = 180.0;
+    public const double DiskSwrMaxAgeHours = 24.0;
+    public const int MaxDiskBrowseCacheKeys = 40;
+    public const float BatchSubscribeIntervalSeconds = 0.15f;
+    public const int PreflightChunkSize = 50;
+
     private const float DownloadPollIntervalSeconds = 0.15f;
+    private static readonly TimeSpan SsrCircuitCooldown = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan WebApiCircuitCooldown = TimeSpan.FromMinutes(2);
+    private const int SsrFailureThreshold = 2;
+    private const int WebApiFailureThreshold = 3;
+
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     private static readonly Regex ValveSsrScriptRegex = new(
         @"<script\b[^>]*\bid\s*=\s*[""']valve-ssr-data[""'][^>]*>(.*?)</script>",
@@ -63,7 +72,6 @@ public sealed class SteamWorkshopService
         @"^\d{15,20}$",
         RegexOptions.Compiled);
 
-    // Built-in known Workshop IDs from rules.json (augmented dynamically if rules.json exists on disk)
     private static readonly Dictionary<string, string> BuiltinKnownWorkshopRules = new(StringComparer.Ordinal)
     {
         ["3817030666"] = "A1IndexTTSMod",
@@ -73,7 +81,6 @@ public sealed class SteamWorkshopService
         ["3849124280"] = "WorldApartTrainer",
     };
 
-    // Built-in 37 NPC names from rules.json for deterministic Tier-4 appearance classification
     private static readonly string[] BuiltinNpcNames =
     {
         "苏倾盏", "柳秀娘", "纪澜之", "纪小蝶", "江楚弦", "章籽梦", "福嫂", "窦苞",
@@ -144,6 +151,13 @@ public sealed class SteamWorkshopService
     {
         public int RequestId { get; init; }
         public WorkshopQueryOptions Options { get; init; } = new();
+        public uint NativePage { get; init; } = 1u;
+        public int SliceOffset { get; init; }
+        public int DesiredCount { get; init; } = UnifiedPageSize;
+        public List<NativeSteamUgcItemRecord>? AccumulatedRecords { get; set; }
+        public uint TotalMatchingFromFirstPage { get; set; }
+        public bool IsSecondBoundaryPage { get; set; }
+        public bool DeliveredStaleSwr { get; init; }
         public ulong QueryHandle { get; set; } = SteamNativeApi.InvalidQueryHandle;
         public ulong ApiCallHandle { get; set; } = SteamNativeApi.InvalidApiCall;
         public Action<WorkshopBrowseResult>? OnCompleted { get; init; }
@@ -166,14 +180,83 @@ public sealed class SteamWorkshopService
         public DateTimeOffset CachedAtUtc { get; init; }
     }
 
+    private sealed class DomainCircuitBreaker
+    {
+        private readonly object _lock = new();
+        private readonly int _failureThreshold;
+        private readonly TimeSpan _cooldown;
+        private int _consecutiveFailures;
+        private DateTimeOffset _openUntilUtc = DateTimeOffset.MinValue;
+
+        public DomainCircuitBreaker(int failureThreshold, TimeSpan cooldown)
+        {
+            _failureThreshold = Math.Max(1, failureThreshold);
+            _cooldown = cooldown;
+        }
+
+        public bool IsOpen(DateTimeOffset utcNow)
+        {
+            lock (_lock)
+            {
+                if (_openUntilUtc == DateTimeOffset.MinValue)
+                {
+                    return false;
+                }
+                if (utcNow >= _openUntilUtc)
+                {
+                    // Cooldown expired: allow half-open probe
+                    _openUntilUtc = DateTimeOffset.MinValue;
+                    _consecutiveFailures = 0;
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        public void RecordSuccess()
+        {
+            lock (_lock)
+            {
+                _consecutiveFailures = 0;
+                _openUntilUtc = DateTimeOffset.MinValue;
+            }
+        }
+
+        public void RecordFailure(DateTimeOffset utcNow, bool tripImmediately = false)
+        {
+            lock (_lock)
+            {
+                _consecutiveFailures++;
+                if (tripImmediately || _consecutiveFailures >= _failureThreshold)
+                {
+                    _openUntilUtc = utcNow.Add(_cooldown);
+                }
+            }
+        }
+
+        public void Reset()
+        {
+            lock (_lock)
+            {
+                _consecutiveFailures = 0;
+                _openUntilUtc = DateTimeOffset.MinValue;
+            }
+        }
+    }
+
     private readonly Lazy<HttpClient> _lazyHttpClient;
     private HttpClient Http => _lazyHttpClient.Value;
     private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
     private readonly ConcurrentDictionary<string, CachedBrowsePage> _browseCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<ulong, WorkshopItemDetails> _detailsCache = new();
 
-    // Background warmup & next-page prefetch throttling
+    // Independent domain circuit breakers (steamcommunity.com SSR NEVER trips api.steampowered.com or CDN!)
+    private readonly DomainCircuitBreaker _ssrBreaker = new(SsrFailureThreshold, SsrCircuitCooldown);
+    private readonly DomainCircuitBreaker _webApiBreaker = new(WebApiFailureThreshold, WebApiCircuitCooldown);
+
+    // Background warmup, next-page prefetch, and disk SWR serialization lock
     private readonly SemaphoreSlim _prefetchConcurrency = new(2, 2);
+    private readonly SemaphoreSlim _diskBrowseCacheLock = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _prefetchInFlight = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<ulong, DateTimeOffset> _subscribedRefreshAttemptedAt = new();
     private int _warmupStarted;
@@ -186,12 +269,31 @@ public sealed class SteamWorkshopService
     private readonly HashSet<ulong> _activeDownloads = new();
     private readonly HashSet<ulong> _pendingSubscribeIds = new();
 
+    // Throttled batch subscribe queue (150ms spacing inside TickUpdate) & in-session unsubscribe tracking
+    private readonly Queue<ulong> _batchSubscribeQueue = new();
+    private readonly HashSet<ulong> _batchSubscribeQueuedSet = new();
+    private readonly ConcurrentDictionary<ulong, byte> _unsubscribedInSession = new();
+    private float _lastBatchSubscribeAt = -10f;
+
     private Dictionary<string, string>? _loadedRulesKnownMods;
     private List<string>? _loadedRulesNpcNames;
     private bool _rulesProbed;
 
     private int _browseRequestSeq;
+    private int _activeBrowseRequestId;
     private float _lastDownloadPollTime;
+
+    /// <summary>
+    /// Optional clock override for deterministic unit testing of circuit breakers and TTL expiration.
+    /// </summary>
+    public Func<DateTimeOffset>? UtcNowProvider { get; set; }
+
+    /// <summary>
+    /// Optional explicit browse SWR disk cache file path for isolated unit testing.
+    /// </summary>
+    public string? BrowseDiskCachePathOverride { get; set; }
+
+    private DateTimeOffset UtcNow => UtcNowProvider != null ? UtcNowProvider() : DateTimeOffset.UtcNow;
 
     private SteamWorkshopService()
     {
@@ -219,7 +321,43 @@ public sealed class SteamWorkshopService
 
     public bool IsSteamNativeReady => SteamNativeApi.IsSteamAvailable();
 
+    public bool IsSsrCircuitOpen => _ssrBreaker.IsOpen(UtcNow);
+
+    public bool IsWebApiCircuitOpen => _webApiBreaker.IsOpen(UtcNow);
+
+    public int PendingBatchSubscribeCount => _batchSubscribeQueue.Count;
+
     public IReadOnlyCollection<ulong> ActiveDownloadFileIds => _activeDownloads;
+
+    public void RecordSsrOutcome(bool succeeded, bool isTimeout = false)
+    {
+        if (succeeded)
+        {
+            _ssrBreaker.RecordSuccess();
+        }
+        else
+        {
+            _ssrBreaker.RecordFailure(UtcNow, tripImmediately: isTimeout);
+        }
+    }
+
+    public void RecordWebApiOutcome(bool succeeded)
+    {
+        if (succeeded)
+        {
+            _webApiBreaker.RecordSuccess();
+        }
+        else
+        {
+            _webApiBreaker.RecordFailure(UtcNow, tripImmediately: false);
+        }
+    }
+
+    public void ResetCircuitBreakers()
+    {
+        _ssrBreaker.Reset();
+        _webApiBreaker.Reset();
+    }
 
     public void ClearCaches()
     {
@@ -229,7 +367,7 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 1. 0ms Warmup Prefetch & Main-Thread Browse / Details Entry Points
+    // 1. 0ms Warmup Prefetch, Disk SWR, & Native-First Fast Browse API
     // ==================================================================
 
     /// <summary>
@@ -258,59 +396,125 @@ public sealed class SteamWorkshopService
     }
 
     /// <summary>
-    /// Launches an asynchronous Workshop browse/search query (0ms cache / &lt;10ms local Subscribed fast-path
-    /// -> Desktop proxy -> Direct HTTP SSR -> Native ISteamUGC fallback) and delivers <paramref name="onCompleted"/>
-    /// strictly on the Unity main thread inside TickUpdate().
+    /// Launches an asynchronous Workshop browse/search query:
+    ///   - Subscribed: &lt;5ms synchronous local view + non-blocking metadata hydration
+    ///   - RAM hit: 0ms immediate delivery + Top-12 thumb prefetch
+    ///   - RAM miss: off-thread Disk SWR immediate delivery (if present) + Native ISteamUGC fast-path
+    ///     (with 3-tier author / anti-degradation star protection + background SSR enrichment) or HTTP SSR fallback.
+    /// Every delayed callback validates request ticket against _activeBrowseRequestId to prevent stale cross-page clobbering.
     /// </summary>
     public int RequestBrowse(WorkshopQueryOptions? options, Action<WorkshopBrowseResult> onCompleted)
     {
         WorkshopQueryOptions norm = (options ?? new WorkshopQueryOptions()).CloneNormalized();
         int requestId = Interlocked.Increment(ref _browseRequestSeq);
+        Volatile.Write(ref _activeBrowseRequestId, requestId);
 
-        // Fast-path A (<10ms synchronous): Local "Subscribed" filter NEVER blocks on HTTP!
+        // Fast-path A (<5ms synchronous): Local "Subscribed" filter NEVER blocks on HTTP!
         if (norm.Category == WorkshopCategoryFilter.Subscribed)
         {
             WorkshopBrowseResult fastSub = BuildSubscribedBrowseResultFast(norm, out List<ulong> missingIds);
+            TriggerTopThumbPrefetch(fastSub.Items);
             if (missingIds.Count > 0 || norm.ForceRefresh)
             {
                 TriggerBackgroundSubscribedMetadataRefresh(missingIds, norm.ForceRefresh);
             }
-            EnqueueMainThread(() => onCompleted(fastSub));
+            EnqueueMainThread(() =>
+            {
+                if (!IsCurrentBrowseTicket(requestId)) return;
+                onCompleted(fastSub);
+            });
             return requestId;
         }
 
         // Fast-path B (0ms memory hit): Immediate _browseCache check before spawning any Task.Run!
         if (!norm.ForceRefresh && TryGetFreshCachedPage(norm, out WorkshopBrowseResult? instantCached) && instantCached != null)
         {
+            TriggerTopThumbPrefetch(instantCached.Items);
             if (string.IsNullOrWhiteSpace(norm.SearchQuery) && instantCached.HasNextPage)
             {
                 TriggerSilentPagePrefetch(norm.Category, norm.Sort, instantCached.Page + 1, norm.TrendDays);
             }
             EnqueueMainThread(() =>
             {
+                if (!IsCurrentBrowseTicket(requestId)) return;
                 EnrichItemsWithLocalState(instantCached.Items);
                 onCompleted(instantCached);
             });
             return requestId;
         }
 
+        // Fast-path C (Disk SWR + Native-First Fast-Path / HTTP SSR revalidation)
+        bool nativeAvailable = SteamNativeApi.IsSteamAvailable();
         Task.Run(async () =>
         {
-            WorkshopBrowseResult? httpResult = await FetchBrowseOverHttpAsync(norm, allowNextPagePrefetch: true).ConfigureAwait(false);
-            if (httpResult != null)
+            bool deliveredStaleDisk = false;
+
+            // 1. Check persistent Disk SWR cache off-thread (never blocks main thread!)
+            if (!norm.ForceRefresh)
+            {
+                WorkshopBrowseResult? diskCached = await TryLoadBrowseDiskCacheAsync(norm).ConfigureAwait(false);
+                if (diskCached is { Ok: true } && diskCached.Items.Count > 0 && IsCurrentBrowseTicket(requestId))
+                {
+                    deliveredStaleDisk = true;
+                    MergeCachedMetadataOntoItems(diskCached.Items);
+                    TriggerTopThumbPrefetch(diskCached.Items);
+                    EnqueueMainThread(() =>
+                    {
+                        if (!IsCurrentBrowseTicket(requestId)) return;
+                        EnrichItemsWithLocalState(diskCached.Items);
+                        onCompleted(diskCached);
+                    });
+                }
+            }
+
+            if (!IsCurrentBrowseTicket(requestId))
+            {
+                return;
+            }
+
+            // 2. If Steam Native ISteamUGC is available, prioritize it for sub-second speed (zero 6s SSR wait!)
+            if (nativeAvailable)
             {
                 EnqueueMainThread(() =>
                 {
+                    if (!IsCurrentBrowseTicket(requestId)) return;
+                    StartNativeBrowseOnMainThread(requestId, norm, onCompleted, tcs: null, deliveredStaleSwr: deliveredStaleDisk);
+                });
+                return;
+            }
+
+            // 3. Offline / Non-Steam host: use Desktop proxy (1.5s) -> Direct SSR (skipped if SSR circuit open)
+            WorkshopBrowseResult? httpResult = await FetchBrowseOverHttpAsync(norm, allowNextPagePrefetch: true).ConfigureAwait(false);
+            if (!IsCurrentBrowseTicket(requestId))
+            {
+                return;
+            }
+
+            if (httpResult != null)
+            {
+                TriggerTopThumbPrefetch(httpResult.Items);
+                EnqueueMainThread(() =>
+                {
+                    if (!IsCurrentBrowseTicket(requestId)) return;
                     EnrichItemsWithLocalState(httpResult.Items);
                     onCompleted(httpResult);
                 });
                 return;
             }
 
-            // HTTP channels timed out or were blocked: seamlessly fall back to native ISteamUGC on main thread
+            // If we already rendered stale disk SWR, keep it visible instead of replacing with an error screen
+            if (deliveredStaleDisk)
+            {
+                return;
+            }
+
             EnqueueMainThread(() =>
             {
-                StartNativeBrowseFallbackOnMainThread(requestId, norm, onCompleted, tcs: null);
+                if (!IsCurrentBrowseTicket(requestId)) return;
+                string errMsg = IsSsrCircuitOpen
+                    ? "Steam 社区页面暂时不可达（冷却保护中），请确认 Steam 客户端在线后重试"
+                    : "无法连接 Steam 创意工坊，且当前未处于有效 Steam 游戏会话中";
+                onCompleted(WorkshopBrowseResult.Failure(norm, errMsg));
             });
         });
 
@@ -318,7 +522,7 @@ public sealed class SteamWorkshopService
     }
 
     /// <summary>
-    /// Task-based async browse API (returns in 0ms on cache hit and &lt;10ms on Subscribed view).
+    /// Task-based async browse API (returns in 0ms on cache hit and &lt;5ms on Subscribed view).
     /// </summary>
     public async Task<WorkshopBrowseResult> BrowseAsync(WorkshopQueryOptions? options, CancellationToken ct = default)
     {
@@ -327,6 +531,7 @@ public sealed class SteamWorkshopService
         if (norm.Category == WorkshopCategoryFilter.Subscribed)
         {
             WorkshopBrowseResult fastSub = BuildSubscribedBrowseResultFast(norm, out List<ulong> missingIds);
+            TriggerTopThumbPrefetch(fastSub.Items);
             if (missingIds.Count > 0 || norm.ForceRefresh)
             {
                 TriggerBackgroundSubscribedMetadataRefresh(missingIds, norm.ForceRefresh);
@@ -336,6 +541,7 @@ public sealed class SteamWorkshopService
 
         if (!norm.ForceRefresh && TryGetFreshCachedPage(norm, out WorkshopBrowseResult? cachedHit) && cachedHit != null)
         {
+            TriggerTopThumbPrefetch(cachedHit.Items);
             if (string.IsNullOrWhiteSpace(norm.SearchQuery) && cachedHit.HasNextPage)
             {
                 TriggerSilentPagePrefetch(norm.Category, norm.Sort, cachedHit.Page + 1, norm.TrendDays);
@@ -343,27 +549,46 @@ public sealed class SteamWorkshopService
             return cachedHit;
         }
 
+        if (SteamNativeApi.IsSteamAvailable())
+        {
+            var tcs = new TaskCompletionSource<WorkshopBrowseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int reqId = Interlocked.Increment(ref _browseRequestSeq);
+            Volatile.Write(ref _activeBrowseRequestId, reqId);
+            EnqueueMainThread(() =>
+            {
+                StartNativeBrowseOnMainThread(reqId, norm, onCompleted: null, tcs: tcs, deliveredStaleSwr: false);
+            });
+            using CancellationTokenRegistration reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            return await tcs.Task.ConfigureAwait(false);
+        }
+
         WorkshopBrowseResult? httpResult = await FetchBrowseOverHttpAsync(norm, allowNextPagePrefetch: true, ct).ConfigureAwait(false);
         if (httpResult != null)
         {
+            TriggerTopThumbPrefetch(httpResult.Items);
             return httpResult;
         }
 
-        var tcs = new TaskCompletionSource<WorkshopBrowseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int reqId = Interlocked.Increment(ref _browseRequestSeq);
-        EnqueueMainThread(() =>
+        if (!norm.ForceRefresh)
         {
-            StartNativeBrowseFallbackOnMainThread(reqId, norm, onCompleted: null, tcs: tcs);
-        });
+            WorkshopBrowseResult? diskStale = await TryLoadBrowseDiskCacheAsync(norm).ConfigureAwait(false);
+            if (diskStale is { Ok: true })
+            {
+                return diskStale;
+            }
+        }
 
-        using CancellationTokenRegistration reg = ct.Register(() => tcs.TrySetCanceled(ct));
-        return await tcs.Task.ConfigureAwait(false);
+        return WorkshopBrowseResult.Failure(norm, "暂时无法连接 Steam 创意工坊，请检查网络或 Steam 状态");
+    }
+
+    public bool IsCurrentBrowseTicket(int requestId)
+    {
+        return requestId > 0 && requestId == Volatile.Read(ref _activeBrowseRequestId);
     }
 
     /// <summary>
     /// Lazily fetches full BBCode-cleaned description &amp; fresh statistics for a Workshop item,
     /// invoking <paramref name="onCompleted"/> strictly on the Unity main thread inside TickUpdate().
-    /// Automatically updates <paramref name="targetEntry"/> in place if provided.
     /// </summary>
     public void RequestItemDetails(
         ulong publishedFileId,
@@ -401,7 +626,7 @@ public sealed class SteamWorkshopService
                 return;
             }
 
-            // Fallback to native ISteamUGC details request on main thread
+            // Fallback to native ISteamUGC details request on main thread (with SetReturnLongDescription(true))
             EnqueueMainThread(() =>
             {
                 StartNativeDetailsFallbackOnMainThread(
@@ -425,7 +650,272 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 2. 1-Click Subscribe / Download / Live Progress / Unsubscribe / Overlay
+    // 2. Item 3 Share-Code Batch Preflight & Throttled Batch Subscribe APIs
+    // ==================================================================
+
+    /// <summary>
+    /// Batch preflights Workshop IDs in chunks of 50 via POST ISteamRemoteStorage/GetPublishedFileDetails/v1/
+    /// (independent of steamcommunity.com SSR circuit breaker). Returns structured availability, result code,
+    /// sanitized title, preview URL, and time_updated for every queried ID. Never throws on network errors.
+    /// </summary>
+    public async Task<Dictionary<ulong, WorkshopPreflightRemoteInfo>> FetchRemotePreflightBatchAsync(
+        IReadOnlyList<ulong>? workshopIds,
+        CancellationToken ct = default)
+    {
+        var result = new Dictionary<ulong, WorkshopPreflightRemoteInfo>();
+        if (workshopIds == null || workshopIds.Count == 0)
+        {
+            return result;
+        }
+
+        var uniqueIds = new List<ulong>();
+        var seen = new HashSet<ulong>();
+        foreach (ulong id in workshopIds)
+        {
+            if (id > 0UL && seen.Add(id))
+            {
+                uniqueIds.Add(id);
+            }
+        }
+
+        if (uniqueIds.Count == 0 || IsWebApiCircuitOpen)
+        {
+            return result;
+        }
+
+        var chunks = new List<ulong[]>();
+        for (int offset = 0; offset < uniqueIds.Count; offset += PreflightChunkSize)
+        {
+            int count = Math.Min(PreflightChunkSize, uniqueIds.Count - offset);
+            var chunk = new ulong[count];
+            for (int j = 0; j < count; j++)
+            {
+                chunk[j] = uniqueIds[offset + j];
+            }
+            chunks.Add(chunk);
+        }
+
+        using var chunkThrottle = new SemaphoreSlim(3, 3);
+        var chunkTasks = new List<Task<Dictionary<ulong, WorkshopPreflightRemoteInfo>?>>(chunks.Count);
+
+        foreach (ulong[] chunk in chunks)
+        {
+            chunkTasks.Add(Task.Run(async () =>
+            {
+                await chunkThrottle.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    return await FetchSinglePreflightChunkAsync(chunk, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    return null;
+                }
+                finally
+                {
+                    chunkThrottle.Release();
+                }
+            }, ct));
+        }
+
+        Dictionary<ulong, WorkshopPreflightRemoteInfo>?[] chunkResults;
+        try
+        {
+            chunkResults = await Task.WhenAll(chunkTasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            return result;
+        }
+
+        var cacheUpserts = new List<WorkshopCachedMetaEntry>();
+        foreach (Dictionary<ulong, WorkshopPreflightRemoteInfo>? map in chunkResults)
+        {
+            if (map == null) continue;
+            foreach (var kv in map)
+            {
+                result[kv.Key] = kv.Value;
+                if (kv.Value.Available && !string.IsNullOrWhiteSpace(kv.Value.Title))
+                {
+                    cacheUpserts.Add(new WorkshopCachedMetaEntry
+                    {
+                        PublishedFileId = kv.Key.ToString(CultureInfo.InvariantCulture),
+                        Title = kv.Value.Title,
+                        PreviewUrl = kv.Value.PreviewUrl,
+                        TimeUpdated = kv.Value.TimeUpdated,
+                        StarRating = -1,
+                    });
+                }
+            }
+        }
+
+        if (cacheUpserts.Count > 0)
+        {
+            try
+            {
+                var (gameDir, managerDataDir) = GetMetaCacheDirsSafe();
+                if (!string.IsNullOrWhiteSpace(gameDir) || !string.IsNullOrWhiteSpace(managerDataDir))
+                {
+                    WorkshopMetaCacheStore.UpsertBatch(gameDir, managerDataDir, cacheUpserts);
+                }
+            }
+            catch
+            {
+                // Non-fatal cache sync
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<Dictionary<ulong, WorkshopPreflightRemoteInfo>?> FetchSinglePreflightChunkAsync(
+        ulong[] chunkIds,
+        CancellationToken outerCt)
+    {
+        try
+        {
+            var formPairs = new List<KeyValuePair<string, string>>(chunkIds.Length + 1)
+            {
+                new("itemcount", chunkIds.Length.ToString(CultureInfo.InvariantCulture)),
+            };
+            for (int i = 0; i < chunkIds.Length; i++)
+            {
+                formPairs.Add(new($"publishedfileids[{i}]", chunkIds[i].ToString(CultureInfo.InvariantCulture)));
+            }
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+            cts.CancelAfter(6000);
+
+            using var content = new FormUrlEncodedContent(formPairs);
+            using HttpResponseMessage resp = await Http
+                .PostAsync(SteamPublishedFileDetailsUrl, content, cts.Token)
+                .ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                RecordWebApiOutcome(false);
+                return null;
+            }
+
+            string json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            Dictionary<ulong, WorkshopPreflightRemoteInfo>? parsed = ParsePreflightDetailsResponseJson(json);
+            RecordWebApiOutcome(parsed != null);
+            return parsed;
+        }
+        catch
+        {
+            if (!outerCt.IsCancellationRequested)
+            {
+                RecordWebApiOutcome(false);
+            }
+            return null;
+        }
+    }
+
+    public static Dictionary<ulong, WorkshopPreflightRemoteInfo>? ParsePreflightDetailsResponseJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(json) is not JsonObject root ||
+                root["response"]?["publishedfiledetails"] is not JsonArray arr)
+            {
+                return null;
+            }
+
+            var map = new Dictionary<ulong, WorkshopPreflightRemoteInfo>(arr.Count);
+            foreach (JsonNode? node in arr)
+            {
+                if (node is not JsonObject obj) continue;
+                string idStr = ReadJsonString(obj["publishedfileid"]) ?? "";
+                if (!ulong.TryParse(idStr, out ulong fid) || fid == 0UL) continue;
+
+                int resCode = (int)ReadJsonInt64(obj["result"], 0L);
+                long banned = ReadJsonInt64(obj["banned"], 0L);
+                long visibility = ReadJsonInt64(obj["visibility"], 0L);
+                string title = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(ReadJsonString(obj["title"]) ?? "");
+                long updated = ReadJsonInt64(obj["time_updated"], 0L);
+                string preview = ReadJsonString(obj["preview_url"]) ?? "";
+
+                // Steam result==1, not banned, not private (visibility==2), and has title -> available
+                bool available = resCode == 1 && banned == 0 && visibility != 2 && !string.IsNullOrWhiteSpace(title);
+
+                map[fid] = new WorkshopPreflightRemoteInfo
+                {
+                    PublishedFileId = fid,
+                    Available = available,
+                    ResultCode = resCode,
+                    Title = title,
+                    TimeUpdated = updated,
+                    PreviewUrl = preview,
+                };
+            }
+
+            return map;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Enqueues multiple Workshop IDs for rate-limited batch subscription (1 item every 150ms inside TickUpdate)
+    /// to prevent Steam IPC flood drops. Automatically deduplicates and skips invalid / already-subscribed IDs.
+    /// Returns the number of newly enqueued items.
+    /// </summary>
+    public int EnqueueBatchSubscribe(IReadOnlyList<ulong>? workshopIds)
+    {
+        if (workshopIds == null || workshopIds.Count == 0)
+        {
+            return 0;
+        }
+
+        int added = 0;
+        foreach (ulong fileId in workshopIds)
+        {
+            if (fileId == 0UL || _batchSubscribeQueuedSet.Contains(fileId))
+            {
+                continue;
+            }
+
+            WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
+            if (!IsUnsubscribedInSession(fileId) && (live.IsSubscribed || live.IsDownloading))
+            {
+                continue;
+            }
+
+            _batchSubscribeQueuedSet.Add(fileId);
+            _batchSubscribeQueue.Enqueue(fileId);
+            added++;
+        }
+
+        return added;
+    }
+
+    public bool IsUnsubscribedInSession(ulong fileId) =>
+        fileId != 0UL && _unsubscribedInSession.ContainsKey(fileId);
+
+    public bool IsItemEffectivelySubscribed(ulong fileId)
+    {
+        if (fileId == 0UL || _unsubscribedInSession.ContainsKey(fileId))
+        {
+            return false;
+        }
+
+        if (SteamNativeApi.IsSteamAvailable())
+        {
+            return GetLiveItemStatus(fileId).IsSubscribed;
+        }
+
+        return true;
+    }
+
+    // ==================================================================
+    // 3. 1-Click Subscribe / Download / Live Progress / Unsubscribe / Overlay
     // ==================================================================
 
     public bool SubscribeItem(ulong fileId) => SubscribeItem(fileId, out _);
@@ -447,6 +937,7 @@ public sealed class SteamWorkshopService
 
         bool subOk = SteamNativeApi.TrySubscribeItem(fileId, out ulong apiCall);
         SteamNativeApi.TryDownloadItem(fileId, highPriority: true);
+        _unsubscribedInSession.TryRemove(fileId, out _);
 
         _activeDownloads.Add(fileId);
         if (subOk && apiCall != SteamNativeApi.InvalidApiCall)
@@ -486,10 +977,18 @@ public sealed class SteamWorkshopService
         return started;
     }
 
+    public const ulong SelfManagerWorkshopId = 3863786193UL;
+
     public bool UnsubscribeItem(ulong fileId) => UnsubscribeItem(fileId, out _);
 
     public bool UnsubscribeItem(ulong fileId, out string message)
     {
+        if (fileId == SelfManagerWorkshopId)
+        {
+            message = "不可在此取消订阅凡尘模组盒子本体";
+            return false;
+        }
+
         if (fileId == 0UL)
         {
             message = "无效的创意工坊编号";
@@ -515,10 +1014,8 @@ public sealed class SteamWorkshopService
             }
         }
 
-        // Notify native Game.Mod.ModRegistry immediately via SafeReflection
         ForgetUnsubscribedItemInGame(fileId);
 
-        // If this Workshop item is also deployed as a BepInEx plugin locally (including bepinex_payload), queue disable for next restart
         string idStr = fileId.ToString(CultureInfo.InvariantCulture);
         CatalogModEntry? localMod = FindMatchingLocalCatalogMod(idStr);
         if (localMod != null && InGameStateStore.Instance.GetEffectiveModEnabled(localMod))
@@ -532,6 +1029,8 @@ public sealed class SteamWorkshopService
             message = "已标记停用并打开 Steam 工坊页面确认取消订阅";
             return false;
         }
+
+        _unsubscribedInSession[fileId] = 1;
 
         bool isLocalCodeMod = localMod != null &&
             (localMod.IsCodeMod || localMod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase));
@@ -672,13 +1171,13 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 3. TickUpdate() Main-Thread Zero-Delegate Polling Engine
+    // 4. TickUpdate() Main-Thread Zero-Delegate Polling & Throttled Batch Engine
     // ==================================================================
 
     /// <summary>
     /// Must be called every frame inside ModManagerModalHost.Update() on the Unity main thread.
-    /// Drains background HTTP continuations, polls SteamAPICall_t handles (1313, 1315, 3401)
-    /// without IL2CPP generic delegates, and detects download completion to rescan ModRegistry.
+    /// Drains background continuations, paces batch subscriptions (150ms interval), polls SteamAPICall_t
+    /// handles (1313, 1315, 3401), and detects download completion to rescan ModRegistry.
     /// </summary>
     public void TickUpdate()
     {
@@ -699,7 +1198,21 @@ public sealed class SteamWorkshopService
 
         float now = GetSafeUnscaledTime();
 
-        // 2) Poll Subscribe (1313) & Unsubscribe (1315) SteamAPICall_t handles
+        // 2) Pace throttled batch subscriptions (1 every 150ms to avoid Steam IPC drops)
+        if (_batchSubscribeQueue.Count > 0 && (now - _lastBatchSubscribeAt) >= BatchSubscribeIntervalSeconds)
+        {
+            _lastBatchSubscribeAt = now;
+            ulong nextId = _batchSubscribeQueue.Dequeue();
+            _batchSubscribeQueuedSet.Remove(nextId);
+
+            WorkshopLiveItemStatus st = GetLiveItemStatus(nextId);
+            if (IsUnsubscribedInSession(nextId) || (!st.IsSubscribed && !st.IsDownloading))
+            {
+                SubscribeItem(nextId, out _);
+            }
+        }
+
+        // 3) Poll Subscribe (1313) & Unsubscribe (1315) SteamAPICall_t handles
         if (_pendingSubCalls.Count > 0)
         {
             for (int i = _pendingSubCalls.Count - 1; i >= 0; i--)
@@ -763,19 +1276,17 @@ public sealed class SteamWorkshopService
             }
         }
 
-        // 3) Poll Native Browse Queries (3401)
+        // 4) Poll Native Browse Queries (3401) with unified 30-item window alignment
         if (_pendingNativeBrowseQueries.Count > 0)
         {
             for (int i = _pendingNativeBrowseQueries.Count - 1; i >= 0; i--)
             {
                 PendingNativeBrowseQuery q = _pendingNativeBrowseQueries[i];
-                if (now - q.StartedAtRealtime > 18f)
+                if (now - q.StartedAtRealtime > 15f)
                 {
                     _pendingNativeBrowseQueries.RemoveAt(i);
                     SteamNativeApi.TryReleaseQueryHandle(q.QueryHandle);
-                    DeliverNativeBrowseResult(
-                        q,
-                        WorkshopBrowseResult.Failure(q.Options, "创意工坊查询超时，请检查 Steam 网络连接后重试"));
+                    HandleNativeBrowseFailure(q, "Steam 原生创意工坊查询超时");
                     continue;
                 }
 
@@ -788,9 +1299,7 @@ public sealed class SteamWorkshopService
                 {
                     _pendingNativeBrowseQueries.RemoveAt(i);
                     SteamNativeApi.TryReleaseQueryHandle(q.QueryHandle);
-                    DeliverNativeBrowseResult(
-                        q,
-                        WorkshopBrowseResult.Failure(q.Options, "无法读取 Steam 原生创意工坊响应"));
+                    HandleNativeBrowseFailure(q, "无法读取 Steam 原生创意工坊响应");
                     continue;
                 }
 
@@ -805,31 +1314,18 @@ public sealed class SteamWorkshopService
                 if (completion.Result != SteamNativeApi.EResultOK)
                 {
                     SteamNativeApi.TryReleaseQueryHandle(handleToRead);
-                    DeliverNativeBrowseResult(
-                        q,
-                        WorkshopBrowseResult.Failure(q.Options, $"Steam 创意工坊返回错误码 ({completion.Result})"));
+                    HandleNativeBrowseFailure(q, $"Steam 创意工坊返回错误码 ({completion.Result})");
                     continue;
                 }
 
                 List<NativeSteamUgcItemRecord> records =
                     SteamNativeApi.ExtractQueryRecordsAndRelease(handleToRead, completion.NumResultsReturned);
 
-                WorkshopBrowseResult built = BuildBrowseResultFromNativeRecords(
-                    records,
-                    completion.TotalMatchingResults,
-                    q.Options);
-
-                _browseCache[q.Options.BuildCacheKey()] = new CachedBrowsePage
-                {
-                    Result = built,
-                    CachedAtUtc = DateTimeOffset.UtcNow,
-                };
-
-                DeliverNativeBrowseResult(q, built);
+                CompleteNativeBrowseQueryStep(q, records, completion.TotalMatchingResults);
             }
         }
 
-        // 4) Poll Native Details Queries (3401)
+        // 5) Poll Native Details Queries (3401)
         if (_pendingNativeDetailsQueries.Count > 0)
         {
             for (int i = _pendingNativeDetailsQueries.Count - 1; i >= 0; i--)
@@ -893,7 +1389,7 @@ public sealed class SteamWorkshopService
             }
         }
 
-        // 5) Poll Active Download Progress & Transition to Installed (every 0.15s)
+        // 6) Poll Active Download Progress & Transition to Installed (every 0.15s)
         if (_activeDownloads.Count > 0 && (now - _lastDownloadPollTime) >= DownloadPollIntervalSeconds)
         {
             _lastDownloadPollTime = now;
@@ -926,10 +1422,8 @@ public sealed class SteamWorkshopService
                         ? finalStatus.InstallFolder
                         : TryResolveLocalWorkshopFolder(completedId.ToString(CultureInfo.InvariantCulture));
 
-                    // Rescan native WorldApart ModRegistry so character appearance packs appear immediately!
                     RescanNativeModRegistryInGame();
 
-                    // Refresh InGameStateStore catalog so newly downloaded Workshop mods (including bepinex_payload) register immediately!
                     try
                     {
                         InGameStateStore.Instance.ReloadAll();
@@ -953,7 +1447,7 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 4. Trap A & B: #valve-ssr-data Parser, BBCode Cleaner, & 4-Tier Classifier
+    // 5. #valve-ssr-data Parser, BBCode Cleaner, & 4-Tier Classifier
     // ==================================================================
 
     public static WorkshopBrowseResult ParseValveSsrHtml(string html, WorkshopQueryOptions? options = null)
@@ -1040,8 +1534,8 @@ public sealed class SteamWorkshopService
             }
 
             int currentPage = (int)Math.Max(1L, ReadJsonInt64(browseDataObj["current_page"], opts.Page));
-            int totalPages = (int)Math.Max(1L, ReadJsonInt64(browseDataObj["total_pages"], 1L));
             int totalCount = (int)Math.Max(0L, ReadJsonInt64(browseDataObj["total_count"], 0L));
+            int totalPages = (int)Math.Max(1L, ReadJsonInt64(browseDataObj["total_pages"], 1L));
 
             var items = new List<WorkshopItemEntry>();
             if (browseDataObj["results"] is JsonArray resultsArr)
@@ -1067,6 +1561,11 @@ public sealed class SteamWorkshopService
                     .OrderByDescending(i => i.Subscriptions)
                     .ThenByDescending(i => i.LifetimeSubscriptions)
                     .ToList();
+            }
+
+            if (items.Count > UnifiedPageSize)
+            {
+                items = items.Take(UnifiedPageSize).ToList();
             }
 
             return new WorkshopBrowseResult
@@ -1098,17 +1597,14 @@ public sealed class SteamWorkshopService
         string text = WebUtility.HtmlDecode(rawText) ?? "";
         text = text.Replace("\r\n", "\n").Replace('\r', '\n');
 
-        // Remove embedded YouTube previews and inline raw BBCode image URLs
         text = BbcodeStripBlockRegex.Replace(text, "");
 
-        // Format [h1]..[h3] into clean Chinese bracketed headings
         text = BbcodeHeadingRegex.Replace(text, m =>
         {
             string inner = (m.Groups[2].Value ?? "").Trim();
             return string.IsNullOrEmpty(inner) ? "\n" : $"\n【{inner}】\n";
         });
 
-        // Format [url=...]label[/url]
         text = BbcodeUrlWithLabelRegex.Replace(text, m =>
         {
             string url = (m.Groups[1].Value ?? "").Trim();
@@ -1120,37 +1616,20 @@ public sealed class SteamWorkshopService
             return $"{label} ({url})";
         });
 
-        // Convert [*] list markers to clean middle-dot bullets and [hr] dividers
         text = Regex.Replace(text, @"\[\*\]\s*", "\n\u00B7 ", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\[hr\]\s*(?:\[/hr\])?", "\n------------------------\n", RegexOptions.IgnoreCase);
 
-        // Strip remaining formatting tags (preserves non-BBCode config sections like [SpeechInput])
         text = BbcodeGenericTagRegex.Replace(text, "");
-
-        // Deep Unicode font sanitization (surrogate emojis, enclosed numbers, PUA, dingbats/arrows)
         text = WorkshopFormatting.SanitizeExternalUgcText(text);
-
-        // Normalize excessive blank lines
         text = MultiBlankLinesRegex.Replace(text, "\n\n");
         return text.Trim();
     }
 
-    /// <summary>
-    /// Delegates to <see cref="WorkshopFormatting.SanitizeExternalUgcText"/> so all existing UI call sites
-    /// automatically get emoji surrogate, enclosed number, variation selector, PUA, and symbol sanitization.
-    /// </summary>
     public static string SanitizeForInGameFont(string? input)
     {
         return WorkshopFormatting.SanitizeExternalUgcText(input);
     }
 
-    /// <summary>
-    /// Unified 4-tier deterministic classifier matching docs/STEAM_WORKSHOP_SPEC.md Section 5:
-    /// Tier 1: Local installed catalog / disk override
-    /// Tier 2: rules.json known_mods exact workshop_ids hit
-    /// Tier 3: Official Steam Workshop tags (avatar / dual / flying) without strong code-mod title terms
-    /// Tier 4: Title &amp; short description heuristic keywords + 37 NPC true names
-    /// </summary>
     public static string ClassifyWorkshopItem(
         string? publishedFileId,
         string? title,
@@ -1260,15 +1739,328 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 5. Prefetch, Cache, & Dual-Active HTTP / Fast-Subscribed Pipeline
+    // 6. Disk SWR Cache, Prefetch, Native-First, & HTTP Pipeline
     // ==================================================================
+
+    public string? ResolveBrowseDiskCachePath()
+    {
+        if (!string.IsNullOrWhiteSpace(BrowseDiskCachePathOverride))
+        {
+            return BrowseDiskCachePathOverride!.Trim();
+        }
+
+        try
+        {
+            string? dataDir = InGameStateStore.Instance.StandalonePaths?.EffectiveManagerDataDir;
+            if (string.IsNullOrWhiteSpace(dataDir))
+            {
+                dataDir = InGameStateStore.Instance.Bridge?.ManagerDataDir;
+            }
+            if (string.IsNullOrWhiteSpace(dataDir) &&
+                !string.IsNullOrWhiteSpace(InGameStateStore.Instance.Bridge?.GameDir))
+            {
+                dataDir = Path.Combine(
+                    InGameStateStore.Instance.Bridge!.GameDir,
+                    "BepInEx",
+                    "cache",
+                    "FanChenModManager");
+            }
+            if (!string.IsNullOrWhiteSpace(dataDir))
+            {
+                return Path.Combine(dataDir!, "workshop_browse_cache.json");
+            }
+        }
+        catch
+        {
+            // Headless test fallback
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads a cached browse page from workshop_browse_cache.json off-thread (never call on main thread).
+    /// </summary>
+    public async Task<WorkshopBrowseResult?> TryLoadBrowseDiskCacheAsync(WorkshopQueryOptions options)
+    {
+        string? cacheFile = ResolveBrowseDiskCachePath();
+        if (string.IsNullOrWhiteSpace(cacheFile) || !File.Exists(cacheFile))
+        {
+            return null;
+        }
+
+        string key = options.BuildCacheKey();
+        await _diskBrowseCacheLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!File.Exists(cacheFile))
+            {
+                return null;
+            }
+
+            string raw = await File.ReadAllTextAsync(cacheFile!, Encoding.UTF8).ConfigureAwait(false);
+            if (JsonNode.Parse(raw) is not JsonObject root ||
+                root["pages"] is not JsonObject pagesObj ||
+                pagesObj[key] is not JsonObject pageObj)
+            {
+                return null;
+            }
+
+            long savedAtUnix = ReadJsonInt64(pageObj["saved_at_unix"], 0L);
+            if (savedAtUnix > 0L)
+            {
+                double ageHours = (UtcNow.ToUnixTimeSeconds() - savedAtUnix) / 3600.0;
+                if (ageHours > DiskSwrMaxAgeHours)
+                {
+                    return null;
+                }
+            }
+
+            int pageSize = (int)ReadJsonInt64(pageObj["page_size"], UnifiedPageSize);
+            if (pageSize != UnifiedPageSize)
+            {
+                return null;
+            }
+
+            var items = new List<WorkshopItemEntry>();
+            if (pageObj["items"] is JsonArray itemsArr)
+            {
+                foreach (JsonNode? n in itemsArr)
+                {
+                    if (n is not JsonObject itObj) continue;
+                    string idStr = ReadJsonString(itObj["id"]) ?? "";
+                    if (!ulong.TryParse(idStr, out ulong fid) || fid == 0UL) continue;
+
+                    items.Add(new WorkshopItemEntry
+                    {
+                        PublishedFileId = fid,
+                        PublishedFileIdString = idStr,
+                        Title = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(ReadJsonString(itObj["title"]) ?? idStr),
+                        Author = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(ReadJsonString(itObj["author"]) ?? "Steam 创作者"),
+                        CreatorSteamId = ReadJsonString(itObj["creator"]) ?? "",
+                        CategoryLabel = ReadJsonString(itObj["category"]) ?? "功能扩展",
+                        ShortDescription = WorkshopFormatting.SanitizeExternalUgcText(ReadJsonString(itObj["desc"]) ?? ""),
+                        PreviewUrl = ReadJsonString(itObj["preview"]) ?? "",
+                        FileSizeBytes = ReadJsonInt64(itObj["size"], 0L),
+                        TimeCreated = ReadJsonInt64(itObj["created"], 0L),
+                        TimeUpdated = ReadJsonInt64(itObj["updated"], 0L),
+                        Subscriptions = ReadJsonInt64(itObj["subs"], 0L),
+                        LifetimeSubscriptions = ReadJsonInt64(itObj["subs"], 0L),
+                        Favorited = ReadJsonInt64(itObj["favs"], 0L),
+                        Views = ReadJsonInt64(itObj["views"], 0L),
+                        StarRating = (int)ReadJsonInt64(itObj["star"], -1L),
+                        TotalVotes = ReadJsonInt64(itObj["votes"], 0L),
+                        Tags = ParseTagsList(itObj["tags"]),
+                    });
+                }
+            }
+
+            if (items.Count == 0)
+            {
+                return null;
+            }
+
+            int srcInt = (int)ReadJsonInt64(pageObj["source"], (int)WorkshopQuerySource.DirectHttpSsr);
+            WorkshopQuerySource srcEnum = Enum.IsDefined(typeof(WorkshopQuerySource), srcInt)
+                ? (WorkshopQuerySource)srcInt
+                : WorkshopQuerySource.DirectHttpSsr;
+
+            return new WorkshopBrowseResult
+            {
+                Ok = true,
+                Source = srcEnum,
+                Sort = options.Sort,
+                Category = options.Category,
+                SearchQuery = options.SearchQuery,
+                Page = (int)Math.Max(1L, ReadJsonInt64(pageObj["page"], options.Page)),
+                TotalPages = (int)Math.Max(1L, ReadJsonInt64(pageObj["total_pages"], 1L)),
+                TotalCount = (int)Math.Max(items.Count, ReadJsonInt64(pageObj["total_count"], items.Count)),
+                Items = items,
+            };
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            _diskBrowseCacheLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Atomically persists a browse page into workshop_browse_cache.json off-thread (max 40 cached keys).
+    /// </summary>
+    public async Task SaveBrowseDiskCacheAsync(WorkshopQueryOptions options, WorkshopBrowseResult result)
+    {
+        if (!result.Ok || result.Items.Count == 0 || options.Category == WorkshopCategoryFilter.Subscribed)
+        {
+            return;
+        }
+
+        string? cacheFile = ResolveBrowseDiskCachePath();
+        if (string.IsNullOrWhiteSpace(cacheFile))
+        {
+            return;
+        }
+
+        string key = options.BuildCacheKey();
+        long nowUnix = UtcNow.ToUnixTimeSeconds();
+
+        await _diskBrowseCacheLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            JsonObject root;
+            if (File.Exists(cacheFile))
+            {
+                try
+                {
+                    string existingRaw = await File.ReadAllTextAsync(cacheFile!, Encoding.UTF8).ConfigureAwait(false);
+                    root = JsonNode.Parse(existingRaw) as JsonObject ?? new JsonObject();
+                }
+                catch
+                {
+                    root = new JsonObject();
+                }
+            }
+            else
+            {
+                root = new JsonObject();
+            }
+
+            root["schema_version"] = 2;
+            if (root["pages"] is not JsonObject pagesObj)
+            {
+                pagesObj = new JsonObject();
+                root["pages"] = pagesObj;
+            }
+
+            var itemsArr = new JsonArray();
+            foreach (WorkshopItemEntry it in result.Items.Take(UnifiedPageSize))
+            {
+                var tagsArr = new JsonArray();
+                foreach (string t in it.Tags)
+                {
+                    tagsArr.Add(t);
+                }
+
+                itemsArr.Add(new JsonObject
+                {
+                    ["id"] = it.PublishedFileIdString,
+                    ["title"] = it.Title,
+                    ["author"] = it.Author,
+                    ["creator"] = it.CreatorSteamId,
+                    ["category"] = it.CategoryLabel,
+                    ["desc"] = it.ShortDescription,
+                    ["preview"] = it.PreviewUrl,
+                    ["size"] = it.FileSizeBytes,
+                    ["created"] = it.TimeCreated,
+                    ["updated"] = it.TimeUpdated,
+                    ["subs"] = it.Subscriptions,
+                    ["favs"] = it.Favorited,
+                    ["views"] = it.Views,
+                    ["star"] = it.StarRating,
+                    ["votes"] = it.TotalVotes,
+                    ["tags"] = tagsArr,
+                });
+            }
+
+            pagesObj[key] = new JsonObject
+            {
+                ["saved_at_unix"] = nowUnix,
+                ["source"] = (int)result.Source,
+                ["page_size"] = UnifiedPageSize,
+                ["page"] = result.Page,
+                ["total_pages"] = result.TotalPages,
+                ["total_count"] = result.TotalCount,
+                ["items"] = itemsArr,
+            };
+
+            // Prune oldest keys if exceeding MaxDiskBrowseCacheKeys
+            if (pagesObj.Count > MaxDiskBrowseCacheKeys)
+            {
+                var orderedKeys = pagesObj
+                    .Select(kv => (Key: kv.Key, SavedAt: ReadJsonInt64((kv.Value as JsonObject)?["saved_at_unix"], 0L)))
+                    .OrderBy(x => x.SavedAt)
+                    .Take(pagesObj.Count - MaxDiskBrowseCacheKeys)
+                    .Select(x => x.Key)
+                    .ToList();
+                foreach (string oldKey in orderedKeys)
+                {
+                    pagesObj.Remove(oldKey);
+                }
+            }
+
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(cacheFile!));
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir!);
+            }
+
+            string tmpPath = $"{cacheFile}.tmp.{Guid.NewGuid():N}";
+            try
+            {
+                var opts = new JsonSerializerOptions
+                {
+                    WriteIndented = false,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                };
+                await File.WriteAllTextAsync(tmpPath, root.ToJsonString(opts), Utf8NoBom).ConfigureAwait(false);
+                File.Move(tmpPath, cacheFile!, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch
+                {
+                    // Ignore temp cleanup
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal disk cache write failure
+        }
+        finally
+        {
+            _diskBrowseCacheLock.Release();
+        }
+    }
+
+    private void TriggerDiskBrowseCacheSaveBackground(WorkshopQueryOptions options, WorkshopBrowseResult result)
+    {
+        if (!result.Ok || result.Items.Count == 0 || options.Category == WorkshopCategoryFilter.Subscribed)
+        {
+            return;
+        }
+        WorkshopQueryOptions optsCopy = options.CloneNormalized();
+        WorkshopBrowseResult resCopy = CloneBrowseResult(result);
+        Task.Run(() => SaveBrowseDiskCacheAsync(optsCopy, resCopy));
+    }
+
+    private static void TriggerTopThumbPrefetch(IReadOnlyList<WorkshopItemEntry>? items)
+    {
+        if (items == null || items.Count == 0)
+        {
+            return;
+        }
+        WorkshopThumbnailCache.Instance.PrefetchThumbnails(
+            items.Select(x => x.PreviewUrl),
+            maxCount: WorkshopThumbnailCache.DefaultPrefetchCount);
+    }
 
     private bool TryGetFreshCachedPage(WorkshopQueryOptions options, out WorkshopBrowseResult? result)
     {
         result = null;
         string key = options.BuildCacheKey();
         if (_browseCache.TryGetValue(key, out CachedBrowsePage? cached) &&
-            (DateTimeOffset.UtcNow - cached.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
+            (UtcNow - cached.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
         {
             result = CloneBrowseResult(cached.Result);
             return true;
@@ -1299,7 +2091,7 @@ public sealed class SteamWorkshopService
 
         string key = opts.BuildCacheKey();
         if (_browseCache.TryGetValue(key, out CachedBrowsePage? existing) &&
-            (DateTimeOffset.UtcNow - existing.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
+            (UtcNow - existing.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
         {
             return;
         }
@@ -1315,11 +2107,32 @@ public sealed class SteamWorkshopService
             try
             {
                 if (_browseCache.TryGetValue(key, out CachedBrowsePage? doubleCheck) &&
-                    (DateTimeOffset.UtcNow - doubleCheck.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
+                    (UtcNow - doubleCheck.CachedAtUtc).TotalSeconds <= BrowseCacheTtlSeconds)
                 {
                     return;
                 }
-                await FetchBrowseOverHttpAsync(opts, allowNextPagePrefetch: false).ConfigureAwait(false);
+
+                // First warm from disk SWR if present, then refresh via HTTP if SSR circuit is not open
+                WorkshopBrowseResult? diskHit = await TryLoadBrowseDiskCacheAsync(opts).ConfigureAwait(false);
+                if (diskHit is { Ok: true } && diskHit.Items.Count > 0)
+                {
+                    MergeCachedMetadataOntoItems(diskHit.Items);
+                    _browseCache.TryAdd(key, new CachedBrowsePage
+                    {
+                        Result = diskHit,
+                        CachedAtUtc = UtcNow.AddSeconds(-(BrowseCacheTtlSeconds * 0.5)),
+                    });
+                    TriggerTopThumbPrefetch(diskHit.Items);
+                }
+
+                if (!IsSsrCircuitOpen || InGameStateStore.Instance.IsDesktopPanelOnline)
+                {
+                    WorkshopBrowseResult? fresh = await FetchBrowseOverHttpAsync(opts, allowNextPagePrefetch: false).ConfigureAwait(false);
+                    if (fresh is { Ok: true })
+                    {
+                        TriggerTopThumbPrefetch(fresh.Items);
+                    }
+                }
             }
             catch
             {
@@ -1355,8 +2168,9 @@ public sealed class SteamWorkshopService
                 _browseCache[cacheKey] = new CachedBrowsePage
                 {
                     Result = desktopRes,
-                    CachedAtUtc = DateTimeOffset.UtcNow,
+                    CachedAtUtc = UtcNow,
                 };
+                TriggerDiskBrowseCacheSaveBackground(options, desktopRes);
                 if (allowNextPagePrefetch && string.IsNullOrWhiteSpace(options.SearchQuery) && desktopRes.HasNextPage)
                 {
                     TriggerSilentPagePrefetch(options.Category, options.Sort, desktopRes.Page + 1, options.TrendDays);
@@ -1365,7 +2179,12 @@ public sealed class SteamWorkshopService
             }
         }
 
-        // Channel 2: Direct C# HttpClient Steam SSR JSON (6s timeout, system proxy inherited automatically)
+        // Channel 2: Direct C# HttpClient Steam SSR JSON (bypassed immediately during 5-minute SSR circuit cooldown!)
+        if (IsSsrCircuitOpen)
+        {
+            return null;
+        }
+
         WorkshopBrowseResult? directSsr = await TryFetchDirectSteamSsrAsync(options, ct).ConfigureAwait(false);
         if (directSsr is { Ok: true })
         {
@@ -1374,8 +2193,9 @@ public sealed class SteamWorkshopService
             _browseCache[cacheKey] = new CachedBrowsePage
             {
                 Result = directSsr,
-                CachedAtUtc = DateTimeOffset.UtcNow,
+                CachedAtUtc = UtcNow,
             };
+            TriggerDiskBrowseCacheSaveBackground(options, directSsr);
             if (allowNextPagePrefetch && string.IsNullOrWhiteSpace(options.SearchQuery) && directSsr.HasNextPage)
             {
                 TriggerSilentPagePrefetch(options.Category, options.Sort, directSsr.Page + 1, options.TrendDays);
@@ -1383,7 +2203,6 @@ public sealed class SteamWorkshopService
             return CloneBrowseResult(directSsr);
         }
 
-        // Return null so caller seamlessly falls back to Channel 3 (Native SteamNativeApi ISteamUGC)
         return null;
     }
 
@@ -1463,6 +2282,11 @@ public sealed class SteamWorkshopService
                 }
             }
 
+            if (items.Count > UnifiedPageSize)
+            {
+                items = items.Take(UnifiedPageSize).ToList();
+            }
+
             return new WorkshopBrowseResult
             {
                 Ok = true,
@@ -1486,38 +2310,49 @@ public sealed class SteamWorkshopService
         WorkshopQueryOptions options,
         CancellationToken outerCt)
     {
+        if (IsSsrCircuitOpen)
+        {
+            return null;
+        }
+
         try
         {
             string primaryUrl = BuildSteamSsrUrl(options, overrideSort: null);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
             cts.CancelAfter(6000);
 
-            // For MostSubscribed Page 1 without search query, concurrently fetch toprated so all-time 35k+ mods never hide behind 365-day trend
-            Task<string?> primaryTask = FetchHtmlStringSafeAsync(primaryUrl, cts.Token);
-            Task<string?>? topRatedTask = null;
+            Task<(string? Html, bool TimedOut)> primaryTask = FetchHtmlWithTimeoutFlagAsync(primaryUrl, cts.Token, outerCt);
+            Task<(string? Html, bool TimedOut)>? topRatedTask = null;
             if (options.Sort == WorkshopSortMode.MostSubscribed &&
                 options.Page == 1 &&
                 string.IsNullOrWhiteSpace(options.SearchQuery))
             {
                 string topUrl = BuildSteamSsrUrl(options, overrideSort: WorkshopSortMode.TopRated);
-                topRatedTask = FetchHtmlStringSafeAsync(topUrl, cts.Token);
+                topRatedTask = FetchHtmlWithTimeoutFlagAsync(topUrl, cts.Token, outerCt);
             }
 
-            string? html = await primaryTask.ConfigureAwait(false);
+            var (html, timedOut) = await primaryTask.ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(html))
             {
+                if (!outerCt.IsCancellationRequested)
+                {
+                    RecordSsrOutcome(succeeded: false, isTimeout: timedOut);
+                }
                 return null;
             }
 
             WorkshopBrowseResult parsed = ParseValveSsrHtml(html!, options);
             if (!parsed.Ok)
             {
+                RecordSsrOutcome(succeeded: false, isTimeout: false);
                 return null;
             }
 
+            RecordSsrOutcome(succeeded: true);
+
             if (topRatedTask != null)
             {
-                string? topHtml = await topRatedTask.ConfigureAwait(false);
+                var (topHtml, _) = await topRatedTask.ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(topHtml))
                 {
                     WorkshopBrowseResult topParsed = ParseValveSsrHtml(topHtml!, options);
@@ -1538,7 +2373,7 @@ public sealed class SteamWorkshopService
                         parsed.Items = merged.Values
                             .OrderByDescending(i => i.Subscriptions)
                             .ThenByDescending(i => i.LifetimeSubscriptions)
-                            .Take(30)
+                            .Take(UnifiedPageSize)
                             .ToList();
                         parsed.TotalCount = Math.Max(parsed.TotalCount, topParsed.TotalCount);
                         parsed.TotalPages = Math.Max(parsed.TotalPages, topParsed.TotalPages);
@@ -1549,26 +2384,43 @@ public sealed class SteamWorkshopService
             EnrichItemsWithLocalState(parsed.Items);
             return parsed;
         }
+        catch (OperationCanceledException)
+        {
+            if (!outerCt.IsCancellationRequested)
+            {
+                RecordSsrOutcome(succeeded: false, isTimeout: true);
+            }
+            return null;
+        }
         catch
         {
+            RecordSsrOutcome(succeeded: false, isTimeout: false);
             return null;
         }
     }
 
-    private async Task<string?> FetchHtmlStringSafeAsync(string url, CancellationToken ct)
+    private async Task<(string? Html, bool TimedOut)> FetchHtmlWithTimeoutFlagAsync(
+        string url,
+        CancellationToken linkedCt,
+        CancellationToken outerCt)
     {
         try
         {
-            using HttpResponseMessage resp = await Http.GetAsync(url, ct).ConfigureAwait(false);
+            using HttpResponseMessage resp = await Http.GetAsync(url, linkedCt).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                return null;
+                return (null, false);
             }
-            return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            string body = await resp.Content.ReadAsStringAsync(linkedCt).ConfigureAwait(false);
+            return (body, false);
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, !outerCt.IsCancellationRequested);
         }
         catch
         {
-            return null;
+            return (null, false);
         }
     }
 
@@ -1615,9 +2467,8 @@ public sealed class SteamWorkshopService
     }
 
     /// <summary>
-    /// Builds the "Subscribed" Workshop view synchronously in &lt;10ms using GetSubscribedItems() +
+    /// Builds the "Subscribed" Workshop view synchronously in &lt;5ms using GetSubscribedItems() +
     /// local Workshop directory listing + WorkshopMetaCacheStore + _detailsCache, zero HTTP blocking!
-    /// Returns any IDs still missing cached title/preview in <paramref name="missingMetadataIds"/>.
     /// </summary>
     private WorkshopBrowseResult BuildSubscribedBrowseResultFast(
         WorkshopQueryOptions options,
@@ -1689,7 +2540,7 @@ public sealed class SteamWorkshopService
         }
 
         Dictionary<string, WorkshopCachedMetaEntry> metaMap = LoadPersistedMetaCacheSafe();
-        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        DateTimeOffset nowUtc = UtcNow;
 
         var entries = new List<WorkshopItemEntry>(idOrder.Count);
         foreach (ulong fid in idOrder)
@@ -1723,9 +2574,15 @@ public sealed class SteamWorkshopService
                 ? meta.Author
                 : (!string.IsNullOrWhiteSpace(localMod?.Author) && !IsNumericSteamId(localMod!.Author)
                     ? localMod.Author
-                    : (!string.IsNullOrWhiteSpace(meta?.Author)
-                        ? meta!.Author
-                        : (!string.IsNullOrWhiteSpace(det?.CreatorSteamId) ? det!.CreatorSteamId : "工坊创作者")));
+                    : "Steam 创作者");
+
+            if (rawAuthor == "Steam 创作者" &&
+                ulong.TryParse(det?.CreatorSteamId ?? "", out ulong creatorIdU64) &&
+                creatorIdU64 > 0UL &&
+                SteamNativeApi.TryGetPersonaName(creatorIdU64, out string nativePersona))
+            {
+                rawAuthor = nativePersona;
+            }
 
             string fullDesc = !string.IsNullOrWhiteSpace(det?.DescriptionText)
                 ? det!.DescriptionText
@@ -1757,7 +2614,7 @@ public sealed class SteamWorkshopService
                 PublishedFileId = fid,
                 PublishedFileIdString = idStr,
                 Title = string.IsNullOrWhiteSpace(title) ? $"已订阅模组 {idStr}" : title,
-                Author = string.IsNullOrWhiteSpace(author) ? "工坊创作者" : author,
+                Author = string.IsNullOrWhiteSpace(author) ? "Steam 创作者" : author,
                 CreatorSteamId = det?.CreatorSteamId ?? "",
                 CategoryLabel = catLabel,
                 KnownRuleId = ruleId,
@@ -1815,11 +2672,10 @@ public sealed class SteamWorkshopService
                 .ToList(),
         };
 
-        const int pageSize = 30;
         int totalCount = entries.Count;
-        int totalPages = Math.Max(1, (int)Math.Ceiling(totalCount / (double)pageSize));
+        int totalPages = Math.Max(1, (int)Math.Ceiling(totalCount / (double)UnifiedPageSize));
         int clampedPage = Math.Clamp(options.Page, 1, totalPages);
-        List<WorkshopItemEntry> paged = entries.Skip((clampedPage - 1) * pageSize).Take(pageSize).ToList();
+        List<WorkshopItemEntry> paged = entries.Skip((clampedPage - 1) * UnifiedPageSize).Take(UnifiedPageSize).ToList();
 
         return new WorkshopBrowseResult
         {
@@ -1860,16 +2716,16 @@ public sealed class SteamWorkshopService
                     return;
                 }
 
-                DateTimeOffset stamp = DateTimeOffset.UtcNow;
+                DateTimeOffset stamp = UtcNow;
                 foreach (ulong fid in targetIds)
                 {
                     _subscribedRefreshAttemptedAt[fid] = stamp;
                 }
 
                 bool anyUpdated = false;
-                for (int offset = 0; offset < targetIds.Count; offset += 50)
+                for (int offset = 0; offset < targetIds.Count; offset += PreflightChunkSize)
                 {
-                    ulong[] chunk = targetIds.Skip(offset).Take(50).ToArray();
+                    ulong[] chunk = targetIds.Skip(offset).Take(PreflightChunkSize).ToArray();
                     Dictionary<ulong, WorkshopItemDetails>? fetched =
                         await TryFetchDetailsViaHttpAsync(chunk).ConfigureAwait(false);
                     if (fetched != null && fetched.Count > 0)
@@ -1943,11 +2799,17 @@ public sealed class SteamWorkshopService
             }
             catch
             {
-                // Fall through to direct Steam API
+                // Fall through to direct Steam Web API
             }
         }
 
+        if (IsWebApiCircuitOpen)
+        {
+            return null;
+        }
+
         // Fast path 2: Direct POST https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/
+        // (Completely independent of steamcommunity.com SSR circuit breaker!)
         try
         {
             var formPairs = new List<KeyValuePair<string, string>>(fileIds.Length + 1)
@@ -1968,14 +2830,21 @@ public sealed class SteamWorkshopService
                 .ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
+                RecordWebApiOutcome(false);
                 return null;
             }
 
             string json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-            return TryParseDesktopOrSteamDetailsJson(json);
+            Dictionary<ulong, WorkshopItemDetails>? parsed = TryParseDesktopOrSteamDetailsJson(json);
+            RecordWebApiOutcome(parsed != null);
+            return parsed;
         }
         catch
         {
+            if (!outerCt.IsCancellationRequested)
+            {
+                RecordWebApiOutcome(false);
+            }
             return null;
         }
     }
@@ -1996,7 +2865,6 @@ public sealed class SteamWorkshopService
 
             var map = new Dictionary<ulong, WorkshopItemDetails>();
 
-            // Shape A: Steam official response.publishedfiledetails[]
             if (root["response"]?["publishedfiledetails"] is JsonArray steamArr)
             {
                 foreach (JsonNode? n in steamArr)
@@ -2009,7 +2877,6 @@ public sealed class SteamWorkshopService
                 return map;
             }
 
-            // Shape B: Desktop /api/workshop/details (either items/details array or details dict keyed by fileId)
             JsonNode? container = root["details"] ?? root["items"];
             if (container is JsonArray deskArr)
             {
@@ -2101,7 +2968,7 @@ public sealed class SteamWorkshopService
                             authorsBySteamId.TryGetValue(creatorId, out string? mappedAuthor) &&
                             !string.IsNullOrWhiteSpace(mappedAuthor)
             ? mappedAuthor
-            : (!string.IsNullOrWhiteSpace(creatorId) ? creatorId : "Steam 创作者");
+            : "Steam 创作者";
 
         string title = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(
             WebUtility.HtmlDecode(ReadJsonString(itemObj["title"]) ?? idStr));
@@ -2139,22 +3006,66 @@ public sealed class SteamWorkshopService
         };
     }
 
-    private void StartNativeBrowseFallbackOnMainThread(
+    private void StartNativeBrowseOnMainThread(
         int requestId,
         WorkshopQueryOptions options,
         Action<WorkshopBrowseResult>? onCompleted,
-        TaskCompletionSource<WorkshopBrowseResult>? tcs)
+        TaskCompletionSource<WorkshopBrowseResult>? tcs,
+        bool deliveredStaleSwr)
     {
         if (!SteamNativeApi.IsSteamAvailable())
         {
-            var err = WorkshopBrowseResult.Failure(
-                options,
-                "无法连接 Steam 创意工坊页面，且当前未处于有效 Steam 游戏会话中");
-            onCompleted?.Invoke(err);
-            tcs?.TrySetResult(err);
+            HandleNativeBrowseFailure(new PendingNativeBrowseQuery
+            {
+                RequestId = requestId,
+                Options = options,
+                OnCompleted = onCompleted,
+                Tcs = tcs,
+                DeliveredStaleSwr = deliveredStaleSwr,
+            }, "当前未处于有效 Steam 游戏会话中");
             return;
         }
 
+        // Map unified 30-item logical page P to Steam native 50-item page index + offset
+        int globalStart = (Math.Max(1, options.Page) - 1) * UnifiedPageSize;
+        uint nativePage = (uint)(globalStart / 50 + 1);
+        int sliceOffset = globalStart % 50;
+
+        if (!TryDispatchNativeBrowsePage(options, nativePage, out ulong queryHandle, out ulong apiCallHandle))
+        {
+            HandleNativeBrowseFailure(new PendingNativeBrowseQuery
+            {
+                RequestId = requestId,
+                Options = options,
+                OnCompleted = onCompleted,
+                Tcs = tcs,
+                DeliveredStaleSwr = deliveredStaleSwr,
+            }, "发起 Steam 原生创意工坊查询失败");
+            return;
+        }
+
+        _pendingNativeBrowseQueries.Add(new PendingNativeBrowseQuery
+        {
+            RequestId = requestId,
+            Options = options,
+            NativePage = nativePage,
+            SliceOffset = sliceOffset,
+            DesiredCount = UnifiedPageSize,
+            DeliveredStaleSwr = deliveredStaleSwr,
+            QueryHandle = queryHandle,
+            ApiCallHandle = apiCallHandle,
+            OnCompleted = onCompleted,
+            Tcs = tcs,
+            StartedAtRealtime = GetSafeUnscaledTime(),
+        });
+    }
+
+    private static bool TryDispatchNativeBrowsePage(
+        WorkshopQueryOptions options,
+        uint nativePage,
+        out ulong queryHandle,
+        out ulong apiCallHandle)
+    {
         EUGCQuery queryType = options.Sort switch
         {
             WorkshopSortMode.TopRated => EUGCQuery.k_EUGCQuery_RankedByVote,
@@ -2170,33 +3081,200 @@ public sealed class SteamWorkshopService
             ? new[] { "avatar", "dual", "flying" }
             : null;
 
-        bool started = SteamNativeApi.TryStartBrowseQuery(
+        // Browse list uses SetReturnLongDescription(false) for faster IPC response!
+        return SteamNativeApi.TryStartBrowseQuery(
             queryType,
-            (uint)Math.Max(1, options.Page),
+            nativePage,
             options.SearchQuery,
             (uint)Math.Max(1, options.TrendDays),
             reqTags,
             exclTags,
-            out ulong queryHandle,
-            out ulong apiCallHandle);
+            out queryHandle,
+            out apiCallHandle,
+            returnLongDescription: false);
+    }
 
-        if (!started)
+    private void CompleteNativeBrowseQueryStep(
+        PendingNativeBrowseQuery q,
+        List<NativeSteamUgcItemRecord> pageRecords,
+        uint totalMatching)
+    {
+        // Drop stale request immediately if user switched tab/search/page
+        if (q.OnCompleted != null && !IsCurrentBrowseTicket(q.RequestId))
         {
-            var err = WorkshopBrowseResult.Failure(options, "发起 Steam 原生创意工坊查询失败");
-            onCompleted?.Invoke(err);
-            tcs?.TrySetResult(err);
+            q.Tcs?.TrySetCanceled();
             return;
         }
 
-        _pendingNativeBrowseQueries.Add(new PendingNativeBrowseQuery
+        List<NativeSteamUgcItemRecord> finalSlice;
+        uint effectiveTotalMatching = q.IsSecondBoundaryPage
+            ? Math.Max(q.TotalMatchingFromFirstPage, totalMatching)
+            : totalMatching;
+
+        if (!q.IsSecondBoundaryPage)
         {
-            RequestId = requestId,
-            Options = options,
-            QueryHandle = queryHandle,
-            ApiCallHandle = apiCallHandle,
-            OnCompleted = onCompleted,
-            Tcs = tcs,
-            StartedAtRealtime = GetSafeUnscaledTime(),
+            var firstPart = pageRecords
+                .Skip(q.SliceOffset)
+                .Take(q.DesiredCount)
+                .ToList();
+
+            int stillNeeded = q.DesiredCount - firstPart.Count;
+            bool hasMorePagesOnSteam = (long)q.NativePage * 50L < totalMatching && pageRecords.Count >= 50;
+
+            if (stillNeeded > 0 && hasMorePagesOnSteam &&
+                TryDispatchNativeBrowsePage(q.Options, q.NativePage + 1u, out ulong nextHandle, out ulong nextCall))
+            {
+                _pendingNativeBrowseQueries.Add(new PendingNativeBrowseQuery
+                {
+                    RequestId = q.RequestId,
+                    Options = q.Options,
+                    NativePage = q.NativePage + 1u,
+                    SliceOffset = 0,
+                    DesiredCount = stillNeeded,
+                    AccumulatedRecords = firstPart,
+                    TotalMatchingFromFirstPage = totalMatching,
+                    IsSecondBoundaryPage = true,
+                    DeliveredStaleSwr = q.DeliveredStaleSwr,
+                    QueryHandle = nextHandle,
+                    ApiCallHandle = nextCall,
+                    OnCompleted = q.OnCompleted,
+                    Tcs = q.Tcs,
+                    StartedAtRealtime = GetSafeUnscaledTime(),
+                });
+                return;
+            }
+
+            finalSlice = firstPart;
+        }
+        else
+        {
+            finalSlice = q.AccumulatedRecords ?? new List<NativeSteamUgcItemRecord>();
+            foreach (NativeSteamUgcItemRecord rec in pageRecords.Take(q.DesiredCount))
+            {
+                finalSlice.Add(rec);
+            }
+        }
+
+        WorkshopBrowseResult built = BuildBrowseResultFromNativeRecords(
+            finalSlice,
+            effectiveTotalMatching,
+            q.Options);
+
+        _browseCache[q.Options.BuildCacheKey()] = new CachedBrowsePage
+        {
+            Result = built,
+            CachedAtUtc = UtcNow,
+        };
+
+        TriggerTopThumbPrefetch(built.Items);
+        TriggerDiskBrowseCacheSaveBackground(q.Options, built);
+        DeliverNativeBrowseResult(q, built);
+
+        // Background non-blocking SSR enrichment (only when SSR circuit is healthy) to backfill authoritative
+        // PlayerLinkDetails nicknames & official 1..5 SSR star ratings into cache and current ticket view!
+        if (!IsSsrCircuitOpen || InGameStateStore.Instance.IsDesktopPanelOnline)
+        {
+            TriggerBackgroundSsrEnrichmentForNativePage(q.RequestId, q.Options, q.OnCompleted);
+        }
+    }
+
+    private void HandleNativeBrowseFailure(PendingNativeBrowseQuery q, string nativeError)
+    {
+        if (q.OnCompleted != null && !IsCurrentBrowseTicket(q.RequestId))
+        {
+            q.Tcs?.TrySetCanceled();
+            return;
+        }
+
+        // Fall back to HTTP Desktop proxy / Direct SSR if circuit is not open
+        if (!IsSsrCircuitOpen || InGameStateStore.Instance.IsDesktopPanelOnline)
+        {
+            Task.Run(async () =>
+            {
+                WorkshopBrowseResult? httpRes = await FetchBrowseOverHttpAsync(q.Options, allowNextPagePrefetch: true).ConfigureAwait(false);
+                if (httpRes is { Ok: true })
+                {
+                    TriggerTopThumbPrefetch(httpRes.Items);
+                    EnqueueMainThread(() =>
+                    {
+                        if (q.OnCompleted != null && !IsCurrentBrowseTicket(q.RequestId)) return;
+                        EnrichItemsWithLocalState(httpRes.Items);
+                        DeliverNativeBrowseResult(q, httpRes);
+                    });
+                    return;
+                }
+
+                if (!q.DeliveredStaleSwr)
+                {
+                    EnqueueMainThread(() =>
+                    {
+                        if (q.OnCompleted != null && !IsCurrentBrowseTicket(q.RequestId)) return;
+                        DeliverNativeBrowseResult(q, WorkshopBrowseResult.Failure(q.Options, nativeError));
+                    });
+                }
+            });
+            return;
+        }
+
+        if (!q.DeliveredStaleSwr)
+        {
+            DeliverNativeBrowseResult(q, WorkshopBrowseResult.Failure(q.Options, nativeError));
+        }
+    }
+
+    private void TriggerBackgroundSsrEnrichmentForNativePage(
+        int requestId,
+        WorkshopQueryOptions options,
+        Action<WorkshopBrowseResult>? onCompleted)
+    {
+        WorkshopQueryOptions bgOpts = options.CloneNormalized();
+        bgOpts.ForceRefresh = true;
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                WorkshopBrowseResult? ssrRes = null;
+                if (InGameStateStore.Instance.IsDesktopPanelOnline)
+                {
+                    ssrRes = await TryFetchFromDesktopProxyAsync(bgOpts, CancellationToken.None).ConfigureAwait(false);
+                }
+                if (ssrRes == null && !IsSsrCircuitOpen)
+                {
+                    ssrRes = await TryFetchDirectSteamSsrAsync(bgOpts, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (ssrRes is not { Ok: true } || ssrRes.Items.Count == 0)
+                {
+                    return;
+                }
+
+                PersistItemsToMetaCacheStore(ssrRes.Items);
+                MergeCachedMetadataOntoItems(ssrRes.Items);
+
+                // Refresh cached native/SSR page with authoritative nicknames & star ratings
+                string cacheKey = options.BuildCacheKey();
+                if (_browseCache.TryGetValue(cacheKey, out CachedBrowsePage? currentPage))
+                {
+                    MergeCachedMetadataOntoItems(currentPage.Result.Items);
+                    TriggerDiskBrowseCacheSaveBackground(options, currentPage.Result);
+
+                    if (onCompleted != null && IsCurrentBrowseTicket(requestId))
+                    {
+                        WorkshopBrowseResult refreshed = CloneBrowseResult(currentPage.Result);
+                        EnqueueMainThread(() =>
+                        {
+                            if (!IsCurrentBrowseTicket(requestId)) return;
+                            EnrichItemsWithLocalState(refreshed.Items);
+                            onCompleted(refreshed);
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // Silent best-effort enrichment
+            }
         });
     }
 
@@ -2221,15 +3299,29 @@ public sealed class SteamWorkshopService
         });
     }
 
-    private WorkshopBrowseResult BuildBrowseResultFromNativeRecords(
+    /// <summary>
+    /// Converts native ISteamUGC records into unified 30-item WorkshopBrowseResult with strict
+    /// anti-degradation guards:
+    /// - Author 3-tier fallback: WorkshopMetaCacheStore non-numeric -> SteamNativeApi.TryGetPersonaName -> "Steam 创作者"
+    /// - StarRating: preserves cached authoritative SSR StarRating; only falls back to Score*5 when totalVotes &gt;= 25
+    /// - Unified TotalPages computed with PageSize = 30
+    /// </summary>
+    public WorkshopBrowseResult BuildBrowseResultFromNativeRecords(
         List<NativeSteamUgcItemRecord> records,
         uint totalMatching,
-        WorkshopQueryOptions options)
+        WorkshopQueryOptions options,
+        IReadOnlyDictionary<string, WorkshopCachedMetaEntry>? cachedMetaOverride = null,
+        Func<ulong, string?>? personaNameResolverOverride = null)
     {
+        IReadOnlyDictionary<string, WorkshopCachedMetaEntry> cachedMap =
+            cachedMetaOverride ?? LoadPersistedMetaCacheSafe();
+
         var items = new List<WorkshopItemEntry>(records.Count);
-        foreach (NativeSteamUgcItemRecord rec in records)
+        foreach (NativeSteamUgcItemRecord rec in records.Take(UnifiedPageSize))
         {
             string idStr = rec.PublishedFileId.ToString(CultureInfo.InvariantCulture);
+            cachedMap.TryGetValue(idStr, out WorkshopCachedMetaEntry? cachedMeta);
+
             List<string> tags = string.IsNullOrWhiteSpace(rec.TagsCommaSeparated)
                 ? new List<string>()
                 : rec.TagsCommaSeparated
@@ -2240,29 +3332,78 @@ public sealed class SteamWorkshopService
             string cleanDesc = StripSteamBbcode(rec.Description);
             string categoryLabel = ClassifyWorkshopItem(idStr, cleanTitle, cleanDesc, tags, out string? ruleId);
 
-            long totalVotes = (long)rec.VotesUp + rec.VotesDown;
+            // Author 3-tier anti-degradation resolution:
+            // 1) WorkshopMetaCacheStore non-numeric nickname -> 2) ISteamFriends persona name -> 3) "Steam 创作者"
+            string resolvedAuthor = "Steam 创作者";
+            if (cachedMeta != null &&
+                !string.IsNullOrWhiteSpace(cachedMeta.Author) &&
+                !IsNumericSteamId(cachedMeta.Author) &&
+                SteamNativeApi.IsValidPersonaDisplayName(cachedMeta.Author))
+            {
+                resolvedAuthor = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(cachedMeta.Author);
+            }
+            else if (rec.CreatorSteamId > 0UL)
+            {
+                string? personaCandidate = null;
+                if (personaNameResolverOverride != null)
+                {
+                    personaCandidate = personaNameResolverOverride(rec.CreatorSteamId);
+                }
+                else if (SteamNativeApi.TryGetPersonaName(rec.CreatorSteamId, out string nativePersona))
+                {
+                    personaCandidate = nativePersona;
+                }
+
+                if (SteamNativeApi.IsValidPersonaDisplayName(personaCandidate))
+                {
+                    string sanitizedPersona = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(personaCandidate);
+                    if (!string.IsNullOrWhiteSpace(sanitizedPersona) && !IsNumericSteamId(sanitizedPersona))
+                    {
+                        resolvedAuthor = sanitizedPersona;
+                    }
+                }
+            }
+
+            // StarRating anti-degradation protection:
+            // Never overwrite valid cached SSR StarRating; only estimate native Score*5 when totalVotes >= 25!
+            long nativeVotes = (long)rec.VotesUp + rec.VotesDown;
+            long totalVotes = Math.Max(nativeVotes, cachedMeta?.TotalVotes ?? 0);
             int starRating = -1;
-            if (totalVotes > 0 && rec.Score > 0.05f)
+            if (cachedMeta != null && cachedMeta.StarRating >= 1 && cachedMeta.StarRating <= 5)
+            {
+                starRating = cachedMeta.StarRating;
+            }
+            else if (nativeVotes >= NativeMinVotesForFallbackStarRating && rec.Score > 0.05f)
             {
                 starRating = Math.Clamp((int)Math.Round(rec.Score * 5f), 1, 5);
             }
 
-            long subs = rec.NumSubscriptions > 0 ? (long)rec.NumSubscriptions : (long)rec.NumUniqueSubscriptions;
+            long subs = rec.NumSubscriptions > 0
+                ? (long)rec.NumSubscriptions
+                : Math.Max((long)rec.NumUniqueSubscriptions, cachedMeta?.Subscriptions ?? 0L);
+
+            string previewUrl = !string.IsNullOrWhiteSpace(rec.PreviewUrl)
+                ? rec.PreviewUrl
+                : (cachedMeta?.PreviewUrl ?? "");
 
             var entry = new WorkshopItemEntry
             {
                 PublishedFileId = rec.PublishedFileId,
                 PublishedFileIdString = idStr,
-                Title = string.IsNullOrWhiteSpace(cleanTitle) ? $"工坊模组 {idStr}" : cleanTitle,
-                Author = rec.CreatorSteamId > 0 ? rec.CreatorSteamId.ToString(CultureInfo.InvariantCulture) : "Steam 创作者",
+                Title = string.IsNullOrWhiteSpace(cleanTitle)
+                    ? (!string.IsNullOrWhiteSpace(cachedMeta?.Title)
+                        ? WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(cachedMeta!.Title)
+                        : $"工坊模组 {idStr}")
+                    : cleanTitle,
+                Author = string.IsNullOrWhiteSpace(resolvedAuthor) ? "Steam 创作者" : resolvedAuthor,
                 CreatorSteamId = rec.CreatorSteamId > 0 ? rec.CreatorSteamId.ToString(CultureInfo.InvariantCulture) : "",
                 CategoryLabel = categoryLabel,
                 KnownRuleId = ruleId,
                 ShortDescription = TruncateSingleParagraph(cleanDesc, 180),
-                FullDescriptionText = cleanDesc,
-                FullDescriptionBbcode = rec.Description,
-                HasFullDescription = !string.IsNullOrWhiteSpace(cleanDesc),
-                PreviewUrl = rec.PreviewUrl,
+                FullDescriptionText = "",
+                FullDescriptionBbcode = "",
+                HasFullDescription = false,
+                PreviewUrl = previewUrl,
                 FileSizeBytes = rec.FileSizeBytes,
                 TimeCreated = rec.TimeCreated,
                 TimeUpdated = rec.TimeUpdated,
@@ -2279,13 +3420,14 @@ public sealed class SteamWorkshopService
             items.Add(entry);
         }
 
-        PersistItemsToMetaCacheStore(items);
-        MergeCachedMetadataOntoItems(items);
-        EnrichItemsWithLocalState(items);
+        if (cachedMetaOverride == null)
+        {
+            PersistItemsToMetaCacheStore(items);
+            EnrichItemsWithLocalState(items);
+        }
 
-        // Native ISteamUGC pages hold up to 50 entries per page
         int totalCount = (int)Math.Max((uint)items.Count, totalMatching);
-        int totalPages = Math.Max(1, (int)Math.Ceiling(totalCount / 50.0));
+        int totalPages = Math.Max(1, (int)Math.Ceiling(totalCount / (double)UnifiedPageSize));
 
         return new WorkshopBrowseResult
         {
@@ -2329,7 +3471,7 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 6. Persistent WorkshopMetaCacheStore Sync & Local Catalog Enrichment
+    // 7. Persistent WorkshopMetaCacheStore Sync & Local Catalog Enrichment
     // ==================================================================
 
     private static (string? GameDir, string? ManagerDataDir) GetMetaCacheDirsSafe()
@@ -2340,7 +3482,11 @@ public sealed class SteamWorkshopService
         {
             BridgeConfig bridge = InGameStateStore.Instance.Bridge;
             gameDir = string.IsNullOrWhiteSpace(bridge.GameDir) ? null : bridge.GameDir;
-            managerDataDir = string.IsNullOrWhiteSpace(bridge.ManagerDataDir) ? null : bridge.ManagerDataDir;
+            managerDataDir = InGameStateStore.Instance.StandalonePaths?.EffectiveManagerDataDir;
+            if (string.IsNullOrWhiteSpace(managerDataDir))
+            {
+                managerDataDir = string.IsNullOrWhiteSpace(bridge.ManagerDataDir) ? null : bridge.ManagerDataDir;
+            }
             if (managerDataDir == null && !string.IsNullOrWhiteSpace(bridge.CatalogPath))
             {
                 managerDataDir = Path.GetDirectoryName(bridge.CatalogPath);
@@ -2518,9 +3664,9 @@ public sealed class SteamWorkshopService
                 it.Title = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(meta.Title);
             }
 
-            // Restore cached author nickname over numeric SteamID64 or generic placeholder
             if (!string.IsNullOrWhiteSpace(meta.Author) &&
                 !IsNumericSteamId(meta.Author) &&
+                SteamNativeApi.IsValidPersonaDisplayName(meta.Author) &&
                 (string.IsNullOrWhiteSpace(it.Author) ||
                  IsNumericSteamId(it.Author) ||
                  string.Equals(it.Author, "Steam 创作者", StringComparison.Ordinal) ||
@@ -2529,11 +3675,11 @@ public sealed class SteamWorkshopService
                 it.Author = WorkshopFormatting.SanitizeSingleLineTitleOrAuthor(meta.Author);
             }
 
-            if (it.StarRating <= 0 && meta.StarRating >= 1 && meta.StarRating <= 5)
+            if (meta.StarRating >= 1 && meta.StarRating <= 5 && it.StarRating <= 0)
             {
                 it.StarRating = meta.StarRating;
             }
-            if (it.TotalVotes <= 0 && meta.TotalVotes > 0)
+            if (it.TotalVotes < meta.TotalVotes)
             {
                 it.TotalVotes = meta.TotalVotes;
             }
@@ -2820,7 +3966,7 @@ public sealed class SteamWorkshopService
     }
 
     // ==================================================================
-    // 7. Utility & Rules Helpers
+    // 8. Utility & Rules Helpers
     // ==================================================================
 
     private void EnsureRulesLoaded()

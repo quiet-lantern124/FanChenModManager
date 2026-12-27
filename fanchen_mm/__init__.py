@@ -1,8 +1,8 @@
-"""凡尘模组盒子 (FanChenModManager) v1.1.1 — Core Engine & Steam Workshop Package."""
+"""凡尘模组盒子 (FanChenModManager) v1.2.0 — Core Engine & Steam Workshop Package."""
 
 from __future__ import annotations
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 from .backups import create_backup, delete_backup, list_backups, restore_backup
 from .config_editor import (
@@ -50,7 +50,9 @@ from .paths import (
     PREBUILT_DIR,
     check_ingame_bridge_outdated,
     check_ingame_prebuilt_ready,
+    check_interop_stale,
     compute_fast_fingerprint,
+    compute_game_assembly_fingerprint,
     compute_game_assembly_hash,
     detect_paths,
     get_game_status,
@@ -67,6 +69,16 @@ from .scanner import (
     resolve_mod_cover_file_path,
     resolve_npc_portrait_file_path,
     scan_all_mods,
+)
+from .share_code import (
+    SHARE_CODE_PREFIX,
+    build_short_preview,
+    decode_share_code,
+    encode_share_code,
+    export_share_code,
+    extract_sanitized_cfg_overrides,
+    import_share_code,
+    preflight_share_code,
 )
 from .workshop_browser import (
     ALLOWED_THUMBNAIL_HOSTS,
@@ -98,11 +110,13 @@ __all__ = [
     "PREBUILT_DIR",
     "check_ingame_prebuilt_ready",
     "check_ingame_bridge_outdated",
+    "check_interop_stale",
     "detect_paths",
     "get_game_status",
     "load_path_overrides",
     "save_path_overrides",
     "compute_fast_fingerprint",
+    "compute_game_assembly_fingerprint",
     "compute_game_assembly_hash",
     # scanner & media & overlaps
     "scan_all_mods",
@@ -153,6 +167,15 @@ __all__ = [
     "create_backup",
     "restore_backup",
     "delete_backup",
+    # share_code (v1.2.0)
+    "SHARE_CODE_PREFIX",
+    "build_short_preview",
+    "encode_share_code",
+    "decode_share_code",
+    "extract_sanitized_cfg_overrides",
+    "export_share_code",
+    "preflight_share_code",
+    "import_share_code",
     # workshop_browser (v2.0)
     "ALLOWED_THUMBNAIL_HOSTS",
     "WorkshopSSRFError",

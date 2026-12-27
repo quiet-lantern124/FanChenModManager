@@ -22,7 +22,7 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.1.1 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.2.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, and StandaloneSaveAndAiService.
 /// Keeps 100% two-way file parity with Desktop Python while operating 100% standalone when Desktop is closed.
 /// </summary>
@@ -375,6 +375,80 @@ public sealed class InGameStateStore
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
+    public void PrepareModRemovalCleanup(CatalogModEntry mod)
+    {
+        if (mod == null || string.IsNullOrWhiteSpace(mod.Id))
+        {
+            return;
+        }
+
+        _pendingModEnabled[mod.Id] = false;
+
+        List<string> prio = GetEffectiveUgcPriority();
+        if (prio.RemoveAll(id => string.Equals(id, mod.Id, StringComparison.OrdinalIgnoreCase)) > 0)
+        {
+            _pendingUgcPriority = prio;
+        }
+
+        var keysToClean = new List<string>();
+        foreach (var kv in _pendingUgcWinners)
+        {
+            if (string.Equals(kv.Value, mod.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                keysToClean.Add(kv.Key);
+            }
+        }
+        foreach (string k in keysToClean)
+        {
+            _pendingUgcWinners.Remove(k);
+        }
+
+        foreach (var kv in Catalog.PerNpcOverrides)
+        {
+            if (string.Equals(kv.Value, mod.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingUgcWinners[kv.Key] = "";
+            }
+        }
+
+        TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+    }
+
+    public bool RemoveLocalModSafe(CatalogModEntry mod, out string message)
+    {
+        if (mod == null || string.IsNullOrWhiteSpace(mod.Id))
+        {
+            message = "无效的本地模组条目";
+            return false;
+        }
+
+        StandalonePaths.FillFallbacks();
+        bool ok = StandaloneFullDeployer.RemoveLocalModSafe(
+            StandalonePaths,
+            mod.Id,
+            out message,
+            gameCurrentlyRunning: true);
+        if (ok)
+        {
+            _pendingModEnabled.Remove(mod.Id);
+            if (_pendingUgcPriority != null)
+            {
+                _pendingUgcPriority.RemoveAll(id => string.Equals(id, mod.Id, StringComparison.OrdinalIgnoreCase));
+            }
+            var staleKeys = _pendingUgcWinners
+                .Where(kv => string.Equals(kv.Value, mod.Id, StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (string k in staleKeys)
+            {
+                _pendingUgcWinners.Remove(k);
+            }
+            ReloadAll();
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+        }
+        return ok;
+    }
+
     public void RevertPendingChanges()
     {
         _pendingModEnabled.Clear();
@@ -465,6 +539,20 @@ public sealed class InGameStateStore
                 return true;
             }
         }
+        if (conflict.AutoFix is { Kind: "enable_mod" } enFix)
+        {
+            string targetId = !string.IsNullOrWhiteSpace(enFix.ModId)
+                ? enFix.ModId
+                : (enFix.Params.TryGetValue("mod_id", out string? pMid) ? pMid : "");
+            if (!string.IsNullOrWhiteSpace(targetId))
+            {
+                CatalogModEntry? m = Catalog.Mods.FirstOrDefault(x => x.Id == targetId);
+                if (m != null && GetEffectiveModEnabled(m))
+                {
+                    return true;
+                }
+            }
+        }
         return false;
     }
 
@@ -518,6 +606,23 @@ public sealed class InGameStateStore
             if (queued > 0)
             {
                 message = "已将互斥冲突模组加入停用队列（点击底栏保存并重启后生效）";
+                return true;
+            }
+        }
+
+        if (fix.Kind.Equals("enable_mod", StringComparison.OrdinalIgnoreCase))
+        {
+            string targetId = !string.IsNullOrWhiteSpace(fix.ModId)
+                ? fix.ModId
+                : (fix.Params.TryGetValue("mod_id", out string? pMid) ? pMid : "");
+            CatalogModEntry? targetMod = string.IsNullOrWhiteSpace(targetId)
+                ? null
+                : Catalog.Mods.FirstOrDefault(m => m.Id == targetId);
+            if (targetMod != null)
+            {
+                SetModEnabledPending(targetMod, true);
+                StandaloneConflictEngine.ExecuteAutoFix(StandalonePaths, fix, out _, gameCurrentlyRunning: true);
+                message = $"已将前置模组「{targetMod.Name}」加入启用队列（点击底栏保存并重启后生效）";
                 return true;
             }
         }
@@ -678,6 +783,64 @@ public sealed class InGameStateStore
             feedback = $"打开外部模组目录失败：{ex.Message}";
             return false;
         }
+    }
+
+    public ShareCodeExportResult ExportProfileShareCode(bool includeCfgOverrides = false)
+    {
+        StandalonePaths.FillFallbacks();
+        return StandaloneShareCode.ExportShareCode(
+            StandalonePaths,
+            profileName: EffectiveActiveProfile,
+            includeCfgOverrides: includeCfgOverrides);
+    }
+
+    public ShareCodePreflightReport EvaluateShareCodePreflight(
+        ShareCodePayload payload,
+        IReadOnlyDictionary<ulong, WorkshopPreflightRemoteInfo>? remoteDetails = null,
+        Func<ulong, bool>? isSubscribedInSteam = null)
+    {
+        StandalonePaths.FillFallbacks();
+        return StandaloneShareCode.EvaluatePreflight(
+            StandalonePaths,
+            payload,
+            remoteDetails,
+            isSubscribedInSteam);
+    }
+
+    public ShareCodeImportResult ApplyImportedShareCode(
+        ShareCodePayload payload,
+        bool applyCfgOverrides = false,
+        string? profileNameOverride = null,
+        IReadOnlyDictionary<ulong, WorkshopPreflightRemoteInfo>? remoteDetails = null,
+        Func<ulong, bool>? isSubscribedInSteam = null)
+    {
+        StandalonePaths.FillFallbacks();
+        ShareCodeImportResult res = StandaloneShareCode.ApplyImportedShareCode(
+            StandalonePaths,
+            payload,
+            applyCfgOverrides: applyCfgOverrides,
+            profileNameOverride: profileNameOverride,
+            remoteDetails: remoteDetails,
+            isSubscribedInSteam: isSubscribedInSteam);
+        if (res.Ok)
+        {
+            _pendingProfileName = res.ProfileName;
+            ReloadAll();
+            CatalogProfileEntry? importedProf = Catalog.Profiles.FirstOrDefault(p =>
+                string.Equals(p.Name, res.ProfileName, StringComparison.Ordinal));
+            if (importedProf != null)
+            {
+                ApplyProfilePending(importedProf);
+            }
+            TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+        }
+        return res;
+    }
+
+    public bool TryConsumeInteropRebuiltNotice(out InteropRebuiltNotice? notice)
+    {
+        StandalonePaths.FillFallbacks();
+        return StandaloneFullDeployer.TryConsumeInteropRebuiltNotice(StandalonePaths, out notice);
     }
 
     public StandaloneAiSettingsSnapshot SyncAiEndpointToLocalGateway(string? model = null)
@@ -1274,6 +1437,10 @@ public sealed class InGameStateStore
             var entry = new CatalogModEntry
             {
                 Id = m.Id,
+                Source = string.IsNullOrWhiteSpace(m.Source)
+                    ? (m.Id.StartsWith("local:", StringComparison.OrdinalIgnoreCase) ? "local" : "workshop")
+                    : m.Source,
+                WorkshopId = m.WorkshopId,
                 RuleId = m.RuleId,
                 BepInExGuid = m.BepInExGuid,
                 Name = WorkshopFormatting.SanitizeExternalUgcText(m.Name),
@@ -1482,6 +1649,8 @@ public sealed class InGameStateStore
                     snap.Mods.Add(new CatalogModEntry
                     {
                         Id = id,
+                        Source = ReadStr(m, "source") ?? (id.StartsWith("local:", StringComparison.OrdinalIgnoreCase) ? "local" : "workshop"),
+                        WorkshopId = ReadStr(m, "workshop_id"),
                         RuleId = ReadStr(m, "rule_id"),
                         BepInExGuid = ReadStr(m, "bepinex_guid"),
                         Name = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "name") ?? id),

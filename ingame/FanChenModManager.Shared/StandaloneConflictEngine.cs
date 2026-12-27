@@ -425,6 +425,109 @@ public static class StandaloneConflictEngine
         }
 
         // ------------------------------------------------------------------
+        // Dimension 2d: Missing Prerequisites (`category = "missing_prereq"`, `severity = "warning"`)
+        // Multi-dimensional OR satisfaction (workshop_id / rule_id / plugin_dirs / dll_names / contracts + disk fallback)
+        // ------------------------------------------------------------------
+        HashSet<string> diskActivePluginDlls = CollectActivePluginDllNames(paths.GameDir);
+        var emittedPrereqKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (StandaloneModRecord mod in enabledMods)
+        {
+            KnownModRule? rule = ResolveKnownRuleForMod(mod, resolvedRules);
+            if (rule == null || rule.Requires.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (KnownModPrerequisiteRule req in rule.Requires)
+            {
+                if (IsPrerequisiteSatisfied(req, enabledMods, activeOrDeployed, diskActivePluginDlls))
+                {
+                    continue;
+                }
+
+                string reqDisplay = !string.IsNullOrWhiteSpace(req.Name)
+                    ? req.Name.Trim()
+                    : (!string.IsNullOrWhiteSpace(req.RuleId)
+                        ? req.RuleId.Trim()
+                        : (!string.IsNullOrWhiteSpace(req.WorkshopId)
+                            ? $"工坊前置 {req.WorkshopId.Trim()}"
+                            : (req.Contracts.FirstOrDefault() ?? req.DllNames.FirstOrDefault() ?? "前置组件")));
+
+                string reqSlug = !string.IsNullOrWhiteSpace(req.WorkshopId)
+                    ? req.WorkshopId.Trim()
+                    : (!string.IsNullOrWhiteSpace(req.RuleId) ? req.RuleId.Trim() : reqDisplay);
+
+                string dedupKey = $"{mod.Id}:{reqSlug}";
+                if (!emittedPrereqKeys.Add(dedupKey))
+                {
+                    continue;
+                }
+
+                StandaloneModRecord? disabledLocalMatch = FindDisabledPrerequisiteMod(req, mods);
+                if (disabledLocalMatch != null)
+                {
+                    var fix = new StandaloneAutoFix
+                    {
+                        FixId = $"enable_prereq:{disabledLocalMatch.Id}",
+                        Kind = "enable_mod",
+                        Label = "启用前置模组",
+                        ModId = disabledLocalMatch.Id,
+                    };
+                    fix.Params["mod_id"] = disabledLocalMatch.Id;
+
+                    conflicts.Add(new StandaloneConflictRecord
+                    {
+                        Id = $"missing_prereq:{mod.Id}:{reqSlug}",
+                        Category = "missing_prereq",
+                        Severity = "warning",
+                        Title = $"前置依赖未启用：{reqDisplay}",
+                        Description = $"已启用的「{mod.Name}」依赖前置组件「{reqDisplay}」，该前置已在本地存在但当前处于停用状态。",
+                        Remediation = "点击「启用前置模组」开启该前置依赖，然后保存并重启游戏即可生效。",
+                        AffectedMods = new List<string> { mod.Id, disabledLocalMatch.Id },
+                        AutoFix = fix,
+                        AutoFixes = new List<StandaloneAutoFix> { fix },
+                    });
+                    continue;
+                }
+
+                string cleanWid = (req.WorkshopId ?? "").Trim();
+                bool hasValidWid = !string.IsNullOrEmpty(cleanWid) && cleanWid.All(char.IsDigit);
+
+                StandaloneAutoFix? subFix = null;
+                if (hasValidWid)
+                {
+                    string wsUrl = $"https://steamcommunity.com/sharedfiles/filedetails/?id={cleanWid}";
+                    subFix = new StandaloneAutoFix
+                    {
+                        FixId = $"subscribe_prereq:{cleanWid}",
+                        Kind = "subscribe_workshop",
+                        Label = "一键订阅前置",
+                    };
+                    subFix.Params["workshop_id"] = cleanWid;
+                    subFix.Params["url"] = wsUrl;
+                }
+
+                conflicts.Add(new StandaloneConflictRecord
+                {
+                    Id = $"missing_prereq:{mod.Id}:{reqSlug}",
+                    Category = "missing_prereq",
+                    Severity = "warning",
+                    Title = $"缺失前置依赖：{reqDisplay}",
+                    Description = hasValidWid
+                        ? $"已启用的「{mod.Name}」需要前置组件「{reqDisplay}」（工坊 ID：{cleanWid}），当前本地尚未安装。"
+                        : $"已启用的「{mod.Name}」需要前置组件「{reqDisplay}」，当前本地尚未安装。",
+                    Remediation = hasValidWid
+                        ? "点击「一键订阅前置」自动订阅该工坊条目，待 Steam 下载完成后刷新并重启游戏。"
+                        : "请先安装并启用所需前置组件，然后刷新列表并重启游戏。",
+                    AffectedMods = new List<string> { mod.Id },
+                    AutoFix = subFix,
+                    AutoFixes = subFix != null ? new List<StandaloneAutoFix> { subFix } : new List<StandaloneAutoFix>(),
+                });
+            }
+        }
+
+        // ------------------------------------------------------------------
         // Dimension 3: Baseline Security & Stray Root Plugin DLLs (excluding contracts)
         // ------------------------------------------------------------------
         List<StandaloneModRecord> enabledCodeMods = enabledMods.Where(m => m.IsCodeMod).ToList();
@@ -853,6 +956,71 @@ public static class StandaloneConflictEngine
             }
             message = updated.Error!;
             return false;
+        }
+
+        if (fix.Kind.Equals("enable_mod", StringComparison.OrdinalIgnoreCase))
+        {
+            string modId = !string.IsNullOrWhiteSpace(fix.ModId)
+                ? fix.ModId.Trim()
+                : (fix.Params.TryGetValue("mod_id", out string? pMid) ? pMid.Trim() : "");
+            if (string.IsNullOrEmpty(modId))
+            {
+                message = "未指定需要启用的前置模组标识";
+                return false;
+            }
+
+            JsonObject state = StandaloneModScanner.LoadStateOrDefault(paths);
+            if (state["enabled_mods"] is not JsonObject em)
+            {
+                em = new JsonObject();
+                state["enabled_mods"] = em;
+            }
+            em[modId] = true;
+            StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveStatePath, state);
+
+            List<StandaloneModRecord> mods = StandaloneModScanner.ScanAllMods(paths, state, rules);
+            StandaloneModRecord? modObj = mods.FirstOrDefault(m => m.Id.Equals(modId, StringComparison.Ordinal));
+            if (gameCurrentlyRunning)
+            {
+                AppendPendingOperation(paths, new JsonObject
+                {
+                    ["op"] = "set_mod_enabled",
+                    ["mod_id"] = modId,
+                    ["enabled"] = true,
+                    ["mod_type"] = modObj?.ModType ?? "",
+                    ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(modObj?.PluginDirs ?? new List<string>()),
+                    ["source_path"] = modObj?.SourcePath ?? "",
+                });
+                message = $"已将前置模组（{modObj?.Name ?? modId}）加入启用队列，保存并重启游戏后生效。";
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(paths.GameDir) && modObj != null)
+            {
+                if (modObj.IsCodeMod)
+                {
+                    StandaloneFullDeployer.ToggleInstalledPluginDlls(paths.GameDir!, modObj, enable: true, rules);
+                }
+                else if (modObj.IsNativeUgc && !string.IsNullOrWhiteSpace(modObj.SourcePath))
+                {
+                    StandaloneFullDeployer.EnableUgcPackOnDisk(modObj.SourcePath);
+                }
+            }
+            message = $"已启用前置模组（{modObj?.Name ?? modId}）。";
+            return true;
+        }
+
+        if (fix.Kind.Equals("subscribe_workshop", StringComparison.OrdinalIgnoreCase))
+        {
+            string wid = fix.Params.TryGetValue("workshop_id", out string? rawWid) ? rawWid.Trim() : "";
+            if (string.IsNullOrEmpty(wid) || !wid.All(char.IsDigit))
+            {
+                message = "无效的工坊条目 ID，无法发起订阅。";
+                return false;
+            }
+            string url = $"https://steamcommunity.com/sharedfiles/filedetails/?id={wid}";
+            message = $"请前往 Steam 创意工坊订阅前置条目 {wid}（{url}）。";
+            return true;
         }
 
         if (fix.Kind.Equals("disable_mod", StringComparison.OrdinalIgnoreCase))
@@ -1596,6 +1764,158 @@ public static class StandaloneConflictEngine
             return true;
         }
         return mod.Name.Contains("言灵", StringComparison.Ordinal);
+    }
+
+    private static KnownModRule? ResolveKnownRuleForMod(StandaloneModRecord mod, StandaloneNpcAndRulesDb rules)
+    {
+        if (!string.IsNullOrWhiteSpace(mod.RuleId) &&
+            rules.KnownMods.TryGetValue(mod.RuleId!, out KnownModRule? direct))
+        {
+            return direct;
+        }
+        return rules.MatchKnownMod(mod.WorkshopId, mod.PluginDirs, mod.DllFiles, mod.Name);
+    }
+
+    private static HashSet<string> CollectActivePluginDllNames(string? gameDir)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(gameDir))
+        {
+            return names;
+        }
+        string pluginsRoot = Path.Combine(gameDir!, "BepInEx", "plugins");
+        if (!Directory.Exists(pluginsRoot))
+        {
+            return names;
+        }
+        try
+        {
+            var opts = new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+            };
+            foreach (string file in Directory.EnumerateFiles(pluginsRoot, "*.dll", opts))
+            {
+                string fname = Path.GetFileName(file);
+                if (!string.IsNullOrWhiteSpace(fname))
+                {
+                    names.Add(fname);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore inaccessible plugin subfolders
+        }
+        return names;
+    }
+
+    private static bool ModMatchesPrerequisite(StandaloneModRecord candidate, KnownModPrerequisiteRule req)
+    {
+        if (!string.IsNullOrWhiteSpace(req.WorkshopId))
+        {
+            string wid = req.WorkshopId.Trim();
+            if (string.Equals(candidate.WorkshopId, wid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(candidate.Id, wid, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(req.RuleId) &&
+            string.Equals(candidate.RuleId, req.RuleId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (req.PluginDirs.Count > 0 &&
+            candidate.PluginDirs.Any(pd => req.PluginDirs.Any(rp => rp.Equals(pd, StringComparison.OrdinalIgnoreCase))))
+        {
+            return true;
+        }
+        if (req.DllNames.Count > 0)
+        {
+            var candDlls = new HashSet<string>(
+                candidate.DllFiles.Select(d => StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(d))),
+                StringComparer.OrdinalIgnoreCase);
+            if (req.DllNames.Any(rd => candDlls.Contains(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(rd)))))
+            {
+                return true;
+            }
+        }
+        if (req.Contracts.Count > 0)
+        {
+            var candProvides = new HashSet<string>(
+                candidate.Contracts.Concat(candidate.DllFiles)
+                    .Select(d => StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(d))),
+                StringComparer.OrdinalIgnoreCase);
+            if (req.Contracts.All(rc => candProvides.Contains(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(rc)))))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsPrerequisiteSatisfied(
+        KnownModPrerequisiteRule req,
+        IReadOnlyList<StandaloneModRecord> enabledMods,
+        IReadOnlyList<StandaloneModRecord> activeOrDeployed,
+        HashSet<string> diskActivePluginDlls)
+    {
+        foreach (StandaloneModRecord cand in enabledMods)
+        {
+            if (ModMatchesPrerequisite(cand, req))
+            {
+                return true;
+            }
+        }
+
+        if (req.Contracts.Count > 0)
+        {
+            var allAvailableDlls = new HashSet<string>(diskActivePluginDlls, StringComparer.OrdinalIgnoreCase);
+            foreach (StandaloneModRecord cand in activeOrDeployed)
+            {
+                if (!cand.Enabled && cand.IsDisabledOnDisk)
+                {
+                    continue;
+                }
+                foreach (string c in cand.Contracts.Concat(cand.DllFiles))
+                {
+                    allAvailableDlls.Add(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(c)));
+                }
+            }
+            if (req.Contracts.All(rc => allAvailableDlls.Contains(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(rc)))))
+            {
+                return true;
+            }
+        }
+
+        if (req.DllNames.Count > 0 &&
+            req.DllNames.All(rd => diskActivePluginDlls.Contains(StandaloneNpcAndRulesDb.StripDisabledSuffix(Path.GetFileName(rd)))))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static StandaloneModRecord? FindDisabledPrerequisiteMod(
+        KnownModPrerequisiteRule req,
+        IReadOnlyList<StandaloneModRecord> allMods)
+    {
+        foreach (StandaloneModRecord cand in allMods)
+        {
+            if (cand.Enabled)
+            {
+                continue;
+            }
+            if (ModMatchesPrerequisite(cand, req))
+            {
+                return cand;
+            }
+        }
+        return null;
     }
 
     private static int SeverityRank(string severity) =>

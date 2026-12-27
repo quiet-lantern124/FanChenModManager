@@ -18,6 +18,7 @@ public static class StandaloneFullDeployer
 {
     private const string DefaultBepInExVersion = "6.0.0-be.788";
     private const string BaselineCfgRelPath = "bepinex/config/bepinex.cfg";
+    public const string InteropRebuiltNoticeFileName = "interop_rebuilt_notice.json";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -678,6 +679,11 @@ public static class StandaloneFullDeployer
         {
             manifest["last_game_assembly_hash"] = gaHash;
         }
+        string? gaFp = ComputeGameAssemblyFingerprint(gameDir);
+        if (!string.IsNullOrEmpty(gaFp))
+        {
+            manifest["last_game_assembly_fingerprint"] = gaFp;
+        }
         manifest["last_deployed_at"] = StandaloneJsonHelper.NowIsoUtc();
         StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
         StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveStatePath, state);
@@ -855,6 +861,249 @@ public static class StandaloneFullDeployer
         }
         StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveStatePath, state);
         return true;
+    }
+
+    /// <summary>
+    /// Safely removes an external local mod (`local:&lt;slug&gt;`) strictly confined inside `data/local_mods/`.
+    /// Never touches Workshop or game directories, cleans enabled/profile/UGC state references,
+    /// queues or executes deployed plugin cleanup, and deletes the target folder cleanly.
+    /// </summary>
+    public static bool RemoveLocalModSafe(
+        StandalonePaths paths,
+        string modId,
+        out string message,
+        bool gameCurrentlyRunning = true)
+    {
+        if (paths == null)
+        {
+            message = "路径上下文无效，无法移除本地模组。";
+            return false;
+        }
+        paths.FillFallbacks();
+
+        string cleanId = (modId ?? "").Trim();
+        if (!cleanId.StartsWith("local:", StringComparison.OrdinalIgnoreCase))
+        {
+            message = "仅支持移除外部本地模组（local:），工坊模组请使用「取消订阅」。";
+            return false;
+        }
+
+        string slug = cleanId.Substring("local:".Length).Trim();
+        if (string.IsNullOrEmpty(slug) ||
+            slug.Contains('/') ||
+            slug.Contains('\\') ||
+            slug.Contains("..", StringComparison.Ordinal) ||
+            slug.Contains(':') ||
+            slug.Equals(".", StringComparison.Ordinal) ||
+            slug.Equals("_imported_archives", StringComparison.OrdinalIgnoreCase) ||
+            slug.StartsWith("_extracting_", StringComparison.OrdinalIgnoreCase))
+        {
+            message = "非法的本地模组标识，已拒绝删除以保护文件安全。";
+            return false;
+        }
+
+        string localModsRoot = Path.GetFullPath(Path.Combine(paths.EffectiveManagerDataDir, "local_mods"))
+            .TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        string targetDir = Path.GetFullPath(Path.Combine(localModsRoot, slug));
+        string? targetParent = Path.GetDirectoryName(targetDir.TrimEnd('\\', '/'));
+
+        if (!targetDir.StartsWith(localModsRoot, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals((targetParent ?? "").TrimEnd('\\', '/') + Path.DirectorySeparatorChar, localModsRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            message = "目标路径超出外部本地模组目录范围，已拒绝删除。";
+            return false;
+        }
+
+        StandaloneNpcAndRulesDb rules = StandaloneNpcAndRulesDb.Load(paths);
+        JsonObject state = StandaloneModScanner.LoadStateOrDefault(paths);
+        List<StandaloneModRecord> modsBefore = StandaloneModScanner.ScanAllMods(paths, state, rules);
+        StandaloneModRecord? modRec = modsBefore.FirstOrDefault(m =>
+            m.Id.Equals(cleanId, StringComparison.OrdinalIgnoreCase));
+        string displayName = !string.IsNullOrWhiteSpace(modRec?.Name) ? modRec!.Name : slug;
+
+        // 1. Clean references from manager_state.json (enabled_mods, custom profiles, ugc_priority, ugc_winners)
+        if (state["enabled_mods"] is JsonObject em)
+        {
+            em.Remove(cleanId);
+        }
+
+        if (state["profiles"] is JsonObject profs)
+        {
+            foreach (var kv in profs)
+            {
+                if (kv.Value is JsonObject profObj &&
+                    !StandaloneJsonHelper.GetBool(profObj, "builtin", false) &&
+                    profObj["enabled_ids"] is JsonArray eids)
+                {
+                    var filtered = StandaloneJsonHelper.ReadStringList(eids)
+                        .Where(x => !x.Equals(cleanId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    profObj["enabled_ids"] = StandaloneJsonHelper.ToJsonArray(filtered);
+                }
+            }
+        }
+
+        bool ugcRefChanged = false;
+        if (state["ugc_priority"] is JsonArray prioArr)
+        {
+            List<string> oldPrio = StandaloneJsonHelper.ReadStringList(prioArr);
+            List<string> newPrio = oldPrio.Where(x => !x.Equals(cleanId, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (newPrio.Count != oldPrio.Count)
+            {
+                state["ugc_priority"] = StandaloneJsonHelper.ToJsonArray(newPrio);
+                ugcRefChanged = true;
+            }
+        }
+
+        if (state["ugc_winners"] is JsonObject winObj)
+        {
+            var keysToRemove = new List<string>();
+            foreach (var kv in winObj)
+            {
+                string wv = (StandaloneJsonHelper.GetString(winObj, kv.Key) ?? "").Trim();
+                if (wv.Equals(cleanId, StringComparison.OrdinalIgnoreCase))
+                {
+                    keysToRemove.Add(kv.Key);
+                }
+            }
+            foreach (string k in keysToRemove)
+            {
+                winObj.Remove(k);
+                ugcRefChanged = true;
+            }
+        }
+
+        StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveStatePath, state);
+
+        // 2. Clean or queue deployed plugin files if this was a code mod
+        bool needsRestartCleanup = false;
+        if (modRec != null && modRec.IsCodeMod)
+        {
+            if (gameCurrentlyRunning)
+            {
+                needsRestartCleanup = true;
+                AppendPendingDisableForRemovedMod(paths, cleanId, modRec);
+            }
+            else if (!string.IsNullOrWhiteSpace(paths.GameDir))
+            {
+                ToggleInstalledPluginDlls(paths.GameDir!, modRec, enable: false, rules);
+            }
+        }
+
+        // 3. Remove the local_mods/<slug> directory safely (never following reparse points)
+        bool dirExisted = Directory.Exists(targetDir);
+        if (dirExisted)
+        {
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(targetDir);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    Directory.Delete(targetDir, recursive: false);
+                }
+                else
+                {
+                    Directory.Delete(targetDir, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                message = $"已停用本地模组「{displayName}」，但目录正被占用无法立即删除（{ex.Message}），请退出游戏后重试。";
+                return false;
+            }
+        }
+
+        // 4. Clean stale manifest entries & refresh _fanchen_override when UGC refs changed
+        try
+        {
+            if (File.Exists(paths.EffectiveManifestPath))
+            {
+                JsonObject? manifest = StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveManifestPath);
+                if (manifest != null)
+                {
+                    bool manChanged = false;
+                    if (manifest["disabled_ugc_mods"] is JsonObject du && du.Remove(cleanId)) manChanged = true;
+                    if (manifest["ugc_source_fingerprints"] is JsonObject uf && uf.Remove(cleanId)) manChanged = true;
+                    if (!needsRestartCleanup && manifest["deployed_mods"] is JsonObject dm && dm.Remove(cleanId)) manChanged = true;
+                    if (ugcRefChanged)
+                    {
+                        List<StandaloneModRecord> remainingUgc = StandaloneModScanner.ScanAllMods(paths, state, rules)
+                            .Where(m => m.IsNativeUgc).ToList();
+                        SynthesizeUgcOverridePack(paths, remainingUgc, state, manifest);
+                        manChanged = true;
+                    }
+                    if (manChanged)
+                    {
+                        StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal manifest cleanup
+        }
+
+        if (!dirExisted && modRec == null)
+        {
+            message = $"未在本地模组目录中找到「{slug}」，已清理残留状态记录。";
+            return true;
+        }
+
+        message = needsRestartCleanup
+            ? $"已移除本地模组「{displayName}」，已部署的扩展文件将在下次重启游戏时自动清理。"
+            : $"已移除本地模组「{displayName}」。";
+        return true;
+    }
+
+    private static void AppendPendingDisableForRemovedMod(
+        StandalonePaths paths,
+        string modId,
+        StandaloneModRecord modRec)
+    {
+        var opObj = new JsonObject
+        {
+            ["op"] = "set_mod_enabled",
+            ["mod_id"] = modId,
+            ["enabled"] = false,
+            ["mod_type"] = modRec.ModType,
+            ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(modRec.PluginDirs),
+            ["source_path"] = "",
+        };
+
+        var targets = new List<string> { paths.EffectivePendingOpsPath };
+        if (!string.IsNullOrWhiteSpace(paths.BepInExConfigDir))
+        {
+            string mirror = Path.Combine(paths.BepInExConfigDir!, "FanChenModManager.pending_ops.json");
+            if (!targets.Contains(mirror, StringComparer.OrdinalIgnoreCase))
+            {
+                targets.Add(mirror);
+            }
+        }
+
+        foreach (string target in targets)
+        {
+            try
+            {
+                JsonObject root = StandaloneJsonHelper.TryParseJsonObjectFile(target) ?? new JsonObject
+                {
+                    ["schema_version"] = 2,
+                    ["operations"] = new JsonArray(),
+                };
+                if (root["operations"] is not JsonArray arr)
+                {
+                    arr = new JsonArray();
+                    root["operations"] = arr;
+                }
+                arr.Add(JsonNode.Parse(opObj.ToJsonString()));
+                root["updated_at"] = StandaloneJsonHelper.NowIsoUtc();
+                StandaloneJsonHelper.AtomicWriteJson(target, root);
+            }
+            catch
+            {
+                // Best effort queue append
+            }
+        }
     }
 
     public static string? WriteBridgeConfig(StandalonePaths paths)
@@ -3274,6 +3523,199 @@ public static class StandaloneFullDeployer
                 // Best effort delete
             }
         }
+    }
+
+    public static string? ComputeGameAssemblyFingerprint(string? gameDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return null;
+        }
+        string gaPath = Path.Combine(gameDir!, "GameAssembly.dll");
+        if (!File.Exists(gaPath))
+        {
+            return null;
+        }
+        try
+        {
+            var fi = new FileInfo(gaPath);
+            long mtimeSec = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+            return $"{fi.Length}|{mtimeSec}";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static bool CheckInteropStale(string? gameDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return false;
+        }
+        string coreDir = Path.Combine(gameDir!, "BepInEx", "core");
+        bool bepinexInstalled = File.Exists(Path.Combine(coreDir, "BepInEx.Core.dll")) ||
+                                File.Exists(Path.Combine(coreDir, "BepInEx.Unity.IL2CPP.dll"));
+        if (!bepinexInstalled)
+        {
+            return false;
+        }
+        string gaPath = Path.Combine(gameDir!, "GameAssembly.dll");
+        if (!File.Exists(gaPath))
+        {
+            return false;
+        }
+        string hashPath = Path.Combine(gameDir!, "BepInEx", "interop", "assembly-hash.txt");
+        if (!File.Exists(hashPath))
+        {
+            return true;
+        }
+        try
+        {
+            return File.GetLastWriteTimeUtc(gaPath) > File.GetLastWriteTimeUtc(hashPath).AddSeconds(2);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static string GetInteropRebuiltNoticePath(StandalonePaths paths)
+    {
+        paths.FillFallbacks();
+        if (!string.IsNullOrWhiteSpace(paths.GameDir))
+        {
+            return Path.Combine(paths.GameDir!, "BepInEx", "cache", "FanChenModManager", InteropRebuiltNoticeFileName);
+        }
+        return Path.Combine(paths.EffectiveManagerDataDir, InteropRebuiltNoticeFileName);
+    }
+
+    /// <summary>
+    /// Called during Preloader Initialize (strictly AFTER BepInEx Il2CppInteropManager finishes).
+    /// Silently initializes last_game_assembly_fingerprint on legacy v1.1.1 manifests without false positives;
+    /// writes one-shot interop_rebuilt_notice.json only when GameAssembly.dll fingerprint genuinely changed
+    /// AND BepInEx/interop/assembly-hash.txt was refreshed within the last 180 seconds.
+    /// </summary>
+    public static bool RecordInteropRebuiltNoticeIfChanged(
+        StandalonePaths paths,
+        Action<string>? logInfo = null)
+    {
+        if (paths == null)
+        {
+            return false;
+        }
+        paths.FillFallbacks();
+        string? gameDir = paths.GameDir;
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return false;
+        }
+
+        string? currentFp = ComputeGameAssemblyFingerprint(gameDir);
+        if (string.IsNullOrEmpty(currentFp))
+        {
+            return false;
+        }
+
+        try
+        {
+            JsonObject manifest = LoadManifestOrDefault(paths);
+            string? prevFp = StandaloneJsonHelper.GetString(manifest, "last_game_assembly_fingerprint");
+
+            // Upgrade from v1.1.1 (no baseline fingerprint yet): silently initialize without false positive!
+            if (string.IsNullOrWhiteSpace(prevFp))
+            {
+                manifest["last_game_assembly_fingerprint"] = currentFp;
+                StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
+                return false;
+            }
+
+            if (string.Equals(prevFp, currentFp, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            manifest["last_game_assembly_fingerprint"] = currentFp;
+            StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
+
+            string hashPath = Path.Combine(gameDir!, "BepInEx", "interop", "assembly-hash.txt");
+            if (!File.Exists(hashPath))
+            {
+                return false;
+            }
+
+            double ageSec = (DateTime.UtcNow - File.GetLastWriteTimeUtc(hashPath)).TotalSeconds;
+            if (ageSec < -30.0 || ageSec > 180.0)
+            {
+                return false;
+            }
+
+            var notice = new InteropRebuiltNotice
+            {
+                PreviousFingerprint = prevFp!,
+                CurrentFingerprint = currentFp!,
+                DetectedAtUtc = StandaloneJsonHelper.NowIsoUtc(),
+                AssemblyHashAgeSeconds = Math.Max(0L, (long)Math.Round(ageSec)),
+                Message = "检测到《不问凡尘》本体已更新，运行底座缓存已自动重建完成，后续启动将恢复秒开。",
+            };
+            StandaloneJsonHelper.AtomicWriteJson(GetInteropRebuiltNoticePath(paths), notice.ToJsonObject());
+            logInfo?.Invoke("Recorded one-shot interop_rebuilt_notice.json after GameAssembly.dll update.");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryConsumeInteropRebuiltNotice(StandalonePaths paths, out InteropRebuiltNotice? notice)
+    {
+        notice = null;
+        if (paths == null)
+        {
+            return false;
+        }
+        string noticePath = GetInteropRebuiltNoticePath(paths);
+        if (!File.Exists(noticePath))
+        {
+            return false;
+        }
+        try
+        {
+            JsonObject? obj = StandaloneJsonHelper.TryParseJsonObjectFile(noticePath);
+            if (obj != null)
+            {
+                notice = new InteropRebuiltNotice
+                {
+                    PreviousFingerprint = StandaloneJsonHelper.GetString(obj, "previous_fingerprint") ?? "",
+                    CurrentFingerprint = StandaloneJsonHelper.GetString(obj, "current_fingerprint") ?? "",
+                    DetectedAtUtc = StandaloneJsonHelper.GetString(obj, "detected_at_utc") ?? "",
+                    AssemblyHashAgeSeconds = StandaloneJsonHelper.GetLong(obj, "assembly_hash_age_seconds", 0),
+                    Message = StandaloneJsonHelper.GetString(obj, "message")
+                              ?? "检测到《不问凡尘》本体已更新，运行底座缓存已自动重建完成，后续启动将恢复秒开。",
+                };
+            }
+        }
+        catch
+        {
+            notice = null;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(noticePath))
+                {
+                    File.Delete(noticePath);
+                }
+            }
+            catch
+            {
+                // Best effort delete so notice is one-shot
+            }
+        }
+        return notice != null;
     }
 
     public static string? ComputeGameAssemblyHash(string? gameDir)

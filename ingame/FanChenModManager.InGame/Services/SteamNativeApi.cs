@@ -132,6 +132,9 @@ public static class SteamNativeApi
     public const int DetailsOffsetTotalFilesSize = 9776;
 
     private static volatile bool _nativeUnavailable;
+    private static volatile bool _friendsV018Missing;
+    private static volatile bool _friendsV017Missing;
+    private static volatile bool _personaNameExportsMissing;
 
     // 1. Interface Accessors
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -142,6 +145,9 @@ public static class SteamNativeApi
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr SteamAPI_SteamFriends_v018();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr SteamAPI_SteamFriends_v017();
 
     // 2. 1-Click Subscribe / Unsubscribe / Download / Real-time Progress
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -284,12 +290,24 @@ public static class SteamNativeApi
     [return: MarshalAs(UnmanagedType.I1)]
     public static extern bool SteamAPI_ISteamUtils_IsOverlayEnabled(IntPtr self);
 
-    // 5. Steam In-Game Web Overlay (ISteamFriends)
+    // 5. Steam In-Game Web Overlay & Persona Resolution (ISteamFriends)
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage(
         IntPtr self,
         IntPtr pchURLUtf8,
         int eMode);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr SteamAPI_ISteamFriends_GetFriendPersonaName(
+        IntPtr self,
+        ulong steamIDFriend);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    public static extern bool SteamAPI_ISteamFriends_RequestUserInformation(
+        IntPtr self,
+        ulong steamIDUser,
+        [MarshalAs(UnmanagedType.I1)] bool bRequireNameOnly);
 
     public static IntPtr AllocUtf8(string? text)
     {
@@ -377,6 +395,9 @@ public static class SteamNativeApi
         }
     }
 
+    /// <summary>
+    /// Resolves ISteamFriends with automatic version fallback (v018 -> v017) without crashing on SDK minor bumps.
+    /// </summary>
     public static bool TryGetFriendsInterface(out IntPtr friendsPtr)
     {
         friendsPtr = IntPtr.Zero;
@@ -385,20 +406,142 @@ public static class SteamNativeApi
             return false;
         }
 
+        if (!_friendsV018Missing)
+        {
+            try
+            {
+                friendsPtr = SteamAPI_SteamFriends_v018();
+                if (friendsPtr != IntPtr.Zero)
+                {
+                    return true;
+                }
+            }
+            catch (DllNotFoundException)
+            {
+                _nativeUnavailable = true;
+                return false;
+            }
+            catch (BadImageFormatException)
+            {
+                _nativeUnavailable = true;
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _friendsV018Missing = true;
+            }
+            catch
+            {
+                // Try v017 fallback
+            }
+        }
+
+        if (!_friendsV017Missing)
+        {
+            try
+            {
+                friendsPtr = SteamAPI_SteamFriends_v017();
+                if (friendsPtr != IntPtr.Zero)
+                {
+                    return true;
+                }
+            }
+            catch (DllNotFoundException)
+            {
+                _nativeUnavailable = true;
+                return false;
+            }
+            catch (BadImageFormatException)
+            {
+                _nativeUnavailable = true;
+                return false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _friendsV017Missing = true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves a Steam author's display nickname via ISteamFriends_GetFriendPersonaName.
+    /// Filters empty strings, "[unknown]", and pure numeric IDs; on miss calls RequestUserInformation(id, true)
+    /// so subsequent ticks/refreshes can resolve the cached persona name.
+    /// </summary>
+    public static bool TryGetPersonaName(ulong steamId64, out string personaName)
+    {
+        personaName = "";
+        if (steamId64 == 0UL || _personaNameExportsMissing || !TryGetFriendsInterface(out IntPtr friendsPtr))
+        {
+            return false;
+        }
+
         try
         {
-            friendsPtr = SteamAPI_SteamFriends_v018();
-            return friendsPtr != IntPtr.Zero;
+            IntPtr namePtr = SteamAPI_ISteamFriends_GetFriendPersonaName(friendsPtr, steamId64);
+            string raw = namePtr != IntPtr.Zero ? ReadUtf8(namePtr, 0, 256).Trim() : "";
+
+            if (IsValidPersonaDisplayName(raw))
+            {
+                personaName = raw;
+                return true;
+            }
+
+            // Trigger async Steam client persona hydration (name-only, low overhead)
+            SteamAPI_ISteamFriends_RequestUserInformation(friendsPtr, steamId64, bRequireNameOnly: true);
+            return false;
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        catch (DllNotFoundException)
         {
             _nativeUnavailable = true;
+            return false;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _personaNameExportsMissing = true;
             return false;
         }
         catch
         {
             return false;
         }
+    }
+
+    public static bool IsValidPersonaDisplayName(string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        string trimmed = candidate!.Trim();
+        if (trimmed.Equals("[unknown]", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool allDigits = true;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (trimmed[i] < '0' || trimmed[i] > '9')
+            {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits && trimmed.Length >= 8)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     public static bool IsSteamAvailable()
@@ -681,7 +824,8 @@ public static class SteamNativeApi
         string[]? requiredTags,
         string[]? excludedTags,
         out ulong queryHandle,
-        out ulong apiCallHandle)
+        out ulong apiCallHandle,
+        bool returnLongDescription = false)
     {
         queryHandle = InvalidQueryHandle;
         apiCallHandle = InvalidApiCall;
@@ -706,7 +850,8 @@ public static class SteamNativeApi
                 return false;
             }
 
-            SteamAPI_ISteamUGC_SetReturnLongDescription(ugcPtr, handle, true);
+            // Browse list queries default to short descriptions (false) to slash Steam IPC payload size
+            SteamAPI_ISteamUGC_SetReturnLongDescription(ugcPtr, handle, returnLongDescription);
 
             if (queryType == EUGCQuery.k_EUGCQuery_RankedByTrend && trendDays > 0)
             {

@@ -3,7 +3,7 @@ using BepInEx.Preloader.Core.Patching;
 
 namespace FanChenModManager.Patcher;
 
-[PatcherPluginInfo("com.fanchen.modmanager.patcher", "FanChenModManager.Patcher", "2.0.0")]
+[PatcherPluginInfo("com.fanchen.modmanager.patcher", "FanChenModManager.Patcher", "1.2.0")]
 public sealed class FanChenPreloaderPatcher : BasePatcher
 {
     public override void Initialize()

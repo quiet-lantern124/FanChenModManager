@@ -295,6 +295,11 @@ public static class PendingOpsApplier
                 sp,
                 logInfo: m => Info(result, logInfo, m),
                 logWarn: m => Warn(result, logWarn, m));
+
+            // Record one-shot interop_rebuilt_notice.json if GameAssembly.dll changed & BepInEx recently rebuilt interop
+            StandaloneFullDeployer.RecordInteropRebuiltNoticeIfChanged(
+                sp,
+                logInfo: m => Info(result, logInfo, m));
         }
         catch (Exception ex)
         {

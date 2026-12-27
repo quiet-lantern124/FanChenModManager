@@ -37,6 +37,8 @@ public sealed class ModNpcPreviewItem
 public sealed class CatalogModEntry
 {
     public string Id { get; set; } = "";
+    public string Source { get; set; } = "workshop";
+    public string? WorkshopId { get; set; }
     public string? RuleId { get; set; }
     public string? BepInExGuid { get; set; }
     public string Name { get; set; } = "";

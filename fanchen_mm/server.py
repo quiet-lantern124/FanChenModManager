@@ -1,8 +1,9 @@
-"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.1.1.
+"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.2.0.
 
 Pure Python 3.12 standard library only (http.server.ThreadingHTTPServer).
 Exposes full local mod management, in-game bridge coordination, AI gateway,
-and Steam Workshop browse, details, and SSRF-guarded thumbnail proxy endpoints.
+profile share codes, prerequisite diagnostics, and Steam Workshop browse, details,
+and SSRF-guarded thumbnail proxy endpoints.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from .config_sync import (
 )
 
 APP_NAME = "凡尘模组盒子"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 STEAM_APP_ID = "4209920"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18760
@@ -547,6 +548,9 @@ class AppContext:
                 "dirty_state": dirty_state,
                 "preferences": prefs,
                 "auto_backup_on_launch": prefs["auto_backup_on_launch"],
+                "interop_rebuild_pending": bool(game.get("interop_rebuild_pending", False)),
+                "interop_stale_reason": str(game.get("interop_stale_reason") or ""),
+                "interop_stale_message": str(game.get("interop_stale_message") or ""),
                 "ingame_bridge": self.get_ingame_bridge_status(game_status=game, state=state),
                 "game": game,
                 "gateway": self.gateway.get_status(),
@@ -1165,6 +1169,7 @@ class AppContext:
                 matched_fix.get("params") if isinstance(matched_fix.get("params"), dict) else {}
             )
 
+            extra_fix_fields: dict[str, Any] = {}
             is_ai_sync = (
                 kind == "sync_ai_gateway"
                 or resolved_fix_id in ("sync_ai_gateway", "fix_ai_url_whitespace")
@@ -1177,18 +1182,49 @@ class AppContext:
                 sync_to_local_gateway(self.paths, gateway_url=target_url)
                 ok_bool = True
                 msg = "已自动清除 AI 接口地址首尾空格并保存。"
+                extra_fix_fields["kind"] = "sync_ai_gateway"
             else:
+                if kind == "subscribe_workshop":
+                    raw_wid = str(params.get("workshop_id") or "").strip()
+                    if not raw_wid.isdigit():
+                        raise ValueError("无效的创意工坊 ID（必须为纯数字），已拒绝订阅链接构造。")
+                    params = {
+                        **params,
+                        "workshop_id": raw_wid,
+                        "url": f"https://steamcommunity.com/sharedfiles/filedetails/?id={raw_wid}",
+                    }
+                call_params = dict(params)
+                if kind and not call_params.get("kind"):
+                    call_params["kind"] = kind
                 res = _to_plain(
                     deployer.apply_conflict_fix(
                         self.paths,
                         conflict_id,
                         resolved_fix_id,
-                        params=params,
+                        params=call_params,
                     )
                 )
                 if isinstance(res, dict):
                     ok_bool = bool(res.get("ok", res.get("success", True)))
                     msg = str(res.get("message") or ("已应用自动修复" if ok_bool else "自动修复未成功"))
+                    res_kind = str(res.get("kind") or kind or "")
+                    if res_kind:
+                        extra_fix_fields["kind"] = res_kind
+                    if res.get("fix_id") or resolved_fix_id:
+                        extra_fix_fields["fix_id"] = str(res.get("fix_id") or resolved_fix_id)
+                    if res_kind == "subscribe_workshop":
+                        wid_val = str(res.get("workshop_id") or params.get("workshop_id") or "").strip()
+                        if not wid_val.isdigit():
+                            raise ValueError("无效的创意工坊 ID（必须为纯数字）。")
+                        extra_fix_fields["workshop_id"] = wid_val
+                        extra_fix_fields["url"] = f"https://steamcommunity.com/sharedfiles/filedetails/?id={wid_val}"
+                        extra_fix_fields["steam_url"] = f"steam://url/CommunityFilePage/{wid_val}"
+                        if res.get("name") or params.get("name"):
+                            extra_fix_fields["name"] = str(res.get("name") or params.get("name"))
+                    else:
+                        for copy_key in ("workshop_id", "url", "steam_url", "mod_id", "enabled_mod_ids", "name", "requires_restart"):
+                            if copy_key in res and res[copy_key] is not None:
+                                extra_fix_fields[copy_key] = res[copy_key]
                 else:
                     ok_bool = True
                     msg = "已应用自动修复"
@@ -1202,6 +1238,7 @@ class AppContext:
                 "ok": ok_bool,
                 "success": ok_bool,
                 "message": msg,
+                **extra_fix_fields,
                 "mods": _to_plain(mods),
                 "conflicts": _to_plain(conflicts),
                 "status": status,
@@ -1870,10 +1907,129 @@ class AppContext:
 
         return {"ok": True, "success": True, "gateway": status, **status}
 
+    # ------------------------------------------------------------------
+    # Profile Share Codes (FCMM2: / FCMM1:)
+    # ------------------------------------------------------------------
+    def export_profile_share_code(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .share_code import export_share_code
+
+        raw_name = payload.get("profile_name")
+        profile_name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else None
+        include_cfg_overrides = bool(payload.get("include_cfg_overrides", False))
+
+        with self._lock:
+            res = export_share_code(
+                self.paths,
+                profile_name=profile_name,
+                include_cfg_overrides=include_cfg_overrides,
+            )
+            preview = str(res.get("short_preview") or "")
+            stats = dict(res.get("stats") or {})
+            return {
+                "ok": True,
+                "success": True,
+                "share_code": res["share_code"],
+                "preview": preview,
+                "short_preview": preview,
+                "length": int(res.get("length") or len(res["share_code"])),
+                "payload": res["payload"],
+                "summary": stats,
+                "stats": stats,
+            }
+
+    def decode_profile_share_code(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .share_code import preflight_share_code
+
+        code = str(payload.get("code") or payload.get("share_code") or "").strip()
+        if not code:
+            raise ValueError("请提供以 FCMM2: 或 FCMM1: 开头的方案分享码。")
+        online_check = bool(payload.get("online_check", True))
+
+        with self._lock:
+            res = preflight_share_code(
+                self.paths,
+                code,
+                online_check=online_check,
+                opener=self.workshop_opener,
+            )
+            preview = str(res.get("short_preview") or "")
+            summary = {
+                "installed_count": len(res.get("installed") or []),
+                "to_subscribe_count": len(res.get("to_subscribe") or []),
+                "unavailable_count": len(res.get("unavailable_or_private_skip") or []),
+                "updated_count": len(res.get("updated_version_hint") or []),
+                "local_hint_count": len(res.get("local_mods_hint") or []),
+                "cfg_override_count": int(res.get("cfg_override_count") or 0),
+            }
+            return {
+                "ok": True,
+                "success": True,
+                "preview": preview,
+                "short_preview": preview,
+                "payload": res["payload"],
+                "online_checked": bool(res.get("online_checked", False)),
+                "online_error": str(res.get("online_error") or ""),
+                "installed": res.get("installed") or [],
+                "to_subscribe": res.get("to_subscribe") or [],
+                "unavailable_or_private_skip": res.get("unavailable_or_private_skip") or [],
+                "updated_version_hint": res.get("updated_version_hint") or [],
+                "local_mods_hint": res.get("local_mods_hint") or [],
+                "cfg_override_count": int(res.get("cfg_override_count") or 0),
+                "cfg_override_files": res.get("cfg_override_files") or [],
+                "summary": summary,
+            }
+
+    def import_profile_share_code(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .share_code import import_share_code
+
+        code = str(payload.get("code") or payload.get("share_code") or "").strip()
+        if not code:
+            raise ValueError("请提供以 FCMM2: 或 FCMM1: 开头的方案分享码。")
+        apply_cfg_overrides = bool(payload.get("apply_cfg_overrides", False))
+        raw_name = payload.get("profile_name")
+        profile_name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else None
+        online_check = bool(payload.get("online_check", False))
+
+        with self._lock:
+            res = import_share_code(
+                self.paths,
+                code,
+                apply_cfg_overrides=apply_cfg_overrides,
+                profile_name=profile_name,
+                online_check=online_check,
+                opener=self.workshop_opener,
+            )
+            self._invalidate_mods_cache()
+            mods, conflicts, profiles, state = self.scan_bundle()
+            self._sync_ingame_catalog(mods=mods, state=state, sync_to_game_dir=False)
+            dirty_state = self._compute_dirty(mods, state)
+            return {
+                **res,
+                "ok": True,
+                "success": True,
+                "active_profile": str(state.get("active_profile") or res.get("profile_name") or ""),
+                "profiles": _to_plain(profiles),
+                "mods": _to_plain(mods),
+                "conflicts": _to_plain(conflicts),
+                "dirty_state": dirty_state,
+            }
+
     def launch_game(self, mode: str = "steam", auto_backup: bool | None = None, dry_run: bool = False) -> dict[str, Any]:
+        from .paths import check_interop_stale
+
         clean_mode = str(mode or "steam").strip().lower()
         if clean_mode not in ("steam", "direct"):
             raise ValueError(f"不支持的启动方式: {clean_mode}")
+
+        interop_info = check_interop_stale(
+            getattr(self.paths, "game_dir", None),
+            manager_data_dir=getattr(self.paths, "data_dir", None),
+        )
+        interop_fields = {
+            "interop_rebuild_pending": bool(interop_info.get("stale", False)),
+            "interop_stale_reason": str(interop_info.get("reason") or ""),
+            "interop_stale_message": str(interop_info.get("message") or ""),
+        }
 
         should_backup = (
             bool(auto_backup)
@@ -1903,7 +2059,14 @@ class AppContext:
         if clean_mode == "steam":
             uri = f"steam://rungameid/{STEAM_APP_ID}"
             if dry_run:
-                out = {"ok": True, "success": True, "mode": "steam", "target": uri, "message": f"[演练] 将通过 Steam 启动 {uri}"}
+                out = {
+                    "ok": True,
+                    "success": True,
+                    "mode": "steam",
+                    "target": uri,
+                    "message": f"[演练] 将通过 Steam 启动 {uri}",
+                    **interop_fields,
+                }
                 if backup_info is not None:
                     out["backup"] = backup_info
                 return out
@@ -1911,13 +2074,34 @@ class AppContext:
                 if sys.platform == "win32":
                     os.startfile(uri)  # type: ignore[attr-defined]
                 else:
-                    return {"ok": False, "success": False, "mode": "steam", "target": uri, "message": "当前非 Windows 环境，无法调用 steam:// 协议。"}
-                out = {"ok": True, "success": True, "mode": "steam", "target": uri, "message": "已请求 Steam 启动《不问凡尘》。"}
+                    return {
+                        "ok": False,
+                        "success": False,
+                        "mode": "steam",
+                        "target": uri,
+                        "message": "当前非 Windows 环境，无法调用 steam:// 协议。",
+                        **interop_fields,
+                    }
+                out = {
+                    "ok": True,
+                    "success": True,
+                    "mode": "steam",
+                    "target": uri,
+                    "message": "已请求 Steam 启动《不问凡尘》。",
+                    **interop_fields,
+                }
                 if backup_info is not None:
                     out["backup"] = backup_info
                 return out
             except Exception as exc:
-                return {"ok": False, "success": False, "mode": "steam", "target": uri, "message": f"通过 Steam 启动失败: {exc}"}
+                return {
+                    "ok": False,
+                    "success": False,
+                    "mode": "steam",
+                    "target": uri,
+                    "message": f"通过 Steam 启动失败: {exc}",
+                    **interop_fields,
+                }
 
         # direct mode
         game_dir = getattr(self.paths, "game_dir", None)
@@ -1929,20 +2113,42 @@ class AppContext:
                 "mode": "direct",
                 "target": str(exe_path) if exe_path else "",
                 "message": "未找到游戏主程序 WorldApart.exe，请先在「高级设置 → 路径与规则库」中核对游戏目录。",
+                **interop_fields,
             }
         if dry_run:
-            out = {"ok": True, "success": True, "mode": "direct", "target": str(exe_path), "message": f"[演练] 将直接启动 {exe_path}"}
+            out = {
+                "ok": True,
+                "success": True,
+                "mode": "direct",
+                "target": str(exe_path),
+                "message": f"[演练] 将直接启动 {exe_path}",
+                **interop_fields,
+            }
             if backup_info is not None:
                 out["backup"] = backup_info
             return out
         try:
             subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
-            out = {"ok": True, "success": True, "mode": "direct", "target": str(exe_path), "message": "已直接启动 WorldApart.exe。"}
+            out = {
+                "ok": True,
+                "success": True,
+                "mode": "direct",
+                "target": str(exe_path),
+                "message": "已直接启动 WorldApart.exe。",
+                **interop_fields,
+            }
             if backup_info is not None:
                 out["backup"] = backup_info
             return out
         except Exception as exc:
-            return {"ok": False, "success": False, "mode": "direct", "target": str(exe_path), "message": f"直接启动失败: {exc}"}
+            return {
+                "ok": False,
+                "success": False,
+                "mode": "direct",
+                "target": str(exe_path),
+                "message": f"直接启动失败: {exc}",
+                **interop_fields,
+            }
 
 
 class FanChenHTTPServer(ThreadingHTTPServer):
@@ -2322,6 +2528,12 @@ def _make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, ctx.apply_profile(body.get("name", "")))
                 elif route == "/api/profiles/delete":
                     self._send_json(200, ctx.delete_profile(body.get("name", "")))
+                elif route == "/api/profiles/share/export":
+                    self._send_json(200, ctx.export_profile_share_code(body))
+                elif route == "/api/profiles/share/decode":
+                    self._send_json(200, ctx.decode_profile_share_code(body))
+                elif route == "/api/profiles/share/import":
+                    self._send_json(200, ctx.import_profile_share_code(body))
                 elif route == "/api/backups/create":
                     self._send_json(200, ctx.create_backup_snapshot(body))
                 elif route == "/api/backups/restore":
@@ -2340,7 +2552,7 @@ def _make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 elif route == "/api/ai/logs/clear":
                     ctx.gateway.clear_logs()
                     self._send_json(200, {"ok": True, "success": True, "logs": []})
-                elif route == "/api/launch":
+                elif route == "/api/launch" or route == "/api/game/launch":
                     auto_bkp = body.get("auto_backup") if "auto_backup" in body else None
                     res = ctx.launch_game(
                         mode=str(body.get("mode", "steam")),

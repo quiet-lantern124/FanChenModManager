@@ -776,6 +776,34 @@ public sealed class StandalonePreloaderSyncResult
     public List<string> Warnings { get; } = new();
 }
 
+public sealed class InteropRebuiltNotice
+{
+    public string PreviousFingerprint { get; set; } = "";
+    public string CurrentFingerprint { get; set; } = "";
+    public string DetectedAtUtc { get; set; } = "";
+    public long AssemblyHashAgeSeconds { get; set; }
+    public string Message { get; set; } = "检测到《不问凡尘》本体已更新，运行底座缓存已自动重建完成，后续启动将恢复秒开。";
+
+    public JsonObject ToJsonObject() => new()
+    {
+        ["previous_fingerprint"] = PreviousFingerprint,
+        ["current_fingerprint"] = CurrentFingerprint,
+        ["detected_at_utc"] = DetectedAtUtc,
+        ["assembly_hash_age_seconds"] = AssemblyHashAgeSeconds,
+        ["message"] = Message,
+    };
+}
+
+public sealed class WorkshopPreflightRemoteInfo
+{
+    public ulong PublishedFileId { get; set; }
+    public bool Available { get; set; }
+    public int ResultCode { get; set; }
+    public string Title { get; set; } = "";
+    public long TimeUpdated { get; set; }
+    public string PreviewUrl { get; set; } = "";
+}
+
 public sealed class StandaloneReasoningEffortOption
 {
     public string Value { get; init; } = "";
@@ -1104,6 +1132,34 @@ public static class StandaloneJsonHelper
                 return (int)lv;
             }
             if (v.TryGetValue<string>(out string? s) && int.TryParse(s, out int parsed))
+            {
+                return parsed;
+            }
+        }
+        return fallback;
+    }
+
+    public static long GetLong(JsonObject? obj, string key, long fallback)
+    {
+        if (obj == null || !obj.TryGetPropertyValue(key, out JsonNode? n) || n == null)
+        {
+            return fallback;
+        }
+        if (n is JsonValue v)
+        {
+            if (v.TryGetValue<long>(out long lv))
+            {
+                return lv;
+            }
+            if (v.TryGetValue<int>(out int iv))
+            {
+                return iv;
+            }
+            if (v.TryGetValue<double>(out double dv))
+            {
+                return (long)dv;
+            }
+            if (v.TryGetValue<string>(out string? s) && long.TryParse(s, out long parsed))
             {
                 return parsed;
             }

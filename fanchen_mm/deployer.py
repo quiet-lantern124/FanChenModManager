@@ -32,8 +32,10 @@ from .paths import (
     PROJECT_ROOT,
     check_ingame_bridge_outdated,
     check_ingame_prebuilt_ready,
+    compute_game_assembly_fingerprint,
     compute_game_assembly_hash,
     get_game_status,
+    is_interop_already_fresh,
     is_process_running,
 )
 from .scanner import (
@@ -52,7 +54,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.1.1"
+_DEFAULT_SELF_RELEASE_VERSION = "1.2.0"
 
 _BASELINE_ROOT_FILES = {
     "winhttp.dll",
@@ -2057,9 +2059,13 @@ def deploy_mods(
     last_hash = manifest.get("last_game_assembly_hash")
     interop_dir = paths.game_dir / "BepInEx" / "interop"
     status = get_game_status(paths)
-    if interop_dir.is_dir() and (
-        (last_hash and current_hash and last_hash != current_hash)
-        or status.get("interop_stale")
+    if (
+        interop_dir.is_dir()
+        and not is_interop_already_fresh(paths.game_dir)
+        and (
+            (last_hash and current_hash and last_hash != current_hash)
+            or status.get("interop_stale")
+        )
     ):
         shutil.rmtree(interop_dir)
         result.interop_cleaned = True
@@ -2201,6 +2207,9 @@ def deploy_mods(
     manifest["deployed_mods"] = deployed_manifest_mods
     manifest["contract_refs"] = contract_refs
     manifest["last_game_assembly_hash"] = current_hash
+    ga_fp = compute_game_assembly_fingerprint(paths.game_dir)
+    if ga_fp:
+        manifest["last_game_assembly_fingerprint"] = ga_fp
     manifest["last_deployed_at"] = _now_iso()
     save_manifest(paths, manifest)
 
@@ -2461,6 +2470,44 @@ def apply_conflict_fix(
             "kind": kind,
             "fix_id": chosen_fix.get("fix_id"),
             "message": msg,
+        }
+
+    if kind == "enable_mod":
+        to_enable = [str(x) for x in fix_params.get("enable_mod_ids", []) if str(x).strip()]
+        if not to_enable and fix_params.get("mod_id"):
+            to_enable = [str(fix_params["mod_id"])]
+        for mid in to_enable:
+            state.setdefault("enabled_mods", {})[mid] = True
+            mod_obj = next((m for m in mods if m.id == mid), None)
+            with _scoped_game_dir(paths.game_dir):
+                running = is_game_running()
+            if mod_obj is not None and paths.game_dir is not None and not running:
+                _toggle_installed_plugin_dlls(paths.game_dir, mod_obj, enable=True, rules=rules)
+        save_state(paths, state)
+        return {
+            "ok": True,
+            "success": True,
+            "kind": kind,
+            "fix_id": chosen_fix.get("fix_id"),
+            "enabled_mod_ids": to_enable,
+            "message": f"已启用前置模组（{', '.join(to_enable)}），请点击「应用变更」使其生效。",
+        }
+
+    if kind == "subscribe_workshop":
+        wid = str(fix_params.get("workshop_id") or "").strip()
+        if not wid.isdigit():
+            raise ValueError(f"无效的 Steam 创意工坊 ID: {wid}")
+        ws_url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"
+        steam_url = f"steam://url/CommunityFilePage/{wid}"
+        return {
+            "ok": True,
+            "success": True,
+            "kind": kind,
+            "fix_id": chosen_fix.get("fix_id"),
+            "workshop_id": wid,
+            "url": ws_url,
+            "steam_url": steam_url,
+            "message": f"请在 Steam 创意工坊订阅前置模组（ID: {wid}）。",
         }
 
     if kind == "disable_mod":

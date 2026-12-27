@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 using UnityEngine.UI;
@@ -7,18 +9,28 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.Services;
 
 /// <summary>
-/// Thread-safe asynchronous Steam Workshop thumbnail cache for IL2CPP UGUI.
-/// Appends ?imw=180&amp;imh=180&amp;ima=fit on images.steamusercontent.com URLs,
-/// downloads raw image bytes on background Task.Run threads, decodes Texture2D + Sprite
-/// strictly on the Unity main thread inside TickMainThreadQueue(), prevents #FFFFFF white
-/// placeholder flashes via dark warm-obsidian PlaceholderTint (#1C1915), and enforces a 64-sprite
-/// LRU cache that explicitly calls UnityEngine.Object.Destroy on evicted textures.
+/// Thread-safe asynchronous Steam Workshop thumbnail cache for IL2CPP UGUI (v1.2.0).
+/// Features:
+/// - Appends ?imw=180&amp;imh=180&amp;ima=fit on images.steamusercontent.com URLs
+/// - 8-way concurrent background download (SemaphoreSlim(8, 8))
+/// - 50 MB persistent disk LRU cache under EffectiveManagerDataDir/thumbs (SHA256[:24].img)
+///   with atomic writes (*.tmp.&lt;guid&gt; + File.Move overwrite) and throttled background trim to 40 MB
+/// - ZERO main-thread disk I/O or directory scanning; all disk read/write/prune executes inside Task.Run
+/// - Dark warm-obsidian PlaceholderTint (#1C1915) preventing #FFFFFF white flashes
+/// - 64-sprite in-memory LRU cache explicitly calling UnityEngine.Object.Destroy on evicted textures
+/// - Top-12 background thumbnail prefetch via PrefetchThumbnails(...)
 /// </summary>
 public sealed class WorkshopThumbnailCache
 {
     public const int MaxCachedSprites = 64;
     public const int DefaultThumbSize = 180;
+    public const int DefaultMaxUploadsPerFrame = 5;
+    public const int DefaultPrefetchCount = 12;
+    public const long MaxDiskCacheBytes = 50L * 1024L * 1024L;
+    public const long TrimTargetDiskCacheBytes = 40L * 1024L * 1024L;
+
     private const int MaxDownloadBytes = 8 * 1024 * 1024;
+    private const int PruneEveryNWrites = 12;
 
     public const float PlaceholderTintR = 0.11f;
     public const float PlaceholderTintG = 0.098f;
@@ -61,12 +73,15 @@ public sealed class WorkshopThumbnailCache
 
     private readonly Lazy<HttpClient> _lazyHttpClient;
     private HttpClient Http => _lazyHttpClient.Value;
-    private readonly SemaphoreSlim _downloadConcurrency = new(4, 4);
+    private readonly SemaphoreSlim _downloadConcurrency = new(8, 8);
 
     // Main-thread-only LRU structures
     private readonly Dictionary<string, LinkedListNode<LruEntry>> _lruMap = new(StringComparer.Ordinal);
     private readonly LinkedList<LruEntry> _lruList = new();
-    private readonly HashSet<string> _failedKeys = new(StringComparer.Ordinal);
+
+    // Thread-safe fast mirrors so PrefetchThumbnails can run safely from any thread without locking _lruMap
+    private readonly ConcurrentDictionary<string, byte> _ramCachedKeys = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _failedKeys = new(StringComparer.Ordinal);
 
     // Cross-thread coordination
     private readonly object _inflightLock = new();
@@ -75,6 +90,17 @@ public sealed class WorkshopThumbnailCache
 
     // Tracks latest URL bound to a UGUI Image instance ID so recycled/scrolled cards ignore stale callbacks
     private readonly Dictionary<int, string> _boundKeyByImageId = new();
+
+    // Background disk cache prune throttling
+    private int _diskWriteCounter;
+    private int _pruneInFlight;
+    private long _lastPruneUtcTicks;
+
+    /// <summary>
+    /// Optional explicit thumbs/ cache directory override for isolated unit tests.
+    /// When null/empty, resolves Path.Combine(EffectiveManagerDataDir, "thumbs").
+    /// </summary>
+    public string? DiskCacheDirectoryOverride { get; set; }
 
     private WorkshopThumbnailCache()
     {
@@ -92,7 +118,7 @@ public sealed class WorkshopThumbnailCache
             };
             client.DefaultRequestHeaders.TryAddWithoutValidation(
                 "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FanChenModManager/1.0");
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FanChenModManager/1.2");
             return client;
         }, LazyThreadSafetyMode.ExecutionAndPublication);
     }
@@ -192,6 +218,16 @@ public sealed class WorkshopThumbnailCache
         return trimmed;
     }
 
+    /// <summary>
+    /// Deterministic path-traversal-proof cache file name: SHA256(normalizedUrl)[:24] + ".img".
+    /// </summary>
+    public static string ComputeDiskCacheFileName(string normalizedUrl)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedUrl ?? ""));
+        string hex = Convert.ToHexString(hash).ToLowerInvariant();
+        return hex[..24] + ".img";
+    }
+
     public bool TryGetCachedSprite(
         string? previewUrl,
         out Sprite? sprite,
@@ -209,7 +245,62 @@ public sealed class WorkshopThumbnailCache
     }
 
     /// <summary>
-    /// Requests an asynchronous Workshop thumbnail and invokes <paramref name="onLoaded"/> strictly on the Unity main thread.
+    /// Thread-safe background prefetch for the first <paramref name="maxCount"/> (default 12) uncached thumbnails.
+    /// Skips URLs already cached in RAM, currently in-flight, or previously failed.
+    /// </summary>
+    public void PrefetchThumbnails(
+        IEnumerable<string?>? previewUrls,
+        int maxCount = DefaultPrefetchCount,
+        int targetWidth = DefaultThumbSize,
+        int targetHeight = DefaultThumbSize)
+    {
+        if (previewUrls == null || maxCount <= 0)
+        {
+            return;
+        }
+
+        int scheduled = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string? rawUrl in previewUrls)
+        {
+            if (scheduled >= maxCount)
+            {
+                break;
+            }
+
+            string normalized = NormalizeThumbnailUrl(rawUrl, targetWidth, targetHeight);
+            if (string.IsNullOrEmpty(normalized) || !seen.Add(normalized))
+            {
+                continue;
+            }
+
+            if (_ramCachedKeys.ContainsKey(normalized) || _failedKeys.ContainsKey(normalized))
+            {
+                continue;
+            }
+
+            bool shouldLaunch = false;
+            lock (_inflightLock)
+            {
+                if (!_inflightCallbacks.ContainsKey(normalized))
+                {
+                    _inflightCallbacks[normalized] = new List<Action<Sprite?>>(1);
+                    shouldLaunch = true;
+                }
+            }
+
+            if (shouldLaunch)
+            {
+                scheduled++;
+                string rawForProxy = rawUrl!.Trim();
+                Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForProxy));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Requests an asynchronous Workshop thumbnail (checking RAM LRU -> off-thread disk cache -> 8-way HTTP CDN)
+    /// and invokes <paramref name="onLoaded"/> strictly on the Unity main thread inside TickMainThreadQueue().
     /// </summary>
     public void RequestThumbnail(
         string? previewUrl,
@@ -230,13 +321,13 @@ public sealed class WorkshopThumbnailCache
             return;
         }
 
-        if (_failedKeys.Contains(normalized))
+        if (_failedKeys.ContainsKey(normalized))
         {
             onLoaded?.Invoke(null);
             return;
         }
 
-        bool shouldStartDownload = false;
+        bool shouldStartWorker = false;
         lock (_inflightLock)
         {
             if (_inflightCallbacks.TryGetValue(normalized, out List<Action<Sprite?>>? list))
@@ -254,21 +345,21 @@ public sealed class WorkshopThumbnailCache
                     callbacks.Add(onLoaded);
                 }
                 _inflightCallbacks[normalized] = callbacks;
-                shouldStartDownload = true;
+                shouldStartWorker = true;
             }
         }
 
-        if (shouldStartDownload)
+        if (shouldStartWorker)
         {
             string rawForDesktopProxy = previewUrl!.Trim();
-            Task.Run(() => DownloadBytesWorkerAsync(normalized, rawForDesktopProxy));
+            Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForDesktopProxy));
         }
     }
 
     /// <summary>
     /// Safe helper for binding an async Workshop thumbnail (or local cover file fallback) directly to a UGUI Image.
-    /// Immediately applies dark warm-obsidian PlaceholderTint (#1C1915) whenever not hitting a decoded cached Sprite,
-    /// eliminating #FFFFFF white placeholder squares, and switches to Color.white only when the real Sprite is assigned.
+    /// Performs ZERO synchronous disk I/O on the Unity main thread; immediately applies dark warm-obsidian
+    /// PlaceholderTint (#1C1915) whenever not hitting a decoded RAM Sprite, eliminating #FFFFFF white flashes.
     /// </summary>
     public void BindToImage(
         Image? targetImage,
@@ -285,37 +376,49 @@ public sealed class WorkshopThumbnailCache
 
         int imageId = targetImage.GetInstanceID();
 
-        // 1. Check local disk cover hit first
-        if (!string.IsNullOrWhiteSpace(localFallbackPath) && File.Exists(localFallbackPath))
+        // 1. Check in-memory RAM hit for local cover path (ZERO synchronous disk I/O on main thread)
+        if (!string.IsNullOrWhiteSpace(localFallbackPath))
         {
-            string localKey = $"local:{Path.GetFullPath(localFallbackPath)}";
-            _boundKeyByImageId[imageId] = localKey;
+            string localKey = $"local:{localFallbackPath!.Trim()}";
             if (TryTouchLruOnMainThread(localKey, out Sprite? localCached) && localCached != null)
             {
+                _boundKeyByImageId[imageId] = localKey;
                 AssignRealThumbnailSprite(targetImage, localCached);
                 return;
             }
 
-            try
+            if (!_failedKeys.ContainsKey(localKey))
             {
-                byte[] diskBytes = File.ReadAllBytes(localFallbackPath);
-                Sprite? created = DecodeAndInsertLruOnMainThread(localKey, diskBytes);
-                if (created != null)
-                {
-                    AssignRealThumbnailSprite(targetImage, created);
-                    return;
-                }
-            }
-            catch
-            {
-                // Fall through to remote preview URL
+                _boundKeyByImageId[imageId] = localKey;
+                ApplyDarkPlaceholderImmediate(targetImage, placeholder);
+                RequestLocalFileAsync(
+                    localKey,
+                    localFallbackPath!.Trim(),
+                    previewUrl,
+                    placeholder,
+                    targetImage,
+                    imageId,
+                    targetWidth,
+                    targetHeight);
+                return;
             }
         }
 
+        BindRemoteThumbnailOnMainThread(targetImage, imageId, previewUrl, placeholder, targetWidth, targetHeight);
+    }
+
+    private void BindRemoteThumbnailOnMainThread(
+        Image targetImage,
+        int imageId,
+        string? previewUrl,
+        Sprite? placeholder,
+        int targetWidth,
+        int targetHeight)
+    {
         string normalized = NormalizeThumbnailUrl(previewUrl, targetWidth, targetHeight);
         _boundKeyByImageId[imageId] = normalized;
 
-        // 2. Check immediate in-memory LRU decoded Sprite hit
+        // Immediate in-memory LRU decoded Sprite hit
         if (!string.IsNullOrEmpty(normalized) &&
             TryTouchLruOnMainThread(normalized, out Sprite? hit) &&
             hit != null)
@@ -324,10 +427,10 @@ public sealed class WorkshopThumbnailCache
             return;
         }
 
-        // 3. Not an immediate decoded thumbnail hit: ALWAYS assign dark warm-obsidian placeholder IMMEDIATELY!
+        // Not an immediate decoded thumbnail hit: ALWAYS assign dark warm-obsidian placeholder IMMEDIATELY!
         ApplyDarkPlaceholderImmediate(targetImage, placeholder);
 
-        if (string.IsNullOrEmpty(normalized) || _failedKeys.Contains(normalized))
+        if (string.IsNullOrEmpty(normalized) || _failedKeys.ContainsKey(normalized))
         {
             return;
         }
@@ -355,6 +458,84 @@ public sealed class WorkshopThumbnailCache
             targetHeight);
     }
 
+    private void RequestLocalFileAsync(
+        string localKey,
+        string localPath,
+        string? fallbackRemoteUrl,
+        Sprite? placeholder,
+        Image targetImage,
+        int imageId,
+        int targetWidth,
+        int targetHeight)
+    {
+        Action<Sprite?> onLocalLoaded = loadedSprite =>
+        {
+            if (targetImage == null || targetImage.WasCollected || targetImage.gameObject == null)
+            {
+                _boundKeyByImageId.Remove(imageId);
+                return;
+            }
+            if (!_boundKeyByImageId.TryGetValue(imageId, out string? expectedKey) ||
+                !string.Equals(expectedKey, localKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (loadedSprite != null && !loadedSprite.WasCollected)
+            {
+                AssignRealThumbnailSprite(targetImage, loadedSprite);
+            }
+            else if (!string.IsNullOrWhiteSpace(fallbackRemoteUrl))
+            {
+                BindRemoteThumbnailOnMainThread(targetImage, imageId, fallbackRemoteUrl, placeholder, targetWidth, targetHeight);
+            }
+        };
+
+        bool shouldStart = false;
+        lock (_inflightLock)
+        {
+            if (_inflightCallbacks.TryGetValue(localKey, out List<Action<Sprite?>>? list))
+            {
+                list.Add(onLocalLoaded);
+            }
+            else
+            {
+                _inflightCallbacks[localKey] = new List<Action<Sprite?>>(2) { onLocalLoaded };
+                shouldStart = true;
+            }
+        }
+
+        if (shouldStart)
+        {
+            Task.Run(async () =>
+            {
+                byte[]? bytes = null;
+                try
+                {
+                    if (File.Exists(localPath))
+                    {
+                        var fi = new FileInfo(localPath);
+                        if (fi.Length > 0 && fi.Length <= MaxDownloadBytes)
+                        {
+                            bytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch
+                {
+                    bytes = null;
+                }
+                finally
+                {
+                    _decodeQueue.Enqueue(new MainThreadDecodeJob
+                    {
+                        CacheKey = localKey,
+                        ImageBytes = bytes,
+                    });
+                }
+            });
+        }
+    }
+
     private static void ApplyDarkPlaceholderImmediate(Image targetImage, Sprite? placeholder)
     {
         Sprite effectivePlaceholder = (placeholder != null && !placeholder.WasCollected)
@@ -374,9 +555,9 @@ public sealed class WorkshopThumbnailCache
 
     /// <summary>
     /// Must be called every frame from ModManagerModalHost.Update() on the Unity main thread.
-    /// Decodes downloaded PNG/JPEG byte buffers into Texture2D + Sprite and runs 64-entry LRU eviction.
+    /// Decodes downloaded/disk-loaded PNG/JPEG byte buffers into Texture2D + Sprite and runs 64-entry LRU eviction.
     /// </summary>
-    public void TickMainThreadQueue(int maxUploadsPerFrame = 3)
+    public void TickMainThreadQueue(int maxUploadsPerFrame = DefaultMaxUploadsPerFrame)
     {
         int limit = Math.Max(1, maxUploadsPerFrame);
         int processed = 0;
@@ -393,7 +574,7 @@ public sealed class WorkshopThumbnailCache
 
             if (sprite == null)
             {
-                _failedKeys.Add(job.CacheKey);
+                _failedKeys[job.CacheKey] = 1;
             }
 
             List<Action<Sprite?>>? callbacks = null;
@@ -430,6 +611,7 @@ public sealed class WorkshopThumbnailCache
     public void ClearAll()
     {
         _failedKeys.Clear();
+        _ramCachedKeys.Clear();
         _boundKeyByImageId.Clear();
 
         foreach (LruEntry entry in _lruList)
@@ -440,13 +622,74 @@ public sealed class WorkshopThumbnailCache
         _lruMap.Clear();
     }
 
-    private async Task DownloadBytesWorkerAsync(string normalizedCdnUrl, string originalRawUrl)
+    // ------------------------------------------------------------------
+    // Background Disk Cache & 8-Way HTTP Worker (NEVER runs on main thread)
+    // ------------------------------------------------------------------
+
+    public string? ResolveDiskCacheDirectory()
     {
-        byte[]? downloaded = null;
+        if (!string.IsNullOrWhiteSpace(DiskCacheDirectoryOverride))
+        {
+            return DiskCacheDirectoryOverride!.Trim();
+        }
+
+        try
+        {
+            string? dataDir = InGameStateStore.Instance.StandalonePaths?.EffectiveManagerDataDir;
+            if (string.IsNullOrWhiteSpace(dataDir))
+            {
+                dataDir = InGameStateStore.Instance.Bridge?.ManagerDataDir;
+            }
+            if (string.IsNullOrWhiteSpace(dataDir) &&
+                !string.IsNullOrWhiteSpace(InGameStateStore.Instance.Bridge?.GameDir))
+            {
+                dataDir = Path.Combine(
+                    InGameStateStore.Instance.Bridge!.GameDir,
+                    "BepInEx",
+                    "cache",
+                    "FanChenModManager");
+            }
+            if (!string.IsNullOrWhiteSpace(dataDir))
+            {
+                return Path.Combine(dataDir!, "thumbs");
+            }
+        }
+        catch
+        {
+            // Headless test fallback
+        }
+
+        return null;
+    }
+
+    private async Task FetchOrLoadFromDiskWorkerAsync(string normalizedCdnUrl, string originalRawUrl)
+    {
+        byte[]? resolvedBytes = null;
+        string? thumbsDir = ResolveDiskCacheDirectory();
+        string? diskPath = !string.IsNullOrWhiteSpace(thumbsDir)
+            ? Path.Combine(thumbsDir!, ComputeDiskCacheFileName(normalizedCdnUrl))
+            : null;
+
+        // 1. Off-thread persistent disk cache check (zero network & zero semaphore wait!)
+        if (!string.IsNullOrEmpty(diskPath))
+        {
+            resolvedBytes = await TryReadDiskCacheFileAsync(diskPath!).ConfigureAwait(false);
+            if (resolvedBytes != null && resolvedBytes.Length > 0)
+            {
+                _decodeQueue.Enqueue(new MainThreadDecodeJob
+                {
+                    CacheKey = normalizedCdnUrl,
+                    ImageBytes = resolvedBytes,
+                });
+                return;
+            }
+        }
+
+        // 2. Network download (8-way concurrent semaphore; images.steamusercontent.com is NEVER tripped by SSR breaker)
         await _downloadConcurrency.WaitAsync().ConfigureAwait(false);
         try
         {
-            // Fast path 1: If Desktop Manager (:18760) is online, try its in-memory thumbnail cache proxy (1.5s cap)
+            // Fast path A: Desktop Manager (:18760) in-memory thumbnail proxy (1.5s cap)
             if (InGameStateStore.Instance.IsDesktopPanelOnline)
             {
                 string panelBase = (InGameStateStore.Instance.Bridge.WebPanelUrl ?? "http://127.0.0.1:18760").TrimEnd('/');
@@ -455,19 +698,26 @@ public sealed class WorkshopThumbnailCache
                      panelUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)))
                 {
                     string proxyUrl = $"{panelBase}/api/workshop/thumb?url={Uri.EscapeDataString(originalRawUrl)}";
-                    downloaded = await TryFetchBytesWithTimeoutAsync(proxyUrl, 1500).ConfigureAwait(false);
+                    resolvedBytes = await TryFetchBytesWithTimeoutAsync(proxyUrl, 1500).ConfigureAwait(false);
                 }
             }
 
-            // Fast path 2: Direct Steam CDN download (?imw=180&imh=180&ima=fit) via system proxy / direct
-            if (downloaded == null || downloaded.Length == 0)
+            // Fast path B: Direct Steam CDN download (?imw=180&imh=180&ima=fit)
+            if (resolvedBytes == null || resolvedBytes.Length == 0)
             {
-                downloaded = await TryFetchBytesWithTimeoutAsync(normalizedCdnUrl, 7000).ConfigureAwait(false);
+                resolvedBytes = await TryFetchBytesWithTimeoutAsync(normalizedCdnUrl, 7000).ConfigureAwait(false);
+            }
+
+            // 3. Atomic disk write + throttled async 50 MB -> 40 MB LRU prune
+            if (resolvedBytes != null && resolvedBytes.Length > 0 && !string.IsNullOrEmpty(thumbsDir) && !string.IsNullOrEmpty(diskPath))
+            {
+                await TryAtomicWriteDiskCacheFileAsync(thumbsDir!, diskPath!, resolvedBytes).ConfigureAwait(false);
+                ScheduleThrottledDiskPrune(thumbsDir!);
             }
         }
         catch
         {
-            downloaded = null;
+            resolvedBytes = null;
         }
         finally
         {
@@ -475,9 +725,199 @@ public sealed class WorkshopThumbnailCache
             _decodeQueue.Enqueue(new MainThreadDecodeJob
             {
                 CacheKey = normalizedCdnUrl,
-                ImageBytes = downloaded,
+                ImageBytes = resolvedBytes,
             });
         }
+    }
+
+    public static async Task<byte[]?> TryReadDiskCacheFileAsync(string diskPath)
+    {
+        try
+        {
+            if (!File.Exists(diskPath))
+            {
+                return null;
+            }
+
+            var fi = new FileInfo(diskPath);
+            if (fi.Length <= 0 || fi.Length > MaxDownloadBytes)
+            {
+                return null;
+            }
+
+            byte[] data = await File.ReadAllBytesAsync(diskPath).ConfigureAwait(false);
+            if (data.Length == 0 || data.Length > MaxDownloadBytes)
+            {
+                return null;
+            }
+
+            try
+            {
+                // Touch mtime for LRU recency (best effort; ignore sharing violations)
+                File.SetLastWriteTimeUtc(diskPath, DateTime.UtcNow);
+            }
+            catch
+            {
+                // Ignore mtime touch race
+            }
+
+            return data;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task<bool> TryAtomicWriteDiskCacheFileAsync(string thumbsDir, string diskPath, byte[] bytes)
+    {
+        if (string.IsNullOrWhiteSpace(thumbsDir) || string.IsNullOrWhiteSpace(diskPath) || bytes == null || bytes.Length == 0)
+        {
+            return false;
+        }
+
+        string tmpPath = $"{diskPath}.tmp.{Guid.NewGuid():N}";
+        try
+        {
+            Directory.CreateDirectory(thumbsDir);
+            await File.WriteAllBytesAsync(tmpPath, bytes).ConfigureAwait(false);
+            File.Move(tmpPath, diskPath, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup race
+            }
+            return false;
+        }
+    }
+
+    private void ScheduleThrottledDiskPrune(string thumbsDir)
+    {
+        int writes = Interlocked.Increment(ref _diskWriteCounter);
+        long nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        long lastTicks = Interlocked.Read(ref _lastPruneUtcTicks);
+        bool timeElapsed = (nowTicks - lastTicks) >= TimeSpan.FromSeconds(30).Ticks;
+
+        if ((writes % PruneEveryNWrites) != 0 && !timeElapsed)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _pruneInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Task.Run(() =>
+        {
+            try
+            {
+                PruneDiskCacheDirectory(thumbsDir, MaxDiskCacheBytes, TrimTargetDiskCacheBytes);
+                Interlocked.Exchange(ref _lastPruneUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+            }
+            catch
+            {
+                // Non-fatal prune failure
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _pruneInFlight, 0);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Background-safe LRU eviction over <paramref name="thumbsDir"/>:
+    /// cleans stale temp files, and when total *.img size exceeds <paramref name="maxBytes"/> (50 MB),
+    /// deletes oldest files by LastWriteTimeUtc until total size drops to &lt;= <paramref name="targetBytes"/> (40 MB).
+    /// Returns remaining total bytes.
+    /// </summary>
+    public static long PruneDiskCacheDirectory(
+        string thumbsDir,
+        long maxBytes = MaxDiskCacheBytes,
+        long targetBytes = TrimTargetDiskCacheBytes)
+    {
+        if (string.IsNullOrWhiteSpace(thumbsDir) || !Directory.Exists(thumbsDir))
+        {
+            return 0L;
+        }
+
+        DateTime staleTmpCutoff = DateTime.UtcNow.AddMinutes(-5);
+        var entries = new List<(string FullPath, long Length, DateTime LastWriteUtc)>();
+        long totalBytes = 0L;
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(thumbsDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    if (fi.Name.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (fi.LastWriteTimeUtc < staleTmpCutoff)
+                        {
+                            fi.Delete();
+                        }
+                        continue;
+                    }
+
+                    if (!fi.Name.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    entries.Add((fi.FullName, fi.Length, fi.LastWriteTimeUtc));
+                    totalBytes += fi.Length;
+                }
+                catch
+                {
+                    // Skip locked/disappeared file
+                }
+            }
+        }
+        catch
+        {
+            return totalBytes;
+        }
+
+        long safeMax = Math.Max(1024L, maxBytes);
+        long safeTarget = Math.Clamp(targetBytes, 0L, safeMax);
+
+        if (totalBytes <= safeMax)
+        {
+            return totalBytes;
+        }
+
+        entries.Sort((a, b) => a.LastWriteUtc.CompareTo(b.LastWriteUtc));
+        foreach (var item in entries)
+        {
+            if (totalBytes <= safeTarget)
+            {
+                break;
+            }
+            try
+            {
+                File.Delete(item.FullPath);
+                totalBytes -= item.Length;
+            }
+            catch
+            {
+                // Skip locked file
+            }
+        }
+
+        return Math.Max(0L, totalBytes);
     }
 
     private async Task<byte[]?> TryFetchBytesWithTimeoutAsync(string url, int timeoutMs)
@@ -526,6 +966,7 @@ public sealed class WorkshopThumbnailCache
         {
             _lruList.Remove(node);
             _lruMap.Remove(cacheKey);
+            _ramCachedKeys.TryRemove(cacheKey, out _);
             DestroyEntryOnMainThread(entry);
             return false;
         }
@@ -580,6 +1021,7 @@ public sealed class WorkshopThumbnailCache
 
             LinkedListNode<LruEntry> node = _lruList.AddFirst(entry);
             _lruMap[cacheKey] = node;
+            _ramCachedKeys[cacheKey] = 1;
 
             while (_lruList.Count > MaxCachedSprites && _lruList.Last != null)
             {
@@ -587,6 +1029,7 @@ public sealed class WorkshopThumbnailCache
                 LruEntry victim = victimNode.Value;
                 _lruList.RemoveLast();
                 _lruMap.Remove(victim.CacheKey);
+                _ramCachedKeys.TryRemove(victim.CacheKey, out _);
                 DestroyEntryOnMainThread(victim);
             }
 

@@ -514,6 +514,136 @@ def _detect_unity_version(game_dir: Path, appdata_dir: Optional[Path] = None) ->
     return None
 
 
+def compute_game_assembly_fingerprint(game_dir: Optional[Path | str]) -> Optional[str]:
+    """Return cross-platform `size|mtime_int_sec` fingerprint for GameAssembly.dll (matches C# Shared)."""
+    if game_dir is None:
+        return None
+    ga = Path(game_dir) / "GameAssembly.dll"
+    if not ga.is_file():
+        return None
+    try:
+        st = ga.stat()
+        return f"{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return None
+
+
+def is_interop_already_fresh(game_dir: Optional[Path | str]) -> bool:
+    """Return True when GameAssembly.dll and BepInEx/interop/assembly-hash.txt both exist
+    and assembly-hash.txt is already newer than GameAssembly.dll (hash_mtime >= ga_mtime + 1.0)."""
+    if game_dir is None:
+        return False
+    gdir = Path(game_dir)
+    ga_path = gdir / "GameAssembly.dll"
+    hash_file = gdir / "BepInEx" / "interop" / "assembly-hash.txt"
+    if not ga_path.is_file() or not hash_file.is_file():
+        return False
+    try:
+        return hash_file.stat().st_mtime >= ga_path.stat().st_mtime + 1.0
+    except OSError:
+        return False
+
+
+def check_interop_stale(
+    game_dir: Optional[Path | str],
+    manager_data_dir: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Check whether BepInEx/interop will be rebuilt on next game launch (mirrors BepInEx assembly-hash.txt logic).
+
+    Returns stale=False whenever BepInEx baseline is NOT installed.
+    """
+    result: dict[str, Any] = {
+        "stale": False,
+        "bepinex_installed": False,
+        "assembly_hash_exists": False,
+        "game_assembly_exists": False,
+        "game_assembly_fingerprint": None,
+        "reason": "",
+        "message": "",
+    }
+    if game_dir is None:
+        result["reason"] = "game_dir_missing"
+        return result
+
+    gdir = Path(game_dir)
+    if not gdir.is_dir():
+        result["reason"] = "game_dir_missing"
+        return result
+
+    core_dir = gdir / "BepInEx" / "core"
+    bep_installed = (
+        (core_dir / "BepInEx.Core.dll").is_file()
+        or (core_dir / "BepInEx.Unity.IL2CPP.dll").is_file()
+    )
+    result["bepinex_installed"] = bep_installed
+    if not bep_installed:
+        result["reason"] = "bepinex_not_installed"
+        return result
+
+    ga_path = gdir / "GameAssembly.dll"
+    if not ga_path.is_file():
+        result["reason"] = "game_assembly_missing"
+        return result
+
+    result["game_assembly_exists"] = True
+    try:
+        ga_st = ga_path.stat()
+    except OSError:
+        result["reason"] = "game_assembly_unreadable"
+        return result
+
+    ga_fp = f"{ga_st.st_size}|{int(ga_st.st_mtime)}"
+    result["game_assembly_fingerprint"] = ga_fp
+
+    hash_file = gdir / "BepInEx" / "interop" / "assembly-hash.txt"
+    hash_exists = hash_file.is_file()
+    result["assembly_hash_exists"] = hash_exists
+
+    if not hash_exists:
+        result["stale"] = True
+        result["reason"] = "assembly_hash_missing"
+        result["message"] = (
+            "检测到运行底座缓存尚未生成或已清理，本次首次启动需约 1~2 分钟自动重建缓存，请耐心等待。"
+        )
+        return result
+
+    try:
+        hash_mtime = hash_file.stat().st_mtime
+    except OSError:
+        result["stale"] = True
+        result["reason"] = "assembly_hash_unreadable"
+        result["message"] = (
+            "检测到运行底座缓存状态异常，本次启动需约 1~2 分钟重建运行缓存，请耐心等待。"
+        )
+        return result
+
+    if ga_st.st_mtime > hash_mtime + 2.0:
+        result["stale"] = True
+        result["reason"] = "game_assembly_newer_than_hash"
+        result["message"] = (
+            "检测到游戏本体已更新，本次首次启动需约 1~2 分钟重建运行缓存，请耐心等待。"
+        )
+        return result
+
+    if manager_data_dir is not None:
+        manifest_path = Path(manager_data_dir) / "deploy_manifest.json"
+        if manifest_path.is_file():
+            try:
+                mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                recorded_fp = str(mdata.get("last_game_assembly_fingerprint") or "").strip()
+                if recorded_fp and recorded_fp != ga_fp and ga_st.st_mtime >= hash_mtime:
+                    result["stale"] = True
+                    result["reason"] = "manifest_fingerprint_changed"
+                    result["message"] = (
+                        "检测到游戏本体已更新，本次首次启动需约 1~2 分钟重建运行缓存，请耐心等待。"
+                    )
+                    return result
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    return result
+
+
 def _check_interop_stale(
     game_dir: Path,
     current_hash: Optional[str],
@@ -522,6 +652,9 @@ def _check_interop_stale(
 ) -> bool:
     """Detect whether BepInEx/interop/ is stale relative to GameAssembly.dll."""
     if not interop_exists:
+        return False
+
+    if is_interop_already_fresh(game_dir):
         return False
 
     if manager_data_dir is not None and current_hash:
@@ -705,7 +838,15 @@ def get_game_status(paths: AppPaths) -> dict[str, Any]:
             interop_exists=interop_exists,
             manager_data_dir=paths.manager_data_dir,
         )
+        interop_probe = check_interop_stale(game_dir, manager_data_dir=paths.manager_data_dir)
         unity_version = _detect_unity_version(game_dir, paths.appdata_dir)
+    else:
+        interop_probe = {
+            "stale": False,
+            "reason": "game_dir_missing",
+            "message": "",
+            "game_assembly_fingerprint": None,
+        }
 
     return {
         "game_found": game_found,
@@ -717,7 +858,11 @@ def get_game_status(paths: AppPaths) -> dict[str, Any]:
         "doorstop_enabled": doorstop_enabled,
         "interop_exists": interop_exists,
         "game_assembly_hash": game_assembly_hash,
+        "game_assembly_fingerprint": interop_probe.get("game_assembly_fingerprint"),
         "interop_stale": interop_stale,
+        "interop_rebuild_pending": bool(interop_probe.get("stale")),
+        "interop_stale_reason": str(interop_probe.get("reason") or ""),
+        "interop_stale_message": str(interop_probe.get("message") or ""),
         "unity_version": unity_version,
         "ingame_bridge_prebuilt_ready": ingame_bridge_prebuilt_ready,
         "ingame_bridge_installed": ingame_bridge_installed,

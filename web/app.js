@@ -110,6 +110,10 @@
     modalResolver: null,
     launchDirtyResolver: null,
     dragDepth: 0,
+
+    // v1.2.0 Share Code & Interop Rebuild Notice State
+    shareDecodedData: null,
+    interopBannerDismissed: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -706,8 +710,17 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.1.1";
+    const ver = st.version || "1.2.0";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
+
+    // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner
+    const interopPending = Boolean(st.interop_rebuild_pending || game.interop_rebuild_pending);
+    if (interopPending && !state.interopBannerDismissed) {
+      showInteropRebuildBanner(st.interop_stale_message || game.interop_stale_message || "");
+    } else if (!interopPending) {
+      state.interopBannerDismissed = false;
+      $("interop-rebuild-banner").classList.add("hidden");
+    }
 
     // Header Profile Switcher
     $("top-profile-name").textContent = state.activeProfile || "默认方案";
@@ -1204,7 +1217,7 @@
       actionBtns.push(`
         <button type="button" class="btn btn-sm btn-secondary drawer-tool-btn"
           data-tool-action="open_workshop" data-mod-id="${escapeHtml(mod.id)}" data-url="${escapeHtml(wsUrl)}">
-          工坊页面
+          Steam 页查看/取消订阅
         </button>
       `);
     }
@@ -1212,13 +1225,14 @@
     for (const act of safeActions) {
       const kind = act.kind || "open_folder";
       const btnCls = kind === "open_url" ? "btn-primary-soft" : "btn-secondary";
+      const label = kind === "open_workshop" ? "Steam 页查看/取消订阅" : (act.label || "打开");
       actionBtns.push(`
         <button type="button" class="btn btn-sm ${btnCls} drawer-tool-btn"
           data-tool-action="${escapeHtml(kind)}"
           data-mod-id="${escapeHtml(mod.id)}"
           data-target="${escapeHtml(act.target || act.path || "")}"
           data-url="${escapeHtml(act.url || "")}">
-          ${escapeHtml(act.label || "打开")}
+          ${escapeHtml(label)}
         </button>
       `);
     }
@@ -1226,7 +1240,7 @@
     if (mod.source === "local") {
       actionBtns.push(`
         <button type="button" class="btn btn-sm btn-danger-outline" data-delete-local-mod="${escapeHtml(mod.id)}">
-          移除本地包
+          移除本地模组
         </button>
       `);
     }
@@ -2550,7 +2564,14 @@
             const paramsJson = fx.params ? JSON.stringify(fx.params) : "{}";
             const isConsoleFix =
               fx.fix_id === "disable_bepinex_console" || conflictId === "baseline:bepinex_console_enabled";
-            const btnLabel = isConsoleFix ? "禁用启动黑框" : (fx.label || "一键修复");
+            let btnLabel = fx.label || "一键修复";
+            if (isConsoleFix) {
+              btnLabel = "禁用启动黑框";
+            } else if (fx.kind === "enable_mod") {
+              btnLabel = "启用前置模组";
+            } else if (fx.kind === "subscribe_workshop") {
+              btnLabel = "前往订阅前置";
+            }
             return `
               <button type="button" class="btn btn-sm btn-primary"
                 data-autofix-btn="1"
@@ -3144,6 +3165,15 @@
     }
   }
 
+  function showInteropRebuildBanner(customMessage = "") {
+    const defaultMsg =
+      "检测到游戏本体已更新，本次首次启动需约 1~2 分钟后台重建适配缓存，请耐心等待勿强关，之后恢复秒开。";
+    $("interop-rebuild-text").textContent = customMessage && String(customMessage).trim()
+      ? String(customMessage).trim()
+      : defaultMsg;
+    $("interop-rebuild-banner").classList.remove("hidden");
+  }
+
   async function executeLaunchRequest(mode) {
     try {
       const res = await api("/api/launch", {
@@ -3153,6 +3183,14 @@
           auto_backup: Boolean(state.autoBackupBeforeLaunch),
         },
       });
+      if (res.interop_rebuild_pending) {
+        state.interopBannerDismissed = false;
+        const msg =
+          res.interop_stale_message ||
+          "检测到游戏本体已更新，本次首次启动需约 1~2 分钟后台重建适配缓存，请耐心等待勿强关，之后恢复秒开。";
+        showInteropRebuildBanner(msg);
+        showToast(msg, "warning", 6500);
+      }
       if (res.ok === false || res.success === false) {
         showToast(res.message || "启动失败，请核对游戏目录。", "error");
       } else {
@@ -3325,12 +3363,26 @@
       if (res.status) state.status = res.status;
       syncDirtyAndProfileFromPayload(res);
       await Promise.all([loadStatus(), loadMods(), loadUgcOverlaps(), loadAiConfig().catch(() => {})]);
+      if (fixKind === "subscribe_workshop" || res.kind === "subscribe_workshop") {
+        const safeUrl = String(res.url || "").trim();
+        if (/^https:\/\/steamcommunity\.com\/sharedfiles\/filedetails\/\?id=\d+$/.test(safeUrl)) {
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
+          showToast(
+            res.message || "已在新标签打开前置模组工坊页，请在 Steam 订阅下载完成后点击「刷新」并应用变更",
+            "info",
+            4800
+          );
+        } else {
+          showToast(res.message || "未能获取有效的前置模组工坊地址", "warning", 3600);
+        }
+        return;
+      }
       const isConsoleFix =
         fixId === "disable_bepinex_console" || conflictId === "baseline:bepinex_console_enabled";
       const successMsg = isConsoleFix
         ? "已写入配置，下次启动游戏不再弹出黑框（不影响当前运行）"
-        : (res.message || "已完成自动修复");
-      showToast(successMsg, "success", isConsoleFix ? 4200 : 2800);
+        : (fixKind === "enable_mod" ? (res.message || "已启用前置模组，点击「应用变更」生效") : (res.message || "已完成自动修复"));
+      showToast(successMsg, "success", isConsoleFix ? 4200 : 3000);
     } catch (err) {
       showToast(`自动修复失败：${err.message}`, "error");
     }
@@ -3764,6 +3816,281 @@
     }
   }
 
+  /* ========================================================================
+     v1.2.0 Profile Share Code (Export / Decode Preflight / Import)
+     ======================================================================== */
+  async function handleExportShareCode() {
+    const btn = $("btn-share-export");
+    const includeCfg = $("chk-share-export-cfg").checked;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/profiles/share/export", {
+        method: "POST",
+        body: {
+          profile_name: state.activeProfile || undefined,
+          include_cfg_overrides: includeCfg,
+        },
+      });
+      const code = String(res.share_code || "");
+      const stats = res.summary || res.stats || {};
+      const preview =
+        res.preview ||
+        res.short_preview ||
+        `已生成分享码（工坊模组 ${stats.workshop_mod_count || 0} 项，配置差异 ${stats.cfg_override_count || 0} 项，长度 ${code.length} 字符）`;
+
+      $("share-export-preview").textContent = preview;
+      $("share-export-textarea").value = code;
+      $("share-export-result").classList.remove("hidden");
+      showToast("已生成方案分享码，可点击一键复制分享", "success", 2800);
+    } catch (err) {
+      showToast(`生成分享码失败：${err.message}`, "error", 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderSharePreflightReport(data) {
+    state.shareDecodedData = data;
+    const box = $("share-preflight-box");
+    const listsEl = $("share-preflight-lists");
+    const warnEl = $("share-preflight-online-warn");
+
+    const payload = data.payload || {};
+    const summary = data.summary || {};
+    const installed = Array.isArray(data.installed) ? data.installed : [];
+    const toSub = Array.isArray(data.to_subscribe) ? data.to_subscribe : [];
+    const unavailable = Array.isArray(data.unavailable_or_private_skip) ? data.unavailable_or_private_skip : [];
+    const updated = Array.isArray(data.updated_version_hint) ? data.updated_version_hint : [];
+    const localHints = Array.isArray(data.local_mods_hint) ? data.local_mods_hint : [];
+    const cfgCount = Number(data.cfg_override_count ?? summary.cfg_override_count ?? 0);
+
+    $("share-preflight-preview").textContent =
+      data.preview ||
+      data.short_preview ||
+      `方案「${payload.name || "分享方案"}」：已安装 ${installed.length} · 待订阅 ${toSub.length} · 跳过 ${unavailable.length}`;
+
+    if (data.online_error) {
+      warnEl.textContent = `离线预检提示：未能在线核验全部工坊状态（${data.online_error}），仍可正常导入。`;
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+    }
+
+    const blocks = [];
+
+    if (installed.length) {
+      blocks.push(`
+        <div class="share-group-block">
+          <div class="share-group-head">
+            <span class="badge badge-emerald">已安装 ${installed.length}</span>
+            <span>导入后将自动纳入该方案</span>
+          </div>
+          ${installed
+            .map(
+              (it) => `
+                <div class="share-item-row">
+                  <span class="share-item-title">${escapeHtml(it.title || it.id)}</span>
+                  <span class="badge badge-neutral mono">#${escapeHtml(it.id)}</span>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `);
+    }
+
+    if (toSub.length) {
+      blocks.push(`
+        <div class="share-group-block">
+          <div class="share-group-head">
+            <span class="badge badge-indigo">待订阅 ${toSub.length}</span>
+            <span>需在 Steam 订阅下载后启用</span>
+          </div>
+          ${toSub
+            .map((it) => {
+              const steamUrl = it.steam_url || `steam://url/CommunityFilePage/${it.id}`;
+              const webUrl = it.workshop_url || `https://steamcommunity.com/sharedfiles/filedetails/?id=${it.id}`;
+              return `
+                <div class="share-item-row">
+                  <span class="share-item-title">${escapeHtml(it.title || it.id)}</span>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-sm btn-primary-soft" data-share-open-steam="${escapeHtml(steamUrl)}">Steam 订阅</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-share-open-web="${escapeHtml(webUrl)}">网页查看</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `);
+    }
+
+    if (unavailable.length) {
+      blocks.push(`
+        <div class="share-group-block">
+          <div class="share-group-head">
+            <span class="badge badge-rose">已下架或私有将跳过 ${unavailable.length}</span>
+          </div>
+          ${unavailable
+            .map(
+              (it) => `
+                <div class="share-item-row">
+                  <span class="share-item-title">${escapeHtml(it.title || it.id)}</span>
+                  <span class="share-item-reason">${escapeHtml(it.reason || "无法访问，将自动跳过")}</span>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `);
+    }
+
+    if (updated.length) {
+      blocks.push(`
+        <div class="share-group-block">
+          <div class="share-group-head">
+            <span class="badge badge-amber">版本更新提示 ${updated.length}</span>
+            <span>远端或分享者版本较本机更新</span>
+          </div>
+          ${updated
+            .map(
+              (it) => `
+                <div class="share-item-row">
+                  <span class="share-item-title">${escapeHtml(it.title || it.id)}</span>
+                  <span class="badge badge-amber">建议检查更新</span>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `);
+    }
+
+    if (localHints.length) {
+      blocks.push(`
+        <div class="share-group-block">
+          <div class="share-group-head">
+            <span class="badge badge-neutral">外部本地模组提示 ${localHints.length}</span>
+            <span>非工坊包，缺失项需手动导入 .zip</span>
+          </div>
+          ${localHints
+            .map(
+              (lh) => `
+                <div class="share-item-row">
+                  <span class="share-item-title">${escapeHtml(lh.name || lh.slug)}</span>
+                  <span class="badge ${lh.installed ? "badge-emerald" : "badge-amber"}">${lh.installed ? "本机已有" : "需自行补充"}</span>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `);
+    }
+
+    listsEl.innerHTML = blocks.join("") || `<div class="empty-state-compact">该分享码仅包含基础方案设置</div>`;
+
+    const suggestedName = String(payload.name || "导入方案").trim();
+    $("share-import-profile-name").value = isBuiltinProfileName(suggestedName)
+      ? `${suggestedName}_导入`
+      : suggestedName;
+
+    $("chk-share-import-cfg").checked = false;
+    $("share-import-cfg-label").textContent =
+      cfgCount > 0
+        ? `同步导入 ${cfgCount} 项 .cfg 参数覆盖（不影响框架与 AI 密钥）`
+        : "同步导入 .cfg 参数覆盖（当前分享码未附带 .cfg 覆盖）";
+    $("chk-share-import-cfg").disabled = cfgCount <= 0;
+
+    box.classList.remove("hidden");
+  }
+
+  async function handleDecodeShareCode() {
+    const rawCode = $("share-import-input").value.trim();
+    if (!rawCode) {
+      showToast("请先粘贴 FCMM2: 或 FCMM1: 开头的分享码", "warning");
+      $("share-import-input").focus();
+      return;
+    }
+    const btn = $("btn-share-decode");
+    btn.disabled = true;
+    $("share-post-import-box").classList.add("hidden");
+    try {
+      const res = await api("/api/profiles/share/decode", {
+        method: "POST",
+        body: { code: rawCode, online_check: true },
+      });
+      renderSharePreflightReport(res);
+      showToast("预检完成，请核对清单后点击「导入并保存方案」", "success", 2800);
+    } catch (err) {
+      $("share-preflight-box").classList.add("hidden");
+      showToast(`分享码解析失败：${err.message}`, "error", 4500);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleImportShareCode() {
+    const rawCode = $("share-import-input").value.trim();
+    if (!rawCode) {
+      showToast("请先粘贴有效的分享码", "warning");
+      return;
+    }
+    const profName = $("share-import-profile-name").value.trim();
+    if (profName && isBuiltinProfileName(profName)) {
+      showToast(`内置方案「${profName}」受保护，不可覆盖，请换用其他名称`, "warning", 3200);
+      return;
+    }
+    const applyCfg = $("chk-share-import-cfg").checked && !$("chk-share-import-cfg").disabled;
+    const btn = $("btn-share-import");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/profiles/share/import", {
+        method: "POST",
+        body: {
+          code: rawCode,
+          apply_cfg_overrides: applyCfg,
+          profile_name: profName || undefined,
+          online_check: false,
+        },
+      });
+      if (Array.isArray(res.mods)) state.mods = res.mods;
+      if (Array.isArray(res.conflicts)) state.conflicts = res.conflicts;
+      if (Array.isArray(res.profiles)) state.profiles = res.profiles;
+      syncDirtyAndProfileFromPayload(res);
+      await Promise.all([loadStatus(), loadMods(), loadUgcOverlaps(), loadProfiles()]);
+
+      const missing = Array.isArray(res.to_subscribe) ? res.to_subscribe : [];
+      const postBox = $("share-post-import-box");
+      const postList = $("share-post-import-list");
+      if (missing.length > 0) {
+        postList.innerHTML = missing
+          .map((it) => {
+            const steamUrl = it.steam_url || `steam://url/CommunityFilePage/${it.id}`;
+            const webUrl = it.workshop_url || `https://steamcommunity.com/sharedfiles/filedetails/?id=${it.id}`;
+            return `
+              <div class="share-item-row">
+                <span class="share-item-title">${escapeHtml(it.title || it.id)}</span>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-sm btn-primary-soft" data-share-open-steam="${escapeHtml(steamUrl)}">在 Steam 订阅</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-share-open-web="${escapeHtml(webUrl)}">网页查看</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+        postBox.classList.remove("hidden");
+      } else {
+        postBox.classList.add("hidden");
+      }
+
+      showToast(res.message || `已导入并应用方案「${res.profile_name || profName || "分享方案"}」，点击「应用变更」生效`, "success", 3800);
+    } catch (err) {
+      showToast(`导入分享码失败：${err.message}`, "error", 4500);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function handleSavePaths(reset = false) {
     const payload = reset
       ? { steam_root: "", game_dir: "", workshop_dir: "", appdata_dir: "" }
@@ -3985,6 +4312,21 @@
       $("top-profile-dropdown").classList.add("hidden");
       state.activeSubtab = "profiles";
       switchTab("advanced");
+    });
+
+    $("btn-top-share-code").addEventListener("click", () => {
+      $("top-profile-dropdown").classList.add("hidden");
+      state.activeSubtab = "profiles";
+      switchTab("advanced");
+      window.setTimeout(() => {
+        const card = $("profile-share-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 50);
+    });
+
+    $("btn-dismiss-interop-banner").addEventListener("click", () => {
+      state.interopBannerDismissed = true;
+      $("interop-rebuild-banner").classList.add("hidden");
     });
 
     // Quick New Profile Modal
@@ -4534,6 +4876,38 @@
         handleDeleteProfile(delBtn.dataset.profile);
       }
     });
+
+    // v1.2.0 Profile Share Code Actions
+    $("btn-share-export").addEventListener("click", handleExportShareCode);
+    $("btn-share-copy").addEventListener("click", () => {
+      const code = $("share-export-textarea").value.trim();
+      if (code) copyText(code, "方案分享码");
+    });
+    $("btn-share-decode").addEventListener("click", handleDecodeShareCode);
+    $("btn-share-clear").addEventListener("click", () => {
+      $("share-import-input").value = "";
+      $("share-preflight-box").classList.add("hidden");
+      $("share-post-import-box").classList.add("hidden");
+      state.shareDecodedData = null;
+    });
+    $("btn-share-import").addEventListener("click", handleImportShareCode);
+
+    const handleShareLinkClicks = (e) => {
+      const steamBtn = e.target.closest("[data-share-open-steam]");
+      if (steamBtn) {
+        handleOpenToolAction({ action: "open_workshop", url: steamBtn.dataset.shareOpenSteam });
+        return;
+      }
+      const webBtn = e.target.closest("[data-share-open-web]");
+      if (webBtn) {
+        const u = String(webBtn.dataset.shareOpenWeb || "").trim();
+        if (/^https:\/\/steamcommunity\.com\/sharedfiles\/filedetails\/\?id=\d+$/.test(u)) {
+          window.open(u, "_blank", "noopener,noreferrer");
+        }
+      }
+    };
+    $("share-preflight-lists").addEventListener("click", handleShareLinkClicks);
+    $("share-post-import-list").addEventListener("click", handleShareLinkClicks);
 
     // Advanced -> Environment, In-Game Panel, All .cfg Browser & Logs
     $("ingame-ui-toggle").addEventListener("change", (e) => {

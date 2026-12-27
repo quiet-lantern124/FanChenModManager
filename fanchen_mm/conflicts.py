@@ -215,6 +215,56 @@ def _mod_matches_trigger(mod: ModInfo, triggers: list[str]) -> bool:
     return False
 
 
+def _mod_satisfies_prereq(mod: ModInfo, req: dict[str, Any]) -> bool:
+    """Multi-dimensional OR match for prerequisite satisfaction (workshop_id / rule_id / plugin_dirs / dll_names / contracts)."""
+    req_wid = str(req.get("workshop_id") or "").strip()
+    if req_wid and (
+        mod.workshop_id == req_wid
+        or mod.id == req_wid
+        or mod.id == f"workshop:{req_wid}"
+    ):
+        return True
+
+    req_rule_id = str(req.get("rule_id") or "").strip().lower()
+    if req_rule_id and mod.rule_id and mod.rule_id.lower() == req_rule_id:
+        return True
+
+    req_pdirs = {str(x).strip().lower() for x in (req.get("plugin_dirs") or []) if str(x).strip()}
+    if req_pdirs and ({p.lower() for p in mod.plugin_dirs} & req_pdirs):
+        return True
+
+    mod_dlls_norm = {
+        Path(d).name.lower().removesuffix(".disabled").removesuffix(".off")
+        for d in (*mod.dll_files, *mod.contracts)
+    }
+    req_dlls = {Path(str(x)).name.lower() for x in (req.get("dll_names") or []) if str(x).strip()}
+    if req_dlls and (mod_dlls_norm & req_dlls):
+        return True
+
+    req_contracts = {Path(str(x)).name.lower() for x in (req.get("contracts") or []) if str(x).strip()}
+    if req_contracts and req_contracts.issubset(mod_dlls_norm):
+        return True
+
+    return False
+
+
+def _collect_active_plugin_dll_names(game_dir: Optional[Path]) -> set[str]:
+    """Collect lowercase active `.dll` filenames currently present under BepInEx/plugins/."""
+    found: set[str] = set()
+    if game_dir is None:
+        return found
+    plugins_dir = game_dir / "BepInEx" / "plugins"
+    if not plugins_dir.is_dir():
+        return found
+    try:
+        for p in plugins_dir.rglob("*.dll"):
+            if p.is_file() and p.name.lower().endswith(".dll"):
+                found.add(p.name.lower())
+    except OSError:
+        pass
+    return found
+
+
 def _extract_settings_url(settings_data: Optional[dict[str, Any]]) -> Optional[str]:
     if not isinstance(settings_data, dict):
         return None
@@ -545,6 +595,138 @@ def analyze_conflicts(
                     auto_fixes=[fix_obj],
                 )
             )
+
+    # 2d. Missing prerequisite dependencies (rules.json optional `known_mods[*].requires`)
+    known_mods_cfg = resolved_rules.get("known_mods")
+    if isinstance(known_mods_cfg, dict):
+        disk_active_dlls = _collect_active_plugin_dll_names(paths.game_dir)
+        disabled_mods = [m for m in mods if not m.enabled]
+
+        for mod in enabled_mods:
+            rule_entry = known_mods_cfg.get(mod.rule_id or "") if mod.rule_id else None
+            if not isinstance(rule_entry, dict) and mod.workshop_id:
+                rule_entry = known_mods_cfg.get(str(mod.workshop_id))
+            if not isinstance(rule_entry, dict):
+                continue
+            reqs = rule_entry.get("requires")
+            if not isinstance(reqs, list) or not reqs:
+                continue
+
+            for req in reqs:
+                if not isinstance(req, dict):
+                    continue
+                # Check multi-dimensional OR satisfaction across enabled mods
+                if any(_mod_satisfies_prereq(other, req) for other in enabled_mods):
+                    continue
+
+                # Disk fallback: if all required contracts (or dll_names) already exist actively in BepInEx/plugins/
+                req_contracts = {
+                    Path(str(x)).name.lower() for x in (req.get("contracts") or []) if str(x).strip()
+                }
+                req_dlls = {
+                    Path(str(x)).name.lower() for x in (req.get("dll_names") or []) if str(x).strip()
+                }
+                if req_contracts and req_contracts.issubset(disk_active_dlls):
+                    continue
+                if req_dlls and req_dlls.issubset(disk_active_dlls):
+                    continue
+
+                req_wid = str(req.get("workshop_id") or "").strip()
+                req_rule_id = str(req.get("rule_id") or "").strip()
+                dep_name = str(req.get("name") or req_rule_id or req_wid or "前置模组").strip()
+                dep_key = req_wid or req_rule_id or dep_name
+
+                # Check if prerequisite is already installed locally but currently disabled
+                local_disabled = next(
+                    (dm for dm in disabled_mods if _mod_satisfies_prereq(dm, req)),
+                    None,
+                )
+                if local_disabled is not None:
+                    fix_obj = {
+                        "fix_id": f"enable_prereq:{local_disabled.id}",
+                        "kind": "enable_mod",
+                        "label": "启用前置模组",
+                        "params": {
+                            "mod_id": local_disabled.id,
+                            "mod_name": local_disabled.name,
+                            "enable_mod_ids": [local_disabled.id],
+                        },
+                    }
+                    conflicts.append(
+                        ConflictItem(
+                            id=f"missing_prereq:{mod.id}:{dep_key}",
+                            category="missing_prereq",
+                            severity="warning",
+                            title=f"前置模组未启用：{local_disabled.name}",
+                            description=(
+                                f"已启用的「{mod.name}」依赖前置模组「{local_disabled.name}」，"
+                                "该前置已下载在本地但当前处于停用状态。"
+                            ),
+                            remediation=f"点击「启用前置模组」一键启用「{local_disabled.name}」，再应用变更即可生效。",
+                            affected_mods=[mod.id, local_disabled.id],
+                            details={
+                                "mod_id": mod.id,
+                                "prereq_mod_id": local_disabled.id,
+                                "prereq_name": local_disabled.name,
+                                "workshop_id": req_wid,
+                            },
+                            auto_fix=fix_obj,
+                            auto_fixes=[fix_obj],
+                        )
+                    )
+                elif req_wid.isdigit():
+                    ws_url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={req_wid}"
+                    fix_obj = {
+                        "fix_id": f"subscribe_prereq:{req_wid}",
+                        "kind": "subscribe_workshop",
+                        "label": "前往订阅前置",
+                        "params": {
+                            "workshop_id": req_wid,
+                            "url": ws_url,
+                            "name": dep_name,
+                        },
+                    }
+                    conflicts.append(
+                        ConflictItem(
+                            id=f"missing_prereq:{mod.id}:{req_wid}",
+                            category="missing_prereq",
+                            severity="warning",
+                            title=f"缺少前置模组：{dep_name}",
+                            description=(
+                                f"已启用的「{mod.name}」依赖前置模组「{dep_name}」（工坊 ID: {req_wid}），"
+                                "当前本地尚未安装该前置。"
+                            ),
+                            remediation=f"点击「前往订阅前置」在 Steam 创意工坊订阅「{dep_name}」，下载完成后刷新并启用。",
+                            affected_mods=[mod.id],
+                            details={
+                                "mod_id": mod.id,
+                                "prereq_name": dep_name,
+                                "workshop_id": req_wid,
+                                "url": ws_url,
+                            },
+                            auto_fix=fix_obj,
+                            auto_fixes=[fix_obj],
+                        )
+                    )
+                else:
+                    conflicts.append(
+                        ConflictItem(
+                            id=f"missing_prereq:{mod.id}:{dep_key}",
+                            category="missing_prereq",
+                            severity="warning",
+                            title=f"缺少前置模组：{dep_name}",
+                            description=(
+                                f"已启用的「{mod.name}」依赖前置模组「{dep_name}」，当前未在已启用列表或插件目录中检测到。"
+                            ),
+                            remediation=f"请先安装并启用前置模组「{dep_name}」。",
+                            affected_mods=[mod.id],
+                            details={
+                                "mod_id": mod.id,
+                                "prereq_name": dep_name,
+                                "workshop_id": req_wid,
+                            },
+                        )
+                    )
 
     # ------------------------------------------------------------------
     # Dimension 3: 底座与共享契约安全 (interop_stale, BepInEx baseline, multi-loader, legacy dup, stray DLLs)

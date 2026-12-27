@@ -16,6 +16,16 @@ public sealed class KnownGuiToolRule
     public string RelPath { get; init; } = "";
 }
 
+public sealed class KnownModPrerequisiteRule
+{
+    public string WorkshopId { get; init; } = "";
+    public string RuleId { get; init; } = "";
+    public string Name { get; init; } = "";
+    public List<string> PluginDirs { get; init; } = new();
+    public List<string> DllNames { get; init; } = new();
+    public List<string> Contracts { get; init; } = new();
+}
+
 public sealed class KnownModRule
 {
     public string RuleId { get; init; } = "";
@@ -33,6 +43,7 @@ public sealed class KnownModRule
     public List<string> UiAssetPatterns { get; set; } = new();
     public List<KnownWebConsoleRule> WebConsoles { get; set; } = new();
     public List<KnownGuiToolRule> GuiTools { get; set; } = new();
+    public List<KnownModPrerequisiteRule> Requires { get; set; } = new();
     public string Summary { get; set; } = "";
 }
 
@@ -625,6 +636,50 @@ public sealed class StandaloneNpcAndRulesDb
                             }
                         }
                     }
+                }
+
+                if (m["requires"] is JsonArray reqArr)
+                {
+                    foreach (JsonNode? rn in reqArr)
+                    {
+                        if (rn is JsonObject ro)
+                        {
+                            string wid = (StandaloneJsonHelper.GetString(ro, "workshop_id") ?? "").Trim();
+                            string rid = (StandaloneJsonHelper.GetString(ro, "rule_id") ?? "").Trim();
+                            string rname = (StandaloneJsonHelper.GetString(ro, "name") ?? "").Trim();
+                            List<string> pdirs = StandaloneJsonHelper.ReadStringList(ro["plugin_dirs"]);
+                            List<string> dlls = StandaloneJsonHelper.ReadStringList(ro["dll_names"]);
+                            List<string> ctr = StandaloneJsonHelper.ReadStringList(ro["contracts"]);
+                            if (!string.IsNullOrEmpty(wid) || !string.IsNullOrEmpty(rid) ||
+                                pdirs.Count > 0 || dlls.Count > 0 || ctr.Count > 0)
+                            {
+                                rule.Requires.Add(new KnownModPrerequisiteRule
+                                {
+                                    WorkshopId = wid,
+                                    RuleId = rid,
+                                    Name = rname,
+                                    PluginDirs = pdirs,
+                                    DllNames = dlls,
+                                    Contracts = ctr,
+                                });
+                            }
+                        }
+                        else if (rn is JsonValue rv && rv.TryGetValue<string>(out string? rawReq) && !string.IsNullOrWhiteSpace(rawReq))
+                        {
+                            string token = rawReq.Trim();
+                            bool isDigits = token.All(char.IsDigit);
+                            rule.Requires.Add(new KnownModPrerequisiteRule
+                            {
+                                WorkshopId = isDigits ? token : "",
+                                RuleId = isDigits ? "" : token,
+                                Name = token,
+                            });
+                        }
+                    }
+                }
+                else if (prev != null && prev.Requires.Count > 0)
+                {
+                    rule.Requires = new List<KnownModPrerequisiteRule>(prev.Requires);
                 }
 
                 KnownMods[targetKey] = rule;
