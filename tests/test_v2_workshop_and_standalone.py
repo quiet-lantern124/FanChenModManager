@@ -425,14 +425,17 @@ class TestV2WorkshopAndStandaloneEngine(unittest.TestCase):
                 VALID_1X1_PNG,
             )
             self.assertTrue((ws.manager_data_dir / "tools" / "3821078180" / "写卡小工具" / "写卡小工具.exe").is_file())
-            self.assertTrue((ws.game_dir / "写卡小工具" / "写卡小工具.exe").is_file())
+            self.assertFalse(
+                (ws.game_dir / "写卡小工具" / "写卡小工具.exe").exists(),
+                "v1.4.1 whitelist deploy keeps companion tools ONLY in data/tools/, never in game_dir!",
+            )
             self.assertFalse((ws.game_dir / "安装.bat").exists(), "Installer .bat must be stripped during C# zip deploy")
 
             # 3) Mirror mod & own InGame/Patcher prebuilt bridge binaries deployed safely
             self.assertTrue((plugins_dir / "A1IndexTTSMod" / "A1IndexTTSMod.dll").is_file())
             self.assertTrue((plugins_dir / "LocalModManager.Abstractions.dll").is_file())
             self.assertTrue((plugins_dir / "A1Tts.Contracts.dll").is_file())
-            self.assertTrue((ws.game_dir / "A1IndexTTSData" / "preset.json").is_file())
+            self.assertTrue((ws.game_dir / "A1IndexTTSMod" / "preset.json").is_file())
             self.assertTrue((plugins_dir / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").is_file())
             self.assertTrue(
                 (ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").is_file()
@@ -911,7 +914,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
                 appdata_dir=ws.appdata_dir,
                 manager_data_dir=ws.manager_data_dir,
             )
-            self.assertEqual(APP_VERSION, "1.4.0")
+            self.assertEqual(APP_VERSION, "1.4.1")
             gateway = LocalAIGateway(host="127.0.0.1", port=0, use_system_proxy=False)
             app = create_app(paths=paths, gateway=gateway, host="127.0.0.1", port=0, workshop_opener=mock_opener)
             app.start_in_background()
@@ -920,7 +923,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
                 code, status_res = _http_get_json(f"{base}/api/status")
                 self.assertEqual(code, 200)
-                self.assertEqual(status_res["version"], "1.4.0")
+                self.assertEqual(status_res["version"], "1.4.1")
 
                 # Browse: toprated + all
                 code, browse_res = _http_get_json(f"{base}/api/workshop/browse?sort=toprated&category=all&page=1")
@@ -1157,7 +1160,7 @@ Console.WriteLine("CSHARP_SHARED_HARNESS_ALL_OK");
 
         # 6) Verify UguiFactory procedural star sprite, WorkshopThumbnailCache 64-LRU eviction, and v2.0 6-section flagship UI
         plugin_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Plugin.cs").read_text(encoding="utf-8")
-        self.assertIn('PluginVersion = "1.4.0"', plugin_text)
+        self.assertIn('PluginVersion = "1.4.1"', plugin_text)
 
         factory_text = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "UI" / "UguiFactory.cs").read_text(encoding="utf-8")
         self.assertIn("public static Sprite GetStarSprite()", factory_text)

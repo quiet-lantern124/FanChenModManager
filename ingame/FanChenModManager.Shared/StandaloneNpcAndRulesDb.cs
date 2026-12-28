@@ -410,13 +410,23 @@ public sealed class StandaloneNpcAndRulesDb
             StringComparer.OrdinalIgnoreCase);
         string nameLow = (modName ?? "").ToLowerInvariant();
 
+        // Pass 1: Global exact workshop_ids scan across ALL rules FIRST so 3860456011 (XianGeTrainer, F8)
+        // is NEVER hijacked by 3849124280 (WorldApartTrainer, F6) sharing WorldApartTrainer.dll!
+        if (!string.IsNullOrWhiteSpace(workshopId))
+        {
+            string cleanWsId = workshopId!.Trim();
+            foreach (KnownModRule entry in KnownMods.Values)
+            {
+                if (entry.WorkshopIds.Any(w => w.Equals(cleanWsId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return entry;
+                }
+            }
+        }
+
+        // Pass 2: Fallback matching by dll_names / plugin_dirs / aliases
         foreach (KnownModRule entry in KnownMods.Values)
         {
-            if (!string.IsNullOrWhiteSpace(workshopId) &&
-                entry.WorkshopIds.Any(w => w.Equals(workshopId, StringComparison.OrdinalIgnoreCase)))
-            {
-                return entry;
-            }
             if (entry.DllNames.Any(dllsSet.Contains))
             {
                 return entry;
@@ -851,6 +861,18 @@ public sealed class StandaloneNpcAndRulesDb
             Summary = "游戏内悬浮减负修改器（属性/修为/突破/自动探索/跳过小游戏），快捷键 F6。",
         };
 
+        KnownMods["XianGeTrainer"] = new KnownModRule
+        {
+            RuleId = "XianGeTrainer",
+            DisplayName = "[贤哥]修改器",
+            WorkshopIds = new() { "3860456011" },
+            PluginDirs = new() { "WorldApartTrainer" },
+            DllNames = new() { "WorldApartTrainer.dll" },
+            Aliases = new() { "[贤哥]修改器", "贤哥修改器", "XianGeTrainer" },
+            Hotkeys = new() { "F8" },
+            Summary = "游戏内多功能修改器（战斗/属性/声望/物品/小游戏/本命法宝），默认快捷键 F8。",
+        };
+
         KnownMods["YanLing"] = new KnownModRule
         {
             RuleId = "YanLing",
@@ -932,6 +954,28 @@ public sealed class StandaloneNpcAndRulesDb
             Hotkeys = new() { "F5" },
             Summary = "基于 UniverseLib 的配置面板（默认快捷键 F5）。",
         };
+
+        MutualExclusions.Add(new MutualExclusionRule
+        {
+            Id = "worldaparttrainer_xiange_conflict",
+            Title = "修改器插件同名冲突（[贤哥]修改器 vs 全能减负修改器）",
+            Severity = "error",
+            Description = "两款修改器（3860456011 [贤哥]修改器 与 3849124280 全能减负修改器）均使用同名 WorldApartTrainer.dll，同时启用会导致插件互相覆盖。",
+            Remediation = "请仅保留其中一款修改器，停用另一款后应用变更。",
+            Members = new()
+            {
+                new MutualExclusionMemberRule
+                {
+                    RuleId = "XianGeTrainer",
+                    Keywords = new() { "贤哥修改器", "[贤哥]修改器", "3860456011" },
+                },
+                new MutualExclusionMemberRule
+                {
+                    RuleId = "WorldApartTrainer",
+                    Keywords = new() { "全能减负修改器", "3849124280" },
+                },
+            },
+        });
 
         MutualExclusions.Add(new MutualExclusionRule
         {

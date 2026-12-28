@@ -59,7 +59,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.4.0"
+_DEFAULT_SELF_RELEASE_VERSION = "1.4.1"
 
 # Verified 《不问凡尘》 (WorldApart) Unity PlayerPrefs Registry Sync constants (Windows HKCU REG_BINARY)
 NATIVE_REGISTRY_SUBKEY = r"Software\Nuverse\WorldApart"
@@ -107,6 +107,95 @@ _IGNORED_DIRECT_ROOT_EXTENSIONS = (
     ".sln",
     ".pdb",
     ".cs",
+)
+
+_LOOSE_DIRECT_ROOT_ONLY_CLUTTER_EXTENSIONS = (
+    ".txt",
+    ".bak",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".rtf",
+    ".html",
+    ".htm",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+)
+
+_ROOT_CLUTTER_EXTENSIONS = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".rtf",
+        ".html",
+        ".htm",
+        ".bak",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".gif",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".cs",
+        ".csproj",
+        ".sln",
+        ".pdb",
+    }
+)
+
+_ALLOWED_GAME_ROOT_DATA_DIRS = frozenset(
+    {
+        "bwsdualvideo",
+        "a1indexttsmod",
+        "streamingassets",
+        "worldapart_data",
+    }
+)
+
+_PROTECTED_GAME_ROOT_FILES = frozenset(
+    {
+        "worldapart.exe",
+        "gameassembly.dll",
+        "winhttp.dll",
+        "doorstop_config.ini",
+        ".doorstop_version",
+        "unityplayer.dll",
+        "unitycrashhandler64.exe",
+        "unitycrashhandler32.exe",
+        "baselib.dll",
+    }
+)
+
+_ROOT_CLUTTER_TOP_DIRS = frozenset(
+    {
+        "写卡小工具",
+        "目前游戏世界书范本",
+        "tools",
+        "tool",
+        "docs",
+        "doc",
+        "licenses",
+        "source",
+        "src",
+        ".git",
+        ".github",
+        "bepinexbootstrap",
+        "loader",
+        "安装文件",
+        "源码",
+        "05-源码",
+        "03-工具",
+        "04-文档",
+        "screenshots",
+    }
 )
 
 _IGNORED_DIRECT_ROOT_PREFIXES = (
@@ -240,6 +329,47 @@ def _has_bak_segment(rel_posix: str) -> bool:
     return False
 
 
+def _is_root_clutter_relpath(rel_posix: str) -> bool:
+    """Return True when rel_posix is outside BepInEx/ and represents root docs/backups/images/scripts/companion tools.
+
+    Strictly returns False for BepInEx/*, dotnet/*, core game binaries, and whitelisted runtime data dirs
+    (BwsDualVideo/, A1IndexTTSMod/, StreamingAssets/, WorldApart_Data/).
+    """
+    norm = rel_posix.replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    low = norm.lower()
+    if low.startswith("bepinex/") or low.startswith("dotnet/"):
+        return False
+    if "/" not in low:
+        if low in _PROTECTED_GAME_ROOT_FILES:
+            return False
+        if low in _IGNORED_INSTALLER_ROOT_FILES:
+            return True
+        if low.endswith(".exe"):
+            return True
+        if ".bak" in low:
+            return True
+        ext = Path(low).suffix
+        if ext in _ROOT_CLUTTER_EXTENSIONS:
+            return True
+        if any(low.startswith(pref) for pref in _IGNORED_DIRECT_ROOT_PREFIXES):
+            return True
+        return False
+
+    top_dir = low.split("/", 1)[0]
+    if top_dir in _ALLOWED_GAME_ROOT_DATA_DIRS:
+        return False
+    if top_dir in _ROOT_CLUTTER_TOP_DIRS:
+        return True
+    if any(tok in top_dir for tok in ("工具", "源码", "文档", "范本", "bootstrap", "安装文件", "python-", "melonloader", ".bak")):
+        return True
+    fname = low.rsplit("/", 1)[-1]
+    if ".bak" in fname or Path(fname).suffix in _ROOT_CLUTTER_EXTENSIONS:
+        return True
+    return False
+
+
 def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
     """Tidy filter applied ONLY to top-level root/dev entries outside BepInEx/ for bepinex_direct mods."""
     norm = rel_posix.replace("\\", "/").lstrip("/").lower()
@@ -255,6 +385,8 @@ def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
     if "/" not in norm:
         if norm in _IGNORED_INSTALLER_ROOT_FILES:
             return True
+        if any(norm.endswith(ext) for ext in _LOOSE_DIRECT_ROOT_ONLY_CLUTTER_EXTENSIONS):
+            return True
         if any(norm.startswith(pref) for pref in _IGNORED_DIRECT_ROOT_PREFIXES):
             return True
         return False
@@ -264,6 +396,166 @@ def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
     if any(tok in top_dir for tok in ("源码", "工具", "文档", "bootstrap", "安装文件", "python-", "melonloader")):
         return True
     return False
+
+
+def cleanup_legacy_root_clutter_from_manifest(paths: AppPaths) -> dict[str, Any]:
+    """Safely remove legacy root clutter files previously recorded in deploy_manifest.json.
+
+    ABSOLUTE SAFETY REDLINE:
+    - ONLY examines relative paths explicitly recorded in deploy_manifest.json under deployed_mods[*].files
+      (and mods[*].files for cross-engine manifest compatibility).
+    - NEVER scans game_dir directly, NEVER deletes player-created files, NEVER touches BepInEx/*, dotnet/*,
+      core game files, or whitelisted runtime data dirs (BwsDualVideo/, A1IndexTTSMod/, StreamingAssets/, WorldApart_Data/).
+    """
+    if paths.game_dir is None or not paths.game_dir.is_dir():
+        return {"ok": True, "cleaned_count": 0, "cleaned_files": []}
+
+    manifest = load_manifest(paths)
+    resolved_game = paths.game_dir.resolve()
+    cleaned_files: list[str] = []
+    manifest_changed = False
+
+    for container_key in ("deployed_mods", "mods"):
+        container = manifest.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        for _mod_id, rec in container.items():
+            if not isinstance(rec, dict):
+                continue
+            raw_files = rec.get("files")
+            if not isinstance(raw_files, list) or not raw_files:
+                continue
+            kept_files: list[Any] = []
+            for raw_rel in raw_files:
+                rel_str = str(raw_rel or "").strip()
+                norm = rel_str.replace("\\", "/").lstrip("/")
+                low = norm.lower()
+                if (
+                    not norm
+                    or ".." in Path(norm).parts
+                    or low.startswith("bepinex/")
+                    or low.startswith("dotnet/")
+                    or not _is_root_clutter_relpath(norm)
+                ):
+                    kept_files.append(raw_rel)
+                    continue
+
+                # Extra safety guard: resolve inside game_dir and verify not protected
+                try:
+                    target = (paths.game_dir / Path(norm)).resolve()
+                    rel_resolved = target.relative_to(resolved_game)
+                except (ValueError, OSError):
+                    kept_files.append(raw_rel)
+                    continue
+
+                if len(rel_resolved.parts) == 1 and rel_resolved.name.lower() in _PROTECTED_GAME_ROOT_FILES:
+                    kept_files.append(raw_rel)
+                    continue
+                if rel_resolved.parts and rel_resolved.parts[0].lower() in _ALLOWED_GAME_ROOT_DATA_DIRS:
+                    kept_files.append(raw_rel)
+                    continue
+
+                if target.is_file():
+                    try:
+                        target.unlink(missing_ok=True)
+                        cleaned_files.append(norm)
+                    except OSError:
+                        kept_files.append(raw_rel)
+                        continue
+                else:
+                    cleaned_files.append(norm)
+
+                # Prune newly-empty parent clutter folders up to (never including) resolved_game
+                cur_parent = target.parent
+                while cur_parent != resolved_game:
+                    try:
+                        cur_parent.relative_to(resolved_game)
+                    except ValueError:
+                        break
+                    try:
+                        if cur_parent.is_dir() and not any(cur_parent.iterdir()):
+                            cur_parent.rmdir()
+                            cur_parent = cur_parent.parent
+                        else:
+                            break
+                    except OSError:
+                        break
+
+                manifest_changed = True
+
+            if len(kept_files) != len(raw_files):
+                rec["files"] = kept_files
+
+    if manifest_changed:
+        save_manifest(paths, manifest)
+
+    # Secondary ultra-safe fallback for legacy v1.0~v1.4.0 DeployFromZip companion tools
+    # that were hardlinked into game_dir without being listed in deploy_manifest.json:
+    # ONLY delete game_dir/<rel> when data/tools/<mod_dir>/<rel> has the EXACT same byte size!
+    tools_roots = [
+        paths.manager_data_dir / "tools",
+        paths.game_dir / "BepInEx" / "config" / "FanChenModManager" / "tools",
+    ]
+    for tools_root in tools_roots:
+        if not tools_root.is_dir():
+            continue
+        try:
+            mod_tool_dirs = sorted([p for p in tools_root.iterdir() if p.is_dir()], key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for mod_tools_dir in mod_tool_dirs:
+            for dirpath, _dirnames, filenames in os.walk(mod_tools_dir):
+                for fname in filenames:
+                    tool_file = Path(dirpath) / fname
+                    norm = tool_file.relative_to(mod_tools_dir).as_posix().lstrip("/")
+                    low = norm.lower()
+                    if (
+                        not norm
+                        or ".." in Path(norm).parts
+                        or low.startswith("bepinex/")
+                        or low.startswith("dotnet/")
+                        or not _is_root_clutter_relpath(norm)
+                    ):
+                        continue
+                    try:
+                        target = (paths.game_dir / Path(norm)).resolve()
+                        rel_resolved = target.relative_to(resolved_game)
+                    except (ValueError, OSError):
+                        continue
+                    if len(rel_resolved.parts) == 1 and rel_resolved.name.lower() in _PROTECTED_GAME_ROOT_FILES:
+                        continue
+                    if rel_resolved.parts and rel_resolved.parts[0].lower() in _ALLOWED_GAME_ROOT_DATA_DIRS:
+                        continue
+                    if not target.is_file():
+                        continue
+                    try:
+                        if target.stat().st_size != tool_file.stat().st_size:
+                            continue
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+                    if norm not in cleaned_files:
+                        cleaned_files.append(norm)
+                    cur_parent = target.parent
+                    while cur_parent != resolved_game:
+                        try:
+                            cur_parent.relative_to(resolved_game)
+                        except ValueError:
+                            break
+                        try:
+                            if cur_parent.is_dir() and not any(cur_parent.iterdir()):
+                                cur_parent.rmdir()
+                                cur_parent = cur_parent.parent
+                            else:
+                                break
+                        except OSError:
+                            break
+
+    return {
+        "ok": True,
+        "cleaned_count": len(cleaned_files),
+        "cleaned_files": cleaned_files,
+    }
 
 
 def compute_mod_source_fingerprint(mod: ModInfo) -> str:
@@ -1987,23 +2279,46 @@ def _deploy_from_dir(
             if _is_ignored_mod_file(rel):
                 continue
 
-            if is_direct_mod and not rel.lower().startswith("bepinex/"):
+            if not rel.lower().startswith("bepinex/"):
                 if _is_pure_baseline_zip_relpath(rel):
                     result.stripped_bepinex_files += 1
                     continue
-                if _is_ignored_direct_root_relpath(rel):
-                    continue
-                if loose_direct_mode:
-                    if "/" not in rel and is_shared_contract(fname, rules):
+                if has_root_bepinex:
+                    # Strict v1.4.1 whitelist when mod ships a BepInEx/ tree:
+                    # Outside BepInEx/, ONLY allow whitelisted game-root runtime data dirs
+                    # (BwsDualVideo/, A1IndexTTSMod/, StreamingAssets/, WorldApart_Data/)
+                    # or direct root plugin DLLs/contracts redirected into BepInEx/plugins/.
+                    top_seg = rel.split("/", 1)[0].lower() if "/" in rel else ""
+                    if top_seg in _ALLOWED_GAME_ROOT_DATA_DIRS:
+                        pass
+                    elif is_direct_mod and "/" not in rel and is_shared_contract(fname, rules):
                         rel = f"BepInEx/plugins/{fname}"
+                    elif (
+                        is_direct_mod
+                        and "/" not in rel
+                        and fname.lower().endswith(".dll")
+                        and fname.lower() != "winhttp.dll"
+                        and not _has_bak_segment(rel)
+                        and classify_dll_pe_file(src) in (PE_KIND_BEPINEX_IL2CPP, PE_KIND_SYNTHETIC_STUB)
+                    ):
+                        subdir = mod.plugin_dirs[0] if mod.plugin_dirs else Path(fname).stem
+                        rel = f"BepInEx/plugins/{subdir}/{fname}"
                     else:
-                        subdir = loose_subdir or Path(fname).stem
+                        continue
+                elif is_direct_mod:
+                    if _is_ignored_direct_root_relpath(rel):
+                        continue
+                    if loose_direct_mode:
+                        if "/" not in rel and is_shared_contract(fname, rules):
+                            rel = f"BepInEx/plugins/{fname}"
+                        else:
+                            subdir = loose_subdir or Path(fname).stem
+                            rel = f"BepInEx/plugins/{subdir}/{rel}"
+                    elif is_shared_contract(fname, rules):
+                        rel = f"BepInEx/plugins/{fname}"
+                    elif fname.lower().endswith(".dll"):
+                        subdir = mod.plugin_dirs[0] if mod.plugin_dirs else Path(fname).stem
                         rel = f"BepInEx/plugins/{subdir}/{rel}"
-                elif is_shared_contract(fname, rules):
-                    rel = f"BepInEx/plugins/{fname}"
-                elif fname.lower().endswith(".dll"):
-                    subdir = mod.plugin_dirs[0] if mod.plugin_dirs else Path(fname).stem
-                    rel = f"BepInEx/plugins/{subdir}/{rel}"
 
             dest = game_dir / Path(rel)
             if _is_preserved_user_config(rel) and dest.exists():
@@ -2195,16 +2510,12 @@ def _deploy_from_zip(
                 continue
 
             # 3. Companion GUI tools (写卡小工具/*, 诊断.exe, 世界书范本/*)
+            # v1.4.1 strict hygiene: extract ONLY into data/tools/<mod_id>/ — NEVER link/copy into game_dir (A1/)!
             if _is_companion_tool_relpath(rel, headless_set):
                 tool_dest = tools_dir / Path(rel)
                 tool_dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src_f, tool_dest.open("wb") as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
-                # Also link/copy into game_dir (e.g. 诊断.exe expects to run in game root)
-                game_tool_dest = game_dir / Path(rel)
-                if not game_tool_dest.exists():
-                    _link_or_copy_file(tool_dest, game_tool_dest)
-                    deployed_files.append(rel)
 
     return deployed_files, sorted(set(deployed_contracts))
 
@@ -2613,6 +2924,10 @@ def deploy_mods(
             pending_written=True,
             message="检测到游戏 WorldApart.exe 正在运行，已拒绝直接修改文件并将变更写入待执行队列 (data/pending_ops.json)。请关闭游戏后再次点击「应用变更」。",
         )
+
+    # v1.4.1 self-heal: clean any legacy root clutter previously tracked in deploy_manifest.json
+    cleanup_legacy_root_clutter_from_manifest(paths)
+    manifest = load_manifest(paths)
 
     result = DeployResult(success=True, message="")
 
@@ -3282,6 +3597,7 @@ def apply_pending_operations(paths: AppPaths) -> dict[str, Any]:
         }
 
     with _acquire_deploy_lock(paths, timeout_sec=10.0):
+        cleanup_legacy_root_clutter_from_manifest(paths)
         operations, pending_files = _select_pending_ops_payload(paths)
         rules = load_rules(paths=paths)
         state = load_state(paths)

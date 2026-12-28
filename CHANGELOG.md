@@ -8,6 +8,20 @@
 
 ---
 
+## [1.4.1] - 2026-12-28
+
+### 体验优化与问题修复 (Changed & Fixed)
+- **白名单洁癖部署与老玩家启动期旧杂物自愈清理（双端同步）**：
+  - Python 与 C# 双端部署器全面切换为游戏根目录白名单机制：`BepInEx/` 之外仅放行明确允许的运行数据目录（`BwsDualVideo/`、`A1IndexTTSMod/`、`StreamingAssets/`、`WorldApart_Data/`），彻底杜绝 `安装说明.txt`、`使用教程.txt`、`*.bak`、封面图与外部脚本污染游戏根目录；压缩包内配套小工具（如 `诊断.exe`、`写卡小工具/`、`目前游戏世界书范本/`）仅提取至 `data/tools/<mod_id>/`，不再向游戏根目录硬链接或复制；
+  - 新增按清单安全自愈清理（`cleanup_legacy_root_clutter_from_manifest` / `CleanupLegacyRootClutterFromManifest`），并在 `FanChenPreloaderPatcher` 启动期自动执行：严格仅核查盒子自身 `deploy_manifest.json` 登记过的旧杂物路径，自动清扫历史残留文档/杂物与空子目录，绝不触碰玩家自建文件或游戏核心文件。
+- **修复 `[贤哥]修改器` (`3860456011`) 规则误串与热键/互斥诊断**：
+  - 社区规则库新增 `XianGeTrainer`（默认热键 `F8`）及与 `WorldApartTrainer`（`3849124280`，默认热键 `F6`）的同名 `WorldApartTrainer.dll` 互斥冲突规则；
+  - 双端规则匹配重构为两阶段（先全表精确命中 `workshop_ids`，未命中再按 `dll_names` / `plugin_dirs` / `aliases` 兜底），彻底避免同名 DLL 串匹配，精准检出 `F8` 撞键与互斥覆盖。
+- **「检查更新」计数文案更清晰**：
+  - 游戏内「已装模组」点击「检查更新」且检查列表包含盒子本体时，摘要明确显示为「检查了 N 个工坊模组（含盒子本体）」，消除数量误差疑惑。
+
+---
+
 ## [1.4.0] - 2026-12-28
 
 ### 新增功能 (Added)

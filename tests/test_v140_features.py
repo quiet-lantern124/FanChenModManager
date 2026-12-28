@@ -36,11 +36,16 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from fanchen_mm import (
     AppPaths,
+    analyze_conflicts,
     deploy_mods,
+    load_manifest,
+    load_rules,
     load_state,
+    save_manifest,
     save_state,
     scan_all_mods,
 )
+from fanchen_mm.deployer import cleanup_legacy_root_clutter_from_manifest
 from fanchen_mm.scanner import (
     classify_dll_pe_bytes,
     classify_dll_pe_file,
@@ -631,6 +636,246 @@ Console.WriteLine("CS_V140_BATCH_UPDATE_AND_HARMONY_AUDIT_OFFLINE_OK");
             "drawer-guidance-card",
         ):
             self.assertIn(tok, app_js, f"web/app.js missing v1.4.0 token: {tok}")
+
+    # ------------------------------------------------------------------
+    # 5. v1.4.1: Whitelist Clean Deploy, Manifest-Only Clutter Self-Heal & XianGeTrainer F8 Rules
+    # ------------------------------------------------------------------
+    def test_05_v141_hygienic_deploy_manifest_auto_cleanup_and_xiange_f8_rule(self) -> None:
+        # 5A. Verify #433 self-manager clarity text & strict 2 TryDownloadItem(..., highPriority: true) calls
+        ws_svc_cs = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Services" / "SteamWorkshopService.cs").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("（含盒子本体）", ws_svc_cs)
+        self.assertEqual(len(re.findall(r"TryDownloadItem\s*\([^)]*highPriority\s*:\s*true", ws_svc_cs)), 2)
+
+        # 5B. Python + C# end-to-end verification of:
+        #   - Whitelist clean deploy (ZERO .txt / 诊断.exe / 写卡小工具 / .bak copied to game_dir!)
+        #   - Manifest-only legacy root clutter self-heal (deletes ONLY manifest-tracked clutter, preserves player my_notes.txt & WorldApart.exe!)
+        #   - workshop_ids-first rule matching: 3860456011 -> XianGeTrainer (F8), 3849124280 -> WorldApartTrainer (F6),
+        #     mutual exclusion conflict between 3860456011 & 3849124280, and F8 hotkey collision with 3837637669!
+        with SyntheticWorkspace() as ws:
+            paths = _make_paths(ws)
+
+            # Seed clutter into 3817030666 mirror root & 3821078180 zip (诊断.exe + 写卡小工具 + 安装说明.txt + cover.jpg.bak)
+            m3817 = ws.workshop_dir / "3817030666" / "A1"
+            (m3817 / "安装说明.txt").write_text("do not copy to A1 root", encoding="utf-8")
+            (m3817 / "cover.jpg.bak").write_bytes(b"OLD_COVER_BAK")
+            (m3817 / "更新日志.bak").write_text("do not copy bak", encoding="utf-8")
+
+            zpath = ws.workshop_dir / "3821078180" / "BuWenFanChen_v1.0.zip"
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("BepInEx/plugins/BuWenFanChen.Contracts.dll", b"MZ-CONTRACTS")
+                zf.writestr("BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll", _make_bepinex_pe_bytes(b"BepInEx.Unity.IL2CPP\x00BWFC"))
+                zf.writestr("诊断.exe", b"MZ-DIAG-TOOL")
+                zf.writestr("写卡小工具/写卡小工具.exe", b"MZ-CARD-TOOL")
+                zf.writestr("使用教程.txt", b"TUTORIAL_DO_NOT_COPY_TO_GAME_ROOT")
+
+            # Seed 3860456011 ([贤哥]修改器, F8) + 3849124280 (WorldApartTrainer, F6) + 3837637669 (言灵, F8)
+            xg = ws.workshop_dir / "3860456011"
+            xg.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(xg / "WorldApartTrainer-1.5.0.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("WorldApartTrainer.dll", _make_bepinex_pe_bytes(b"BepInEx.Unity.IL2CPP\x00XianGe"))
+
+            wa = ws.workshop_dir / "3849124280"
+            (wa / "BepInEx" / "plugins" / "WorldApartTrainer").mkdir(parents=True, exist_ok=True)
+            (wa / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll").write_bytes(
+                _make_bepinex_pe_bytes(b"BepInEx.Unity.IL2CPP\x00WorldApartTrainer")
+            )
+
+            yl = ws.workshop_dir / "3837637669"
+            (yl / "Payload" / "YanLing").mkdir(parents=True, exist_ok=True)
+            (yl / "Payload" / "YanLing" / "YanLing.dll").write_bytes(
+                _make_bepinex_pe_bytes(b"BepInEx.Unity.IL2CPP\x00YanLing")
+            )
+
+            # Player's own private file in A1/ root (NOT in manifest) — MUST NEVER be touched!
+            player_note = ws.game_dir / "my_notes.txt"
+            player_note.write_text("KEEP_PLAYER_OWN_FILE", encoding="utf-8")
+
+            # Pre-seed legacy v1.4.0 clutter on disk AND record it in deploy_manifest.json
+            (ws.game_dir / "安装说明.txt").write_text("OLD_CLUTTER_1", encoding="utf-8")
+            (ws.game_dir / "诊断.exe").write_bytes(b"MZ-OLD-CLUTTER-2")
+            (ws.game_dir / "写卡小工具").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "写卡小工具" / "写卡小工具.exe").write_bytes(b"MZ-OLD-CLUTTER-3")
+
+            manifest = load_manifest(paths)
+            manifest["deployed_mods"]["3821078180"] = {
+                "mod_type": "bepinex_zip",
+                "files": [
+                    "BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll",
+                    "安装说明.txt",
+                    "诊断.exe",
+                    "写卡小工具/写卡小工具.exe",
+                ],
+            }
+            save_manifest(paths, manifest)
+
+            # 1) Python manifest-only self-heal cleanup
+            clean_res = cleanup_legacy_root_clutter_from_manifest(paths)
+            self.assertGreaterEqual(len(clean_res.get("cleaned_files", [])), 3, clean_res)
+            self.assertFalse((ws.game_dir / "安装说明.txt").exists())
+            self.assertFalse((ws.game_dir / "诊断.exe").exists())
+            self.assertFalse((ws.game_dir / "写卡小工具").exists())
+            self.assertTrue(player_note.is_file(), "Player's own my_notes.txt MUST be preserved!")
+            self.assertTrue((ws.game_dir / "WorldApart.exe").is_file(), "WorldApart.exe MUST be preserved!")
+
+            # 2) Python whitelist deploy + rule matching (3860456011 -> XianGeTrainer F8, 3849124280 -> WorldApartTrainer F6)
+            state = load_state(paths)
+            for mid in ("3817030666", "3821078180", "3860456011", "3849124280", "3837637669"):
+                state["enabled_mods"][mid] = True
+            save_state(paths, state)
+
+            rules = load_rules(paths=paths)
+            mods = scan_all_mods(paths, state=state, rules=rules)
+            mod_map = {m.id: m for m in mods}
+            self.assertEqual(mod_map["3860456011"].rule_id, "XianGeTrainer")
+            self.assertIn("F8", mod_map["3860456011"].hotkeys)
+            self.assertEqual(mod_map["3849124280"].rule_id, "WorldApartTrainer")
+            self.assertIn("F6", mod_map["3849124280"].hotkeys)
+
+            conflicts = analyze_conflicts(mods, paths, rules=rules)
+            c_dump = json.dumps([c.to_dict() for c in conflicts], ensure_ascii=False)
+            self.assertIn("3860456011", c_dump)
+            self.assertIn("F8", c_dump, "Expected F8 hotkey collision between 3860456011 and 3837637669")
+            self.assertIn("3849124280", c_dump, "Expected mutual exclusion conflict between 3860456011 and 3849124280")
+
+            dep = deploy_mods(paths, mods, state, install_bepinex_if_missing=False)
+            self.assertTrue(dep.success, dep.errors)
+            self.assertFalse((ws.game_dir / "安装说明.txt").exists())
+            self.assertFalse((ws.game_dir / "使用教程.txt").exists())
+            self.assertFalse((ws.game_dir / "cover.jpg.bak").exists())
+            self.assertFalse((ws.game_dir / "更新日志.bak").exists())
+            self.assertFalse((ws.game_dir / "诊断.exe").exists())
+            self.assertFalse((ws.game_dir / "写卡小工具").exists())
+            self.assertTrue((ws.manager_data_dir / "tools" / "3821078180" / "诊断.exe").is_file())
+            self.assertTrue((ws.manager_data_dir / "tools" / "3821078180" / "写卡小工具" / "写卡小工具.exe").is_file())
+            self.assertTrue((ws.game_dir / "A1IndexTTSMod" / "preset.json").is_file())
+            self.assertTrue(player_note.is_file())
+
+            # 2b) #447/#450: data/tools/<mod_id>/<rel> byte-size-matched self-heal EVEN WITHOUT manifest record!
+            # Seed unrecorded legacy copies of 诊断.exe & 写卡小工具/写卡小工具.exe matching data/tools/ size,
+            # PLUS a size-mismatched custom 诊断_custom.txt (should NOT match) and a size-mismatched copy!
+            tools_diag = ws.manager_data_dir / "tools" / "3821078180" / "诊断.exe"
+            tools_card = ws.manager_data_dir / "tools" / "3821078180" / "写卡小工具" / "写卡小工具.exe"
+            (ws.game_dir / "诊断.exe").write_bytes(tools_diag.read_bytes())
+            (ws.game_dir / "写卡小工具").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "写卡小工具" / "写卡小工具.exe").write_bytes(tools_card.read_bytes())
+            # Strip non-BepInEx files from manifest so ONLY the data/tools/ mirror pass can clean them
+            mf_no_clutter = load_manifest(paths)
+            mf_no_clutter["deployed_mods"]["3821078180"]["files"] = [
+                "BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll"
+            ]
+            save_manifest(paths, mf_no_clutter)
+
+            tools_clean_res = cleanup_legacy_root_clutter_from_manifest(paths)
+            self.assertGreaterEqual(len(tools_clean_res.get("cleaned_files", [])), 2, tools_clean_res)
+            self.assertFalse((ws.game_dir / "诊断.exe").exists(), "Python tools-mirror self-heal must clean matching 诊断.exe")
+            self.assertFalse((ws.game_dir / "写卡小工具").exists(), "Python tools-mirror self-heal must clean matching 写卡小工具/")
+            self.assertTrue(tools_diag.is_file(), "data/tools/ copy must remain intact")
+            self.assertTrue(tools_card.is_file(), "data/tools/ copy must remain intact")
+
+            # Size-mismatched file in game_dir MUST NOT be deleted by tools-mirror self-heal!
+            (ws.game_dir / "诊断.exe").write_bytes(tools_diag.read_bytes() + b"_PLAYER_MODIFIED_EXTRA")
+            cleanup_legacy_root_clutter_from_manifest(paths)
+            self.assertTrue((ws.game_dir / "诊断.exe").is_file(), "Size-mismatched file in game_dir must NEVER be deleted!")
+            (ws.game_dir / "诊断.exe").unlink()
+
+            # Post-deploy scan must show dirty=False for clean deployed mods
+            after_py = {m.id: m for m in scan_all_mods(paths, state=state, rules=rules)}
+            for mid in ("3817030666", "3821078180", "3837637669"):
+                self.assertTrue(after_py[mid].deployed, f"{mid} should be deployed")
+                self.assertFalse(after_py[mid].dirty, f"{mid} should have dirty=False after clean deploy")
+
+            # 3) C# StandaloneModScanner + StandaloneFullDeployer.CleanupLegacyRootClutterFromManifest parity!
+            (ws.game_dir / "安装说明.txt").write_text("OLD_CLUTTER_CS_1", encoding="utf-8")
+            (ws.game_dir / "诊断.exe").write_bytes(b"MZ-OLD-CLUTTER-CS-2")
+            (ws.game_dir / "写卡小工具").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "写卡小工具" / "写卡小工具.exe").write_bytes(b"MZ-OLD-CLUTTER-CS-3")
+            mf_cs = load_manifest(paths)
+            mf_cs["deployed_mods"]["3821078180"] = {
+                "mod_type": "bepinex_zip",
+                "files": [
+                    "BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll",
+                    "安装说明.txt",
+                    "诊断.exe",
+                    "写卡小工具/写卡小工具.exe",
+                ],
+            }
+            save_manifest(paths, mf_cs)
+
+            program_cs = r"""using System;
+using System.IO;
+using System.Linq;
+using System.Text.Json.Nodes;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg) { if (!cond) throw new Exception("CS_V141_ASSERT: " + msg); }
+
+string gameDir = args[0];
+string workshopDir = args[1];
+string appDataDir = args[2];
+string managerDataDir = args[3];
+
+var paths = StandalonePaths.FromGameRoot(gameDir, appDataDir, workshopDir, managerRoot: null, managerDataDir: managerDataDir);
+var rules = StandaloneNpcAndRulesDb.Load(paths);
+var state = StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveStatePath) ?? new JsonObject();
+
+// 1) Manifest-only clutter cleanup
+int cleaned = StandaloneFullDeployer.CleanupLegacyRootClutterFromManifest(paths);
+Assert(cleaned >= 3, $"Expected >=3 cleaned legacy clutter files in C#, got {cleaned}");
+Assert(!File.Exists(Path.Combine(gameDir, "安装说明.txt")), "C# did not clean 安装说明.txt");
+Assert(!File.Exists(Path.Combine(gameDir, "诊断.exe")), "C# did not clean 诊断.exe");
+Assert(!Directory.Exists(Path.Combine(gameDir, "写卡小工具")), "C# did not prune empty 写卡小工具 dir");
+Assert(File.Exists(Path.Combine(gameDir, "my_notes.txt")), "C# MUST preserve player's own my_notes.txt!");
+Assert(File.Exists(Path.Combine(gameDir, "WorldApart.exe")), "C# MUST preserve WorldApart.exe!");
+
+// 2) workshop_ids-first rule matching: 3860456011 -> XianGeTrainer (F8), 3849124280 -> WorldApartTrainer (F6)
+var mods = StandaloneModScanner.ScanAllMods(paths, state, rules).ToDictionary(m => m.Id, StringComparer.Ordinal);
+Assert(mods["3860456011"].RuleId == "XianGeTrainer", "C# 3860456011 expected XianGeTrainer, got: " + mods["3860456011"].RuleId);
+Assert(mods["3860456011"].Hotkeys.Contains("F8"), "C# 3860456011 must have hotkey F8");
+Assert(mods["3849124280"].RuleId == "WorldApartTrainer", "C# 3849124280 expected WorldApartTrainer, got: " + mods["3849124280"].RuleId);
+Assert(mods["3849124280"].Hotkeys.Contains("F6"), "C# 3849124280 must have hotkey F6");
+
+// 3) Whitelist clean deploy keeps gameDir root spotless
+var dep = StandaloneFullDeployer.DeployMods(paths, state, rules, installBepInExIfMissing: false);
+Assert(dep.Success, "C# DeployMods failed: " + dep.Message);
+Assert(!File.Exists(Path.Combine(gameDir, "安装说明.txt")), "C# DeployMods leaked 安装说明.txt");
+Assert(!File.Exists(Path.Combine(gameDir, "使用教程.txt")), "C# DeployMods leaked 使用教程.txt");
+Assert(!File.Exists(Path.Combine(gameDir, "诊断.exe")), "C# DeployMods leaked 诊断.exe");
+Assert(!Directory.Exists(Path.Combine(gameDir, "写卡小工具")), "C# DeployMods leaked 写卡小工具");
+Assert(File.Exists(Path.Combine(managerDataDir, "tools", "3821078180", "诊断.exe")), "C# must keep 诊断.exe in data/tools/");
+Assert(File.Exists(Path.Combine(gameDir, "A1IndexTTSMod", "preset.json")), "C# must preserve whitelisted A1IndexTTSMod/");
+Assert(File.Exists(Path.Combine(gameDir, "my_notes.txt")), "C# must preserve my_notes.txt after DeployMods");
+
+// 4) #448/#451: data/tools/ byte-size-matched self-heal without manifest entries + size-mismatch guard!
+string csToolsDiag = Path.Combine(managerDataDir, "tools", "3821078180", "诊断.exe");
+string csToolsCard = Path.Combine(managerDataDir, "tools", "3821078180", "写卡小工具", "写卡小工具.exe");
+File.Copy(csToolsDiag, Path.Combine(gameDir, "诊断.exe"), overwrite: true);
+Directory.CreateDirectory(Path.Combine(gameDir, "写卡小工具"));
+File.Copy(csToolsCard, Path.Combine(gameDir, "写卡小工具", "写卡小工具.exe"), overwrite: true);
+
+int toolsCleaned = StandaloneFullDeployer.CleanupLegacyRootClutterFromManifest(paths);
+Assert(toolsCleaned >= 2, $"Expected >=2 cleaned via C# data/tools/ mirror self-heal, got {toolsCleaned}");
+Assert(!File.Exists(Path.Combine(gameDir, "诊断.exe")), "C# tools-mirror self-heal must remove matching 诊断.exe");
+Assert(!Directory.Exists(Path.Combine(gameDir, "写卡小工具")), "C# tools-mirror self-heal must remove matching 写卡小工具/");
+Assert(File.Exists(csToolsDiag) && File.Exists(csToolsCard), "C# must keep data/tools/ originals intact");
+
+// Size-mismatched file in gameDir MUST be protected!
+File.WriteAllBytes(Path.Combine(gameDir, "诊断.exe"), File.ReadAllBytes(csToolsDiag).Concat(new byte[] { 1, 2, 3 }).ToArray());
+StandaloneFullDeployer.CleanupLegacyRootClutterFromManifest(paths);
+Assert(File.Exists(Path.Combine(gameDir, "诊断.exe")), "C# tools-mirror self-heal must NEVER delete size-mismatched file!");
+File.Delete(Path.Combine(gameDir, "诊断.exe"));
+
+Console.WriteLine("CS_V141_WHITELIST_SELFHEAL_AND_XIANGE_F8_OK");
+"""
+            proc = _run_csharp_harness(
+                program_cs,
+                [str(ws.game_dir), str(ws.workshop_dir), str(ws.appdata_dir), str(ws.manager_data_dir)],
+                reference_dll=INGAME_DLL,
+                project_name="V141CleanDeployAndRulesHarness",
+            )
+            self.assertEqual(proc.returncode, 0, f"C# v1.4.1 harness failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("CS_V141_WHITELIST_SELFHEAL_AND_XIANGE_F8_OK", proc.stdout)
 
 
 if __name__ == "__main__":

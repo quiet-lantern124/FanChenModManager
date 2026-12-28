@@ -1641,6 +1641,7 @@ public sealed class SteamWorkshopService
         Dictionary<string, WorkshopCachedMetaEntry> metaCache = LoadPersistedMetaCacheSafe();
         var updatableIds = new List<ulong>();
         int checkedCount = 0;
+        bool includesSelfManager = false;
 
         foreach (ulong fileId in subscribedIds)
         {
@@ -1649,6 +1650,10 @@ public sealed class SteamWorkshopService
                 continue;
             }
             checkedCount++;
+            if (fileId == SelfManagerWorkshopId)
+            {
+                includesSelfManager = true;
+            }
 
             WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
             long remoteUpdated = freshRemoteTimes.TryGetValue(fileId, out long freshTs) && freshTs > 0L
@@ -1673,20 +1678,24 @@ public sealed class SteamWorkshopService
             }
         }
 
+        string checkedScopeText = includesSelfManager
+            ? $"检查了 {checkedCount} 个工坊模组（含盒子本体）"
+            : $"检查了 {checkedCount} 个工坊模组";
+
         string summary;
         if (updatableIds.Count == 0)
         {
-            summary = $"检查了 {checkedCount} 个工坊模组：全部已是最新版本";
+            summary = $"{checkedScopeText}：全部已是最新版本";
         }
         else if (autoQueueDownloads)
         {
             summary = queuedCount > 0
-                ? $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版，已按顺序加入下载队列"
-                : $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版（当前均已在队列或无需重复下载）";
+                ? $"{checkedScopeText}：发现 {updatableIds.Count} 个有新版，已按顺序加入下载队列"
+                : $"{checkedScopeText}：发现 {updatableIds.Count} 个有新版（当前均已在队列或无需重复下载）";
         }
         else
         {
-            summary = $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版待更新";
+            summary = $"{checkedScopeText}：发现 {updatableIds.Count} 个有新版待更新";
         }
 
         var result = new WorkshopBatchUpdateCheckResult

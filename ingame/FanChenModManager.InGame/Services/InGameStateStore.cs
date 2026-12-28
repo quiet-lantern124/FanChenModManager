@@ -22,7 +22,7 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.4.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.4.1 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, StandaloneSaveAndAiService, and NativeGameBridgeService.
 /// Keeps 100% two-way file &amp; native WorldApart ModRegistry/SettingsManager parity with Desktop Python.
 /// </summary>

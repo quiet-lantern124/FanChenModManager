@@ -2498,7 +2498,13 @@ def _enrich_ugc_npcs_and_summaries(
 
 
 def _match_and_enrich_from_rules(mod: ModInfo, rules: dict[str, Any]) -> None:
-    """Enrich a ModInfo instance with curated metadata, ports, hotkeys, and companions from rules.json."""
+    """Enrich a ModInfo instance with curated metadata, ports, hotkeys, and companions from rules.json.
+
+    Strict 2-pass priority:
+      Pass 1: Exact workshop_id match across ALL known_mods (prevents shared DLL names like
+              WorldApartTrainer.dll from mis-matching 3860456011 onto 3849124280).
+      Pass 2: Fallback by dll_names -> plugin_dirs -> aliases ONLY if Pass 1 did not match.
+    """
     known_mods = rules.get("known_mods", {})
     if not isinstance(known_mods, dict):
         return
@@ -2506,38 +2512,54 @@ def _match_and_enrich_from_rules(mod: ModInfo, rules: dict[str, Any]) -> None:
     matched_rule_id: Optional[str] = None
     matched_entry: Optional[dict[str, Any]] = None
 
-    pdirs_lower = {p.lower() for p in mod.plugin_dirs}
-    dlls_lower = {Path(d).name.lower().removesuffix(".disabled").removesuffix(".off") for d in mod.dll_files}
-    name_lower = mod.name.lower()
-
-    for rule_id, entry in known_mods.items():
-        if not isinstance(entry, dict):
-            continue
-        if mod.workshop_id and (
-            mod.workshop_id == str(rule_id)
-            or mod.workshop_id in [str(x) for x in entry.get("workshop_ids", [])]
-        ):
-            matched_rule_id = rule_id
-            matched_entry = entry
-            break
-        entry_dlls = {str(d).lower() for d in entry.get("dll_names", [])}
-        if entry_dlls and (dlls_lower & entry_dlls):
-            matched_rule_id = rule_id
-            matched_entry = entry
-            break
-        entry_pdirs = {str(d).lower() for d in entry.get("plugin_dirs", [])}
-        if entry_pdirs and (pdirs_lower & entry_pdirs):
-            matched_rule_id = rule_id
-            matched_entry = entry
-            break
-        for alias in entry.get("aliases", []):
-            alias_l = str(alias).lower()
-            if alias_l and (alias_l == name_lower or alias_l in name_lower):
+    # Pass 1: Exact workshop_id match across the entire known_mods table
+    if mod.workshop_id:
+        wid = str(mod.workshop_id).strip()
+        for rule_id, entry in known_mods.items():
+            if not isinstance(entry, dict):
+                continue
+            if wid == str(rule_id) or wid in [str(x) for x in entry.get("workshop_ids", [])]:
                 matched_rule_id = rule_id
                 matched_entry = entry
                 break
-        if matched_entry is not None:
-            break
+
+    # Pass 2: Fallback to dll_names -> plugin_dirs -> aliases when workshop_id didn't hit
+    if matched_entry is None:
+        pdirs_lower = {p.lower() for p in mod.plugin_dirs}
+        dlls_lower = {Path(d).name.lower().removesuffix(".disabled").removesuffix(".off") for d in mod.dll_files}
+        name_lower = mod.name.lower()
+
+        for rule_id, entry in known_mods.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_dlls = {str(d).lower() for d in entry.get("dll_names", [])}
+            if entry_dlls and (dlls_lower & entry_dlls):
+                matched_rule_id = rule_id
+                matched_entry = entry
+                break
+
+        if matched_entry is None:
+            for rule_id, entry in known_mods.items():
+                if not isinstance(entry, dict):
+                    continue
+                entry_pdirs = {str(d).lower() for d in entry.get("plugin_dirs", [])}
+                if entry_pdirs and (pdirs_lower & entry_pdirs):
+                    matched_rule_id = rule_id
+                    matched_entry = entry
+                    break
+
+        if matched_entry is None:
+            for rule_id, entry in known_mods.items():
+                if not isinstance(entry, dict):
+                    continue
+                for alias in entry.get("aliases", []):
+                    alias_l = str(alias).lower()
+                    if alias_l and (alias_l == name_lower or alias_l in name_lower):
+                        matched_rule_id = rule_id
+                        matched_entry = entry
+                        break
+                if matched_entry is not None:
+                    break
 
     if matched_entry is None:
         return

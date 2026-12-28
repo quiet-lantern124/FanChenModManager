@@ -123,11 +123,398 @@ public static class StandaloneFullDeployer
         ".cmd",
         ".ps1",
         ".md",
+        ".txt",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".rtf",
+        ".html",
+        ".htm",
+        ".bak",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".gif",
         ".csproj",
         ".sln",
         ".pdb",
         ".cs",
     };
+
+    private static readonly HashSet<string> AllowedGameRootRuntimeDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BwsDualVideo",
+        "A1IndexTTSMod",
+        "StreamingAssets",
+        "WorldApart_Data",
+    };
+
+    private static readonly HashSet<string> RootClutterTopDirs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "写卡小工具",
+        "目前游戏世界书范本",
+        "tools",
+        "tool",
+        "docs",
+        "licenses",
+        "source",
+        "src",
+        "05-源码",
+        "源码",
+        "源代码",
+        "03-工具",
+        "02-素材模板",
+        "bepinexbootstrap",
+        "安装文件",
+        "环境前置",
+        "loader",
+        "runtime",
+        "steam直启",
+        "internal",
+        "worldknowledge-archiverepair",
+        "tts-engines",
+        "backup",
+        "backups",
+        ".git",
+        ".github",
+    };
+
+    private static readonly HashSet<string> CoreProtectedGameRootFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "worldapart.exe",
+        "gameassembly.dll",
+        "unityplayer.dll",
+        "winhttp.dll",
+        "doorstop_config.ini",
+        ".doorstop_version",
+        "baselib.dll",
+        "steam_api64.dll",
+        "unitycrashhandler64.exe",
+        "unitycrashhandler32.exe",
+    };
+
+    /// <summary>
+    /// v1.4.1 whitelist clutter classifier matching Python deployer._is_root_clutter_relpath:
+    /// identifies docs/backups/images/scripts/companion tools outside BepInEx/ that must NEVER pollute game root (A1/).
+    /// </summary>
+    public static bool IsRootClutterRelPath(string relPosix)
+    {
+        string norm = (relPosix ?? "").Replace('\\', '/').TrimStart('/');
+        if (string.IsNullOrWhiteSpace(norm))
+        {
+            return false;
+        }
+        if (norm.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase) ||
+            norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string fname = Path.GetFileName(norm);
+        int slashIdx = norm.IndexOf('/');
+        if (slashIdx > 0)
+        {
+            string topDir = norm.Substring(0, slashIdx);
+            if (AllowedGameRootRuntimeDirs.Contains(topDir))
+            {
+                return false;
+            }
+            if (RootClutterTopDirs.Contains(topDir) ||
+                topDir.StartsWith("python", StringComparison.OrdinalIgnoreCase) ||
+                StandaloneModScanner.IsBackupArtifactName(topDir))
+            {
+                return true;
+            }
+            string extSub = Path.GetExtension(fname);
+            return (!string.IsNullOrEmpty(extSub) && TopLevelClutterExtensions.Contains(extSub)) ||
+                   StandaloneModScanner.IsBackupArtifactName(fname);
+        }
+
+        // Root-level file directly inside gameDir (A1/)
+        if (CoreProtectedGameRootFiles.Contains(fname))
+        {
+            return false;
+        }
+        if (fname.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (fname.Equals("mod.json", StringComparison.OrdinalIgnoreCase) ||
+            fname.Equals("mod.json.fanchen_disabled", StringComparison.OrdinalIgnoreCase) ||
+            fname.Equals("package.json", StringComparison.OrdinalIgnoreCase) ||
+            fname.Equals("compatibility.json", StringComparison.OrdinalIgnoreCase) ||
+            fname.Equals("version.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        string ext = Path.GetExtension(fname);
+        if (!string.IsNullOrEmpty(ext) && TopLevelClutterExtensions.Contains(ext))
+        {
+            return true;
+        }
+        if (StandaloneModScanner.IsBackupArtifactName(fname) ||
+            IgnoredInstallerRootFiles.Contains(fname))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v1.4.1 manifest + tools-mirror legacy self-heal: strictly walks ONLY paths recorded in our own
+    /// deploy_manifest.json `deployed_mods[id].files` PLUS exact byte-size-matching duplicates mirrored in
+    /// `data/tools/<mod_id>/<rel>` / `BepInEx/config/FanChenModManager/tools/<mod_id>/<rel>` (from legacy v1.0~v1.4.0
+    /// DeployFromZip companion-tool hardlinks). NEVER scans arbitrary player files, NEVER touches game core or BepInEx/*,
+    /// keeps `tools/` copies intact, prunes empty clutter subdirs, and atomically persists the cleaned manifest.
+    /// </summary>
+    public static int CleanupLegacyRootClutterFromManifest(
+        StandalonePaths paths,
+        Action<string>? logInfo = null)
+    {
+        if (paths == null)
+        {
+            return 0;
+        }
+        paths.FillFallbacks();
+        if (string.IsNullOrWhiteSpace(paths.GameDir) || !Directory.Exists(paths.GameDir))
+        {
+            return 0;
+        }
+
+        string resolvedGameRoot = Path.GetFullPath(paths.GameDir!).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        int removedFiles = 0;
+        bool manifestChanged = false;
+        var candidateEmptyDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void CollectEmptyParentCandidates(string deletedFullPath)
+        {
+            string? parentDir = Path.GetDirectoryName(deletedFullPath);
+            while (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                string fullParent = Path.GetFullPath(parentDir!).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                if (!fullParent.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fullParent, resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                candidateEmptyDirs.Add(parentDir!);
+                parentDir = Path.GetDirectoryName(parentDir!);
+            }
+        }
+
+        // Pass 1: Manifest-recorded files (deployed_mods / legacy mods)
+        string manifestPath = paths.EffectiveManifestPath;
+        JsonObject? manifest = (!string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath))
+            ? StandaloneJsonHelper.TryParseJsonObjectFile(manifestPath)
+            : null;
+
+        if (manifest != null)
+        {
+            var modContainers = new List<JsonObject>();
+            if (manifest["deployed_mods"] is JsonObject dmObj)
+            {
+                modContainers.Add(dmObj);
+            }
+            if (manifest["mods"] is JsonObject legacyModsObj && !ReferenceEquals(legacyModsObj, manifest["deployed_mods"]))
+            {
+                modContainers.Add(legacyModsObj);
+            }
+
+            foreach (JsonObject modsObj in modContainers)
+            foreach (var kv in modsObj)
+            {
+                if (kv.Value is not JsonObject modRec || modRec["files"] is not JsonArray filesArr)
+                {
+                    continue;
+                }
+
+                List<string> origFiles = StandaloneJsonHelper.ReadStringList(filesArr);
+                if (origFiles.Count == 0)
+                {
+                    continue;
+                }
+
+                var keptFiles = new List<string>(origFiles.Count);
+                bool modListChanged = false;
+
+                foreach (string rawRel in origFiles)
+                {
+                    if (string.IsNullOrWhiteSpace(rawRel))
+                    {
+                        continue;
+                    }
+                    string norm = rawRel.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrWhiteSpace(norm) ||
+                        ContainsTraversalSegment(norm) ||
+                        norm.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase) ||
+                        norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase) ||
+                        !IsRootClutterRelPath(norm))
+                    {
+                        keptFiles.Add(rawRel);
+                        continue;
+                    }
+
+                    string fname = Path.GetFileName(norm);
+                    if (CoreProtectedGameRootFiles.Contains(fname))
+                    {
+                        keptFiles.Add(rawRel);
+                        continue;
+                    }
+
+                    try
+                    {
+                        string fullTarget = Path.GetFullPath(Path.Combine(paths.GameDir!, norm.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!fullTarget.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            keptFiles.Add(rawRel);
+                            continue;
+                        }
+
+                        if (File.Exists(fullTarget))
+                        {
+                            File.Delete(fullTarget);
+                            removedFiles++;
+                        }
+
+                        CollectEmptyParentCandidates(fullTarget);
+                        modListChanged = true;
+                    }
+                    catch
+                    {
+                        // Keep entry in manifest if file is locked so a future launch retries cleanly
+                        keptFiles.Add(rawRel);
+                    }
+                }
+
+                if (modListChanged)
+                {
+                    modRec["files"] = StandaloneJsonHelper.ToJsonArray(keptFiles);
+                    manifestChanged = true;
+                }
+            }
+        }
+
+        // Pass 2 (v1.4.1): Safe fallback for legacy v1.0~v1.4.0 DeployFromZip companion tools mirrored in tools/<mod_id>/<rel>
+        // (e.g. A1/诊断.exe, A1/写卡小工具/*) that were hardlinked into A1/ without being recorded in deploy_manifest.json.
+        // Strictly deletes gameDir/<rel> ONLY when outside BepInEx/, matching IsRootClutterRelPath, non-core, AND exact byte-size match!
+        var toolsRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(paths.EffectiveManagerDataDir))
+        {
+            toolsRoots.Add(Path.GetFullPath(Path.Combine(paths.EffectiveManagerDataDir, "tools")));
+        }
+        toolsRoots.Add(Path.GetFullPath(Path.Combine(paths.GameDir!, "BepInEx", "config", "FanChenModManager", "tools")));
+
+        foreach (string toolsRoot in toolsRoots)
+        {
+            if (!Directory.Exists(toolsRoot))
+            {
+                continue;
+            }
+            string[] modToolDirs;
+            try
+            {
+                modToolDirs = Directory.GetDirectories(toolsRoot);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string modToolDir in modToolDirs)
+            {
+                IEnumerable<string> toolFiles;
+                try
+                {
+                    toolFiles = Directory.EnumerateFiles(modToolDir, "*", SearchOption.AllDirectories);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                foreach (string toolFile in toolFiles)
+                {
+                    try
+                    {
+                        string rel = Path.GetRelativePath(modToolDir, toolFile).Replace('\\', '/').TrimStart('/');
+                        if (string.IsNullOrWhiteSpace(rel) ||
+                            ContainsTraversalSegment(rel) ||
+                            rel.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase) ||
+                            rel.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase) ||
+                            !IsRootClutterRelPath(rel))
+                        {
+                            continue;
+                        }
+
+                        string fname = Path.GetFileName(rel);
+                        if (CoreProtectedGameRootFiles.Contains(fname))
+                        {
+                            continue;
+                        }
+
+                        string fullTarget = Path.GetFullPath(Path.Combine(paths.GameDir!, rel.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!fullTarget.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase) ||
+                            !File.Exists(fullTarget))
+                        {
+                            continue;
+                        }
+
+                        // Guardrail: exact byte-size match required so user-modified files with same name are NEVER deleted!
+                        long srcLen = new FileInfo(toolFile).Length;
+                        long dstLen = new FileInfo(fullTarget).Length;
+                        if (srcLen != dstLen)
+                        {
+                            continue;
+                        }
+
+                        File.Delete(fullTarget);
+                        removedFiles++;
+                        CollectEmptyParentCandidates(fullTarget);
+                    }
+                    catch
+                    {
+                        // Best effort: skip locked/inaccessible files safely
+                    }
+                }
+            }
+        }
+
+        // Remove empty clutter subdirectories deepest-first (never removes gameDir itself)
+        foreach (string dir in candidateEmptyDirs.OrderByDescending(d => d.Length))
+        {
+            try
+            {
+                if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                {
+                    Directory.Delete(dir, recursive: false);
+                }
+            }
+            catch
+            {
+                // Ignore non-empty or locked dir
+            }
+        }
+
+        if (manifestChanged && manifest != null)
+        {
+            try
+            {
+                StandaloneJsonHelper.AtomicWriteJson(manifestPath, manifest);
+            }
+            catch
+            {
+                // Best effort manifest save
+            }
+        }
+
+        if (removedFiles > 0)
+        {
+            logInfo?.Invoke($"已按部署清单与工具缓存自动清理 {removedFiles} 个遗留游戏根目录杂物文件。");
+        }
+
+        return removedFiles;
+    }
 
     private static readonly string[] TopLevelClutterDocPrefixes =
     {
@@ -183,6 +570,16 @@ public static class StandaloneFullDeployer
         }
 
         using IDisposable lockHandle = AcquireDeployLock(paths, TimeSpan.FromSeconds(10));
+
+        // v1.4.1: Self-heal any legacy root clutter recorded in our own deploy_manifest.json before applying ops
+        try
+        {
+            CleanupLegacyRootClutterFromManifest(paths, logInfo);
+        }
+        catch (Exception ex)
+        {
+            logWarn?.Invoke($"Legacy root clutter self-heal skipped safely: {ex.Message}");
+        }
 
         (List<JsonObject> operations, List<string> pendingFiles) = SelectPendingOpsPayload(paths);
         StandaloneNpcAndRulesDb rules = StandaloneNpcAndRulesDb.Load(paths);
@@ -2005,6 +2402,20 @@ public static class StandaloneFullDeployer
                 }
             }
 
+            // v1.4.1 Strict Whitelist for gameDir (A1/) root when deploying hasRootBepInEx or bepinex_mirror:
+            // Anything outside BepInEx/ MUST belong to AllowedGameRootRuntimeDirs (e.g. A1IndexTTSMod/, BwsDualVideo/,
+            // StreamingAssets/, WorldApart_Data/); all root docs, images, backups, scripts & tools are strictly skipped!
+            if (!rel.StartsWith("bepinex/", StringComparison.OrdinalIgnoreCase))
+            {
+                int relSlash = rel.IndexOf('/');
+                bool allowedRootRuntime = relSlash > 0 &&
+                                          AllowedGameRootRuntimeDirs.Contains(rel.Substring(0, relSlash));
+                if (!allowedRootRuntime || IsRootClutterRelPath(rel))
+                {
+                    continue;
+                }
+            }
+
             if (IsBaselineRelPath(rel))
             {
                 result.StrippedBepInExFiles++;
@@ -2409,6 +2820,7 @@ public static class StandaloneFullDeployer
             }
 
             // 3. Companion GUI tools (写卡小工具/*, 诊断.exe, 目前游戏世界书范本/*)
+            // v1.4.1: Extract ONLY into manager toolsDir (data/tools/<mod_id>/); NEVER pollute gameDir (A1/)!
             if (IsCompanionToolRelPath(rel, rules.HeadlessExecutables))
             {
                 string relWin = rel.Replace('/', Path.DirectorySeparatorChar);
@@ -2418,14 +2830,6 @@ public static class StandaloneFullDeployer
                     continue;
                 }
                 ExtractZipEntryToFile(entry, toolDest);
-
-                string gameToolDest = Path.GetFullPath(Path.Combine(gameDir, relWin));
-                if (gameToolDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase) &&
-                    !File.Exists(gameToolDest))
-                {
-                    LinkOrCopyFile(toolDest, gameToolDest);
-                    deployedFiles.Add(rel);
-                }
             }
         }
 

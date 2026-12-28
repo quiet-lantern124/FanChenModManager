@@ -1,7 +1,7 @@
 {
   "schema": "fanchen_mm_rules_v1",
-  "version": "2026.12.26.3",
-  "updated_at": "2026-12-26",
+  "version": "2026.12.28.1",
+  "updated_at": "2026-12-28",
   "game_app_id": "4209920",
   "game_name": "不问凡尘 (World Apart)",
   "description": "《不问凡尘》社区模组冲突检测、角色真名映射、共享契约白名单、热键与本地端口注册表规则库（纯 JSON 数据，无任何可执行脚本或二进制）。",
@@ -148,6 +148,18 @@
       "contracts": [],
       "summary": "游戏内悬浮减负修改器（属性/修为/突破/自动探索/跳过小游戏），快捷键 F6。"
     },
+    "XianGeTrainer": {
+      "display_name": "[贤哥]修改器",
+      "workshop_ids": ["3860456011"],
+      "plugin_dirs": ["WorldApartTrainer"],
+      "dll_names": ["WorldApartTrainer.dll"],
+      "cfg_files": [],
+      "aliases": ["贤哥修改器", "[贤哥]修改器"],
+      "ports": [],
+      "hotkeys": ["F8"],
+      "contracts": [],
+      "summary": "游戏内多功能修改器（战斗/属性/声望/物品/小游戏/本命法宝），默认快捷键 F8。"
+    },
     "3837637669": {
       "name": "言灵 · 重生怎能没系统",
       "display_name": "言灵 · 重生怎能没系统",
@@ -269,6 +281,23 @@
       ],
       "description": "凡尘体验优化已整合多个早期独立子模块，同时启用会造成同方法重复注入。",
       "remediation": "建议停用旧版独立子模块，统一使用凡尘体验优化并在 F7 面板中按需开关功能。"
+    },
+    {
+      "id": "xiange_worldapart_trainer_conflict",
+      "title": "[贤哥]修改器 与 全能减负修改器 (WorldApartTrainer) 同名插件互斥",
+      "severity": "error",
+      "members": [
+        {
+          "rule_id": "XianGeTrainer",
+          "keywords": ["3860456011", "贤哥修改器", "[贤哥]修改器"]
+        },
+        {
+          "rule_id": "WorldApartTrainer",
+          "keywords": ["3849124280", "全能减负修改器"]
+        }
+      ],
+      "description": "检测到同时启用了「[贤哥]修改器」(3860456011) 与「全能减负修改器」(3849124280)。两款修改器均使用同名插件文件 WorldApartTrainer.dll，同时启用会导致部署时互相覆盖。",
+      "remediation": "请仅保留其中一款修改器，停用另一款后应用变更。"
     }
   ],
   "known_crashes": [
@@ -328,6 +357,6 @@
     "F5": ["sinai-dev/BepInExConfigManager"],
     "F6": ["WorldApartTrainer (全能减负修改器)"],
     "F7": ["FanChenSuite (凡尘体验优化)", "小游戏速玩及补遗"],
-    "F8": ["A1IndexTTSMod (语音输入)", "仙途芳华录", "言灵 · 重生怎能没系统 (反馈导出)"]
+    "F8": ["A1IndexTTSMod (语音输入)", "仙途芳华录", "言灵 · 重生怎能没系统 (反馈导出)", "[贤哥]修改器"]
   }
 }

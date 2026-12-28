@@ -1,5 +1,5 @@
 /* ==========================================================================
-   凡尘模组盒子 (FanChenModManager) v1.4.0 — Desktop Frontend Application
+   凡尘模组盒子 (FanChenModManager) v1.4.1 — Desktop Frontend Application
    100% Offline Vanilla ES6, Zero External Dependencies
    ========================================================================== */
 
@@ -956,7 +956,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.4.0";
+    const ver = st.version || "1.4.1";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner

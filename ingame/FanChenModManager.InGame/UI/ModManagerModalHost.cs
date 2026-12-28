@@ -19,7 +19,7 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.UI;
 
 /// <summary>
-/// v1.4.0 Flagship In-Game Mod Manager UI Host:
+/// v1.4.1 Flagship In-Game Mod Manager UI Host:
 /// Authentic 《不问凡尘》 Left-Sidebar 7-Section Keep-Alive Workspace (172px fixed rail + spacious content area),
 /// Native Live ModRegistry Zero-Restart Avatar &amp; UGC Control, Live AI Hot Reload,
 /// One-Click Workshop Batch Update Check, Runtime Harmony Hook Collision Audit, and Honest Non-Deployable Mod Guidance.
@@ -971,7 +971,7 @@ public sealed class ModManagerModalHost : MonoBehaviour
         TextMeshProUGUI brandTitle = UguiFactory.CreateText(
             "BrandTitle",
             headerBar.transform,
-            "凡尘模组盒子 v1.4.0",
+            "凡尘模组盒子 v1.4.1",
             InkGoldTheme.FontModalTitle,
             InkGoldTheme.TextGold,
             TextAlignmentOptions.MidlineLeft,

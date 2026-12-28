@@ -154,7 +154,7 @@ class SyntheticWorkspace:
             mirror / "A1" / "BepInEx" / "config" / "org.a1indextts.mod.cfg",
             "[SpeechInput]\nEnabled = false\n",
         )
-        _write_text(mirror / "A1" / "A1IndexTTSData" / "preset.json", '{"speaker":"default"}')
+        _write_text(mirror / "A1" / "A1IndexTTSMod" / "preset.json", '{"speaker":"default"}')
 
         # 3. BepInEx Nested Zip Mod (3821078180 - BuWenFanChen style)
         zip_mod_dir = self.workshop_dir / "3821078180"

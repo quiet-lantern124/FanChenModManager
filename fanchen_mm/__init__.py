@@ -1,8 +1,8 @@
-"""凡尘模组盒子 (FanChenModManager) v1.4.0 — Core Engine & Steam Workshop Package."""
+"""凡尘模组盒子 (FanChenModManager) v1.4.1 — Core Engine & Steam Workshop Package."""
 
 from __future__ import annotations
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 from .backups import create_backup, delete_backup, list_backups, restore_backup
 from .config_editor import (
@@ -26,6 +26,7 @@ from .deployer import (
     apply_profile,
     build_native_mod_registry_prefs,
     clean_interop,
+    cleanup_legacy_root_clutter_from_manifest,
     compute_dirty_state,
     compute_mod_source_fingerprint,
     delete_local_mod,
@@ -174,6 +175,7 @@ __all__ = [
     "ensure_bepinex_baseline",
     "deploy_mods",
     "clean_interop",
+    "cleanup_legacy_root_clutter_from_manifest",
     "rescue_to_vanilla",
     "read_bepinex_log",
     "is_game_running",
