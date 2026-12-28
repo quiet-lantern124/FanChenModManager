@@ -1,4 +1,4 @@
-"""Data models for 凡尘模组盒子 (FanChenModManager) v1.0."""
+"""Data models for 凡尘模组盒子 (FanChenModManager) v1.4.0."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ class ModInfo:
     name: str
     source: str  # "workshop" | "local" | "installed"
     workshop_id: Optional[str] = None
-    mod_type: str = "unknown"  # "native_ugc" | "bepinex_mirror" | "bepinex_zip" | "bepinex_direct" | "external_tool" | "unknown"
+    mod_type: str = "unknown"  # "native_ugc" | "bepinex_mirror" | "bepinex_zip" | "bepinex_direct" | "bepinex_payload" | "melonloader_mod" | "manual_archive" | "media_resource_pack" | "external_tool" | "unknown"
     version: str = ""
     size_bytes: int = 0
     file_count: int = 0
@@ -45,6 +45,10 @@ class ModInfo:
     native_mod_id: str = ""
     ugc_subtypes: list[str] = field(default_factory=list)
     affects_save: bool = False
+
+    # v1.4.0 honest deployability & manual-archive metadata
+    deployable: bool = True
+    archive_password_hint: str = ""
 
     # Internal/extended metadata useful for conflict detection, M2 bridge & deployment
     bepinex_guid: Optional[str] = None

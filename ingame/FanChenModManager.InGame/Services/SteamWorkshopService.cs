@@ -16,6 +16,19 @@ using UnityEngine;
 namespace FanChenModManager.InGame.Services;
 
 /// <summary>
+/// Result payload for one-click subscribed Workshop batch update check &amp; optional FIFO auto-queueing (v1.4.0).
+/// </summary>
+public sealed class WorkshopBatchUpdateCheckResult
+{
+    public bool Ok { get; set; }
+    public int CheckedCount { get; set; }
+    public int UpdatableCount { get; set; }
+    public int QueuedCount { get; set; }
+    public List<ulong> UpdatableIds { get; set; } = new();
+    public string SummaryMessage { get; set; } = "";
+}
+
+/// <summary>
 /// In-Game Steam Workshop Browse, Search, Category/Heat/Star Sorting, BBCode Detail Service,
 /// Native-First Fast-Path + Three-Domain Circuit Breaker + Disk SWR Cache, Share-Code Batch Preflight
 /// &amp; Throttled Batch Subscribe Engine (v1.2.0).
@@ -1394,6 +1407,317 @@ public sealed class SteamWorkshopService
             ? "已加入下载队列（等待当前下载完成后自动开始）"
             : "已请求 Steam 优先下载或更新模组文件";
         return true;
+    }
+
+    private const long RemoteUpdateTimestampSlackSeconds = 15L;
+
+    internal static bool IsWorkshopItemUpdatable(
+        WorkshopLiveItemStatus live,
+        long remoteTimeUpdated,
+        bool isQueuedOrDownloading)
+    {
+        if (isQueuedOrDownloading || live.IsDownloading)
+        {
+            return false;
+        }
+        if (live.NeedsUpdate)
+        {
+            return true;
+        }
+        return live.InstallTimestamp > 0u &&
+               remoteTimeUpdated > 0L &&
+               remoteTimeUpdated > (long)live.InstallTimestamp + RemoteUpdateTimestampSlackSeconds;
+    }
+
+    private List<ulong> CollectSubscribedWorkshopIdsForUpdateCheck()
+    {
+        var result = new List<ulong>();
+        var seen = new HashSet<ulong>();
+
+        if (SteamNativeApi.IsSteamAvailable() &&
+            SteamNativeApi.TryGetSubscribedItems(out ulong[] nativeIds, includeLocallyDisabled: false))
+        {
+            foreach (ulong id in nativeIds)
+            {
+                if (id == 0UL || IsUnsubscribedInSession(id) || !seen.Add(id))
+                {
+                    continue;
+                }
+                result.Add(id);
+            }
+        }
+
+        return result;
+    }
+
+    private long GetCachedRemoteTimeUpdated(
+        ulong fileId,
+        IReadOnlyDictionary<string, WorkshopCachedMetaEntry>? metaCache)
+    {
+        long best = 0L;
+        if (_detailsCache.TryGetValue(fileId, out WorkshopItemDetails? det) && det.TimeUpdated > best)
+        {
+            best = det.TimeUpdated;
+        }
+
+        if (metaCache != null &&
+            metaCache.TryGetValue(fileId.ToString(CultureInfo.InvariantCulture), out WorkshopCachedMetaEntry? cached) &&
+            cached.TimeUpdated > best)
+        {
+            best = cached.TimeUpdated;
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    /// Fast synchronous scan of subscribed Workshop items (excluding in-session unsubscribed and
+    /// currently downloading/queued items) that either report Steam k_EItemStateNeedsUpdate or have a
+    /// cached remote TimeUpdated newer than InstallTimestamp + 15s.
+    /// </summary>
+    public List<ulong> GetKnownUpdatableWorkshopIds()
+    {
+        var updatable = new List<ulong>();
+        List<ulong> subscribedIds = CollectSubscribedWorkshopIdsForUpdateCheck();
+        if (subscribedIds.Count == 0)
+        {
+            return updatable;
+        }
+
+        Dictionary<string, WorkshopCachedMetaEntry> metaCache = LoadPersistedMetaCacheSafe();
+        foreach (ulong fileId in subscribedIds)
+        {
+            if (fileId == 0UL || IsUnsubscribedInSession(fileId))
+            {
+                continue;
+            }
+
+            WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
+            long remoteUpdated = GetCachedRemoteTimeUpdated(fileId, metaCache);
+            if (IsWorkshopItemUpdatable(live, remoteUpdated, IsQueuedOrDownloading(fileId)))
+            {
+                updatable.Add(fileId);
+            }
+        }
+
+        return updatable;
+    }
+
+    /// <summary>
+    /// Asynchronously queries fresh remote metadata (native ISteamUGC batch details with WebAPI fallback)
+    /// for all subscribed Workshop items, compares against InstallTimestamp and k_EItemStateNeedsUpdate,
+    /// optionally enqueues all updatable items sequentially through the anti-preemption FIFO scheduler,
+    /// and delivers the summary strictly on the Unity main thread.
+    /// </summary>
+    public void RequestCheckAllSubscribedUpdatesAsync(
+        bool autoQueueDownloads,
+        Action<WorkshopBatchUpdateCheckResult> onCompleted)
+    {
+        if (!SteamNativeApi.IsSteamAvailable())
+        {
+            var offlineResult = new WorkshopBatchUpdateCheckResult
+            {
+                Ok = false,
+                CheckedCount = 0,
+                UpdatableCount = 0,
+                QueuedCount = 0,
+                UpdatableIds = new List<ulong>(),
+                SummaryMessage = "当前未检测到游戏内 Steam 会话，无法在线检查创意工坊更新",
+            };
+            EnqueueMainThread(() => SafeInvokeBatchUpdateCallback(onCompleted, offlineResult));
+            return;
+        }
+
+        List<ulong> subscribedIds = CollectSubscribedWorkshopIdsForUpdateCheck();
+        if (subscribedIds.Count == 0)
+        {
+            var emptyResult = new WorkshopBatchUpdateCheckResult
+            {
+                Ok = true,
+                CheckedCount = 0,
+                UpdatableCount = 0,
+                QueuedCount = 0,
+                UpdatableIds = new List<ulong>(),
+                SummaryMessage = "当前暂无已订阅的创意工坊模组",
+            };
+            EnqueueMainThread(() => SafeInvokeBatchUpdateCallback(onCompleted, emptyResult));
+            return;
+        }
+
+        // Partition into Steamworks <=50-item native detail query chunks
+        var chunks = new List<ulong[]>();
+        for (int offset = 0; offset < subscribedIds.Count; offset += PreflightChunkSize)
+        {
+            int count = Math.Min(PreflightChunkSize, subscribedIds.Count - offset);
+            var chunk = new ulong[count];
+            for (int j = 0; j < count; j++)
+            {
+                chunk[j] = subscribedIds[offset + j];
+            }
+            chunks.Add(chunk);
+        }
+
+        var remoteUpdatedById = new Dictionary<ulong, long>(subscribedIds.Count);
+        int remainingChunks = chunks.Count;
+        bool finalized = false;
+
+        Action onAllNativeChunksFinished = () =>
+        {
+            if (finalized)
+            {
+                return;
+            }
+            finalized = true;
+
+            if (remoteUpdatedById.Count == 0 && !_webApiBreaker.IsOpen(UtcNow))
+            {
+                // Native query returned empty (e.g., transient Steam IPC timeout): fallback to WebAPI batch details
+                Task.Run(async () =>
+                {
+                    Dictionary<ulong, long> fallbackTimes = new();
+                    try
+                    {
+                        Dictionary<ulong, WorkshopPreflightRemoteInfo> webMap =
+                            await FetchRemotePreflightBatchAsync(subscribedIds).ConfigureAwait(false);
+                        foreach (var kv in webMap)
+                        {
+                            if (kv.Value.TimeUpdated > 0L)
+                            {
+                                fallbackTimes[kv.Key] = kv.Value.TimeUpdated;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Best-effort WebAPI fallback; local Steam flags & meta cache still evaluated
+                    }
+
+                    EnqueueMainThread(() => FinalizeSubscribedUpdateCheckOnMainThread(
+                        subscribedIds,
+                        fallbackTimes,
+                        autoQueueDownloads,
+                        onCompleted));
+                });
+                return;
+            }
+
+            FinalizeSubscribedUpdateCheckOnMainThread(
+                subscribedIds,
+                remoteUpdatedById,
+                autoQueueDownloads,
+                onCompleted);
+        };
+
+        foreach (ulong[] chunk in chunks)
+        {
+            StartNativeDetailsFallbackOnMainThread(chunk, chunkMap =>
+            {
+                if (chunkMap != null)
+                {
+                    foreach (var kv in chunkMap)
+                    {
+                        if (kv.Value != null && kv.Value.TimeUpdated > 0L)
+                        {
+                            remoteUpdatedById[kv.Key] = kv.Value.TimeUpdated;
+                        }
+                    }
+                }
+
+                remainingChunks--;
+                if (remainingChunks <= 0)
+                {
+                    onAllNativeChunksFinished();
+                }
+            });
+        }
+    }
+
+    private void FinalizeSubscribedUpdateCheckOnMainThread(
+        List<ulong> subscribedIds,
+        IReadOnlyDictionary<ulong, long> freshRemoteTimes,
+        bool autoQueueDownloads,
+        Action<WorkshopBatchUpdateCheckResult> onCompleted)
+    {
+        Dictionary<string, WorkshopCachedMetaEntry> metaCache = LoadPersistedMetaCacheSafe();
+        var updatableIds = new List<ulong>();
+        int checkedCount = 0;
+
+        foreach (ulong fileId in subscribedIds)
+        {
+            if (fileId == 0UL || IsUnsubscribedInSession(fileId))
+            {
+                continue;
+            }
+            checkedCount++;
+
+            WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
+            long remoteUpdated = freshRemoteTimes.TryGetValue(fileId, out long freshTs) && freshTs > 0L
+                ? freshTs
+                : GetCachedRemoteTimeUpdated(fileId, metaCache);
+
+            if (IsWorkshopItemUpdatable(live, remoteUpdated, IsQueuedOrDownloading(fileId)))
+            {
+                updatableIds.Add(fileId);
+            }
+        }
+
+        int queuedCount = 0;
+        if (autoQueueDownloads && updatableIds.Count > 0)
+        {
+            foreach (ulong fileId in updatableIds)
+            {
+                if (RequestManagedDownload(fileId, out _))
+                {
+                    queuedCount++;
+                }
+            }
+        }
+
+        string summary;
+        if (updatableIds.Count == 0)
+        {
+            summary = $"检查了 {checkedCount} 个工坊模组：全部已是最新版本";
+        }
+        else if (autoQueueDownloads)
+        {
+            summary = queuedCount > 0
+                ? $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版，已按顺序加入下载队列"
+                : $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版（当前均已在队列或无需重复下载）";
+        }
+        else
+        {
+            summary = $"检查了 {checkedCount} 个工坊模组：发现 {updatableIds.Count} 个有新版待更新";
+        }
+
+        var result = new WorkshopBatchUpdateCheckResult
+        {
+            Ok = true,
+            CheckedCount = checkedCount,
+            UpdatableCount = updatableIds.Count,
+            QueuedCount = queuedCount,
+            UpdatableIds = updatableIds,
+            SummaryMessage = summary,
+        };
+
+        SafeInvokeBatchUpdateCallback(onCompleted, result);
+    }
+
+    private static void SafeInvokeBatchUpdateCallback(
+        Action<WorkshopBatchUpdateCheckResult>? onCompleted,
+        WorkshopBatchUpdateCheckResult result)
+    {
+        if (onCompleted == null)
+        {
+            return;
+        }
+        try
+        {
+            onCompleted(result);
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"[WorkshopService] RequestCheckAllSubscribedUpdatesAsync callback error: {ex.Message}");
+        }
     }
 
     public const ulong SelfManagerWorkshopId = 3863786193UL;

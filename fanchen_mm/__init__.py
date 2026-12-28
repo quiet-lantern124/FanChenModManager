@@ -1,8 +1,8 @@
-"""凡尘模组盒子 (FanChenModManager) v1.3.0 — Core Engine & Steam Workshop Package."""
+"""凡尘模组盒子 (FanChenModManager) v1.4.0 — Core Engine & Steam Workshop Package."""
 
 from __future__ import annotations
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .backups import create_backup, delete_backup, list_backups, restore_backup
 from .config_editor import (
@@ -70,6 +70,14 @@ from .paths import (
     save_path_overrides,
 )
 from .scanner import (
+    CODE_MOD_TYPES,
+    NON_DEPLOYABLE_MOD_TYPES,
+    PE_KIND_BEPINEX_IL2CPP,
+    PE_KIND_MELONLOADER,
+    PE_KIND_NON_BEPINEX_RUNTIME,
+    PE_KIND_SYNTHETIC_STUB,
+    classify_dll_pe_bytes,
+    classify_dll_pe_file,
     get_rules_summary,
     get_ugc_overlaps,
     is_shared_contract,
@@ -129,6 +137,14 @@ __all__ = [
     "compute_game_assembly_fingerprint",
     "compute_game_assembly_hash",
     # scanner & media & overlaps
+    "CODE_MOD_TYPES",
+    "NON_DEPLOYABLE_MOD_TYPES",
+    "PE_KIND_BEPINEX_IL2CPP",
+    "PE_KIND_MELONLOADER",
+    "PE_KIND_SYNTHETIC_STUB",
+    "PE_KIND_NON_BEPINEX_RUNTIME",
+    "classify_dll_pe_bytes",
+    "classify_dll_pe_file",
     "scan_all_mods",
     "load_rules",
     "get_rules_summary",

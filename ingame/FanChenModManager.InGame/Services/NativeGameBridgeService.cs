@@ -1,11 +1,31 @@
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using FanChenModManager.InGame.Hooks;
+using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes;
 using UnityEngine;
 
 namespace FanChenModManager.InGame.Services;
+
+public sealed class HarmonyCollisionEntry
+{
+    public string MethodSignature { get; set; } = "";
+    public string Severity { get; set; } = "warning"; // "error" | "warning" | "info"
+    public List<string> Owners { get; set; } = new(); // Prefer "Plugin Display Name (GUID)"
+    public string Reason { get; set; } = "";
+    public string Advice { get; set; } = "";
+}
+
+public sealed class HarmonyRuntimeAuditSummary
+{
+    public bool Available { get; set; }
+    public int TotalPatchedMethods { get; set; }
+    public int DistinctPluginOwners { get; set; }
+    public int FilteredBenignCount { get; set; }
+    public List<HarmonyCollisionEntry> Collisions { get; set; } = new();
+}
 
 public sealed class NativeActiveAvatarInfo
 {
@@ -2161,6 +2181,460 @@ public static class NativeGameBridgeService
         catch
         {
             return (float)(Environment.TickCount64 / 1000.0);
+        }
+    }
+
+    // =========================================================================
+    // Runtime Harmony Code Hook Collision Audit (v1.4.0)
+    // =========================================================================
+
+    /// <summary>
+    /// Scans all active Harmony patches in the current process and detects multi-plugin hook collisions:
+    /// - High risk ("error"): >= 2 distinct owners attach Prefix patches to the same method and at least
+    ///   one Prefix returns bool (can skip original execution and break other plugins).
+    /// - Medium risk ("warning"): >= 2 distinct owners attach Transpiler/ILManipulator patches, or >= 2
+    ///   distinct owners attach Prefix patches (even if all void).
+    /// Ignores single-owner multi-patches and Postfix-only benign stacking to minimize false-positive noise.
+    /// Safe zero-crash execution inside both IL2CPP game runtime and offline .NET CLR unit tests.
+    /// </summary>
+    public static HarmonyRuntimeAuditSummary ScanRuntimeHarmonyCollisions()
+    {
+        try
+        {
+            Dictionary<string, string> pluginNamesByGuid = LoadChainloaderPluginNamesSafe();
+            return ScanRuntimeHarmonyCollisionsCore(pluginNamesByGuid);
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"NativeGameBridgeService.ScanRuntimeHarmonyCollisions failed: {ex.Message}");
+            return new HarmonyRuntimeAuditSummary { Available = false };
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static HarmonyRuntimeAuditSummary ScanRuntimeHarmonyCollisionsCore(
+        Dictionary<string, string> pluginNamesByGuid)
+    {
+        var summary = new HarmonyRuntimeAuditSummary();
+        IEnumerable<MethodBase>? rawMethods;
+        try
+        {
+            rawMethods = Harmony.GetAllPatchedMethods();
+        }
+        catch
+        {
+            summary.Available = false;
+            return summary;
+        }
+
+        summary.Available = true;
+        if (rawMethods == null)
+        {
+            return summary;
+        }
+
+        var distinctAllOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenMethods = new HashSet<MethodBase>();
+        int patchedMethodCount = 0;
+
+        foreach (MethodBase? method in rawMethods)
+        {
+            if (method == null || !seenMethods.Add(method))
+            {
+                continue;
+            }
+
+            Patches? patchInfo;
+            try
+            {
+                patchInfo = Harmony.GetPatchInfo(method);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (patchInfo == null)
+            {
+                continue;
+            }
+
+            patchedMethodCount++;
+
+            try
+            {
+                if (patchInfo.Owners != null)
+                {
+                    foreach (string? owner in patchInfo.Owners)
+                    {
+                        if (!string.IsNullOrWhiteSpace(owner))
+                        {
+                            distinctAllOwners.Add(owner.Trim());
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore owner collection errors
+            }
+
+            var prefixOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasBoolReturningPrefix = false;
+            if (patchInfo.Prefixes != null)
+            {
+                foreach (Patch? p in patchInfo.Prefixes)
+                {
+                    if (p == null)
+                    {
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(p.owner))
+                    {
+                        string trimmed = p.owner.Trim();
+                        prefixOwners.Add(trimmed);
+                        distinctAllOwners.Add(trimmed);
+                    }
+                    try
+                    {
+                        if (p.PatchMethod != null && p.PatchMethod.ReturnType == typeof(bool))
+                        {
+                            hasBoolReturningPrefix = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore reflection failure on PatchMethod
+                    }
+                }
+            }
+
+            var transpilerOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (patchInfo.Transpilers != null)
+            {
+                foreach (Patch? p in patchInfo.Transpilers)
+                {
+                    if (p != null && !string.IsNullOrWhiteSpace(p.owner))
+                    {
+                        string trimmed = p.owner.Trim();
+                        transpilerOwners.Add(trimmed);
+                        distinctAllOwners.Add(trimmed);
+                    }
+                }
+            }
+
+            if (patchInfo.ILManipulators != null)
+            {
+                foreach (Patch? p in patchInfo.ILManipulators)
+                {
+                    if (p != null && !string.IsNullOrWhiteSpace(p.owner))
+                    {
+                        string trimmed = p.owner.Trim();
+                        transpilerOwners.Add(trimmed);
+                        distinctAllOwners.Add(trimmed);
+                    }
+                }
+            }
+
+            if (patchInfo.Postfixes != null)
+            {
+                foreach (Patch? p in patchInfo.Postfixes)
+                {
+                    if (p != null && !string.IsNullOrWhiteSpace(p.owner))
+                    {
+                        distinctAllOwners.Add(p.owner.Trim());
+                    }
+                }
+            }
+
+            if (patchInfo.Finalizers != null)
+            {
+                foreach (Patch? p in patchInfo.Finalizers)
+                {
+                    if (p != null && !string.IsNullOrWhiteSpace(p.owner))
+                    {
+                        distinctAllOwners.Add(p.owner.Trim());
+                    }
+                }
+            }
+
+            // Classify multi-owner collisions (ignore single-owner patches and Postfix-only benign stacking)
+            if (prefixOwners.Count >= 2 && hasBoolReturningPrefix)
+            {
+                var involved = new HashSet<string>(prefixOwners, StringComparer.OrdinalIgnoreCase);
+                foreach (string to in transpilerOwners)
+                {
+                    involved.Add(to);
+                }
+                string methodSig = FormatHarmonyMethodSignature(method);
+                if (IsBenignSelfModalCoexistenceCollision(methodSig, involved))
+                {
+                    summary.FilteredBenignCount++;
+                    continue;
+                }
+                summary.Collisions.Add(new HarmonyCollisionEntry
+                {
+                    MethodSignature = methodSig,
+                    Severity = "error",
+                    Owners = FormatHarmonyOwnerLabels(involved, pluginNamesByGuid),
+                    Reason = "多个功能插件同时前置拦截同一游戏函数（且存在跳过原逻辑的补丁），可能导致某款插件功能失效",
+                    Advice = "如游戏中出现相关功能异常，建议在「已装模组」中保留其中一款插件并停用另一款后重启测试",
+                });
+            }
+            else if (transpilerOwners.Count >= 2)
+            {
+                var involved = new HashSet<string>(transpilerOwners, StringComparer.OrdinalIgnoreCase);
+                if (prefixOwners.Count >= 2)
+                {
+                    foreach (string po in prefixOwners)
+                    {
+                        involved.Add(po);
+                    }
+                }
+                string methodSig = FormatHarmonyMethodSignature(method);
+                if (IsBenignSelfModalCoexistenceCollision(methodSig, involved))
+                {
+                    summary.FilteredBenignCount++;
+                    continue;
+                }
+                summary.Collisions.Add(new HarmonyCollisionEntry
+                {
+                    MethodSignature = methodSig,
+                    Severity = "warning",
+                    Owners = FormatHarmonyOwnerLabels(involved, pluginNamesByGuid),
+                    Reason = prefixOwners.Count >= 2
+                        ? "多个功能插件同时修改同一游戏函数的 IL 指令与前置钩子，可能产生不可预期的交互"
+                        : "多个功能插件同时通过 Transpiler 修改同一游戏函数的 IL 指令，可能发生指令偏移或功能冲突",
+                    Advice = "若遇到异常报错或功能失效，请尝试停用其中一款插件并重启游戏排查",
+                });
+            }
+            else if (prefixOwners.Count >= 2)
+            {
+                string methodSig = FormatHarmonyMethodSignature(method);
+                if (IsBenignSelfModalCoexistenceCollision(methodSig, prefixOwners))
+                {
+                    summary.FilteredBenignCount++;
+                    continue;
+                }
+                summary.Collisions.Add(new HarmonyCollisionEntry
+                {
+                    MethodSignature = methodSig,
+                    Severity = "warning",
+                    Owners = FormatHarmonyOwnerLabels(prefixOwners, pluginNamesByGuid),
+                    Reason = "多个功能插件同时在同一游戏函数上挂载了前置补丁，可能互相覆盖入参或状态",
+                    Advice = "通常可正常共存；若出现数值异常或按钮失灵，建议逐个停用排查",
+                });
+            }
+        }
+
+        summary.TotalPatchedMethods = patchedMethodCount;
+        summary.DistinctPluginOwners = distinctAllOwners.Count;
+        summary.Collisions.Sort((a, b) =>
+        {
+            int rankDiff = GetHarmonySeverityRank(a.Severity).CompareTo(GetHarmonySeverityRank(b.Severity));
+            if (rankDiff != 0)
+            {
+                return rankDiff;
+            }
+            return string.Compare(a.MethodSignature, b.MethodSignature, StringComparison.OrdinalIgnoreCase);
+        });
+
+        return summary;
+    }
+
+    private const string SelfManagerHarmonyOwnerId = "com.fanchen.modmanager.ingame";
+
+    private static bool IsBenignSelfModalCoexistenceCollision(
+        string methodSignature,
+        IReadOnlyCollection<string> involvedOwners)
+    {
+        if (string.IsNullOrWhiteSpace(methodSignature) || involvedOwners == null || involvedOwners.Count < 2)
+        {
+            return false;
+        }
+
+        bool isModalOrInputSuppressionMethod =
+            methodSignature.Contains("EscapeMenuPanel.", StringComparison.OrdinalIgnoreCase) ||
+            methodSignature.Contains("MainMenuPanel.", StringComparison.OrdinalIgnoreCase) ||
+            methodSignature.Contains("ButtonInputHandler.InvokePerformed", StringComparison.OrdinalIgnoreCase) ||
+            methodSignature.Contains("EventSystem.Update", StringComparison.OrdinalIgnoreCase);
+
+        if (!isModalOrInputSuppressionMethod)
+        {
+            return false;
+        }
+
+        bool hasSelfOwner = false;
+        int otherPluginCount = 0;
+        foreach (string owner in involvedOwners)
+        {
+            if (string.Equals(owner, SelfManagerHarmonyOwnerId, StringComparison.OrdinalIgnoreCase) ||
+                owner.StartsWith(SelfManagerHarmonyOwnerId + ".", StringComparison.OrdinalIgnoreCase))
+            {
+                hasSelfOwner = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(owner))
+            {
+                otherPluginCount++;
+            }
+        }
+
+        return hasSelfOwner && otherPluginCount == 1;
+    }
+
+    private static int GetHarmonySeverityRank(string? severity)
+    {
+        if (string.Equals(severity, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+        if (string.Equals(severity, "warning", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+        return 2;
+    }
+
+    private static Dictionary<string, string> LoadChainloaderPluginNamesSafe()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            Type? chainloaderType = SafeReflection.FindType(
+                "BepInEx.Unity.IL2CPP.IL2CPPChainloader",
+                "BepInEx.Unity.IL2CPP");
+            if (chainloaderType == null)
+            {
+                return map;
+            }
+
+            object? instance = ResolveSingletonInstance(chainloaderType);
+            if (instance == null)
+            {
+                return map;
+            }
+
+            object? pluginsObj = TryGetStaticOrInstanceMember(chainloaderType, instance, "Plugins", "_plugins");
+            if (pluginsObj == null)
+            {
+                return map;
+            }
+
+            foreach (object? entry in EnumerateAnyCollection(pluginsObj))
+            {
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                string keyGuid = ReadStringMember(entry, "Key");
+                object? pluginInfo = SafeReflection.TryGetMemberValue(entry, "Value") ?? entry;
+                object? metadata = SafeReflection.TryGetMemberValue(pluginInfo, "Metadata");
+
+                string metaGuid = metadata != null ? ReadStringMember(metadata, "GUID", "Guid") : "";
+                string metaName = metadata != null ? ReadStringMember(metadata, "Name") : "";
+
+                string resolvedGuid = !string.IsNullOrWhiteSpace(metaGuid) ? metaGuid : keyGuid;
+                if (!string.IsNullOrWhiteSpace(resolvedGuid) && !string.IsNullOrWhiteSpace(metaName))
+                {
+                    map[resolvedGuid] = metaName;
+                }
+            }
+        }
+        catch
+        {
+            // Safe degradation in offline / non-BepInEx test environments
+        }
+
+        return map;
+    }
+
+    private static List<string> FormatHarmonyOwnerLabels(
+        IEnumerable<string> rawOwners,
+        Dictionary<string, string> pluginNamesByGuid)
+    {
+        var labels = new List<string>();
+        foreach (string rawOwner in rawOwners.OrderBy(o => o, StringComparer.OrdinalIgnoreCase))
+        {
+            labels.Add(FormatSingleHarmonyOwnerLabel(rawOwner, pluginNamesByGuid));
+        }
+        return labels;
+    }
+
+    private static string FormatSingleHarmonyOwnerLabel(
+        string ownerGuid,
+        Dictionary<string, string> pluginNamesByGuid)
+    {
+        if (string.IsNullOrWhiteSpace(ownerGuid))
+        {
+            return "";
+        }
+
+        string trimmed = ownerGuid.Trim();
+        if (pluginNamesByGuid.TryGetValue(trimmed, out string? exactName) &&
+            !string.IsNullOrWhiteSpace(exactName) &&
+            !string.Equals(exactName, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{exactName} ({trimmed})";
+        }
+
+        // Prefix fallback for sub-Harmony IDs like "<PluginGUID>.SubFeature"
+        string? bestPrefixName = null;
+        int bestPrefixLen = 0;
+        foreach (var kv in pluginNamesByGuid)
+        {
+            string guid = kv.Key;
+            if (guid.Length > bestPrefixLen &&
+                trimmed.Length > guid.Length &&
+                trimmed.StartsWith(guid, StringComparison.OrdinalIgnoreCase) &&
+                (trimmed[guid.Length] == '.' || trimmed[guid.Length] == '_' || trimmed[guid.Length] == ':'))
+            {
+                bestPrefixLen = guid.Length;
+                bestPrefixName = kv.Value;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(bestPrefixName) &&
+            !string.Equals(bestPrefixName, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{bestPrefixName} ({trimmed})";
+        }
+
+        return trimmed;
+    }
+
+    private static string FormatHarmonyMethodSignature(MethodBase method)
+    {
+        try
+        {
+            string typeName = method.DeclaringType?.FullName ?? method.DeclaringType?.Name ?? "Global";
+            string methodName = method.Name ?? "UnknownMethod";
+
+            ParameterInfo[] parameters;
+            try
+            {
+                parameters = method.GetParameters();
+            }
+            catch
+            {
+                parameters = Array.Empty<ParameterInfo>();
+            }
+
+            if (parameters.Length == 0)
+            {
+                return $"{typeName}.{methodName}()";
+            }
+
+            var paramNames = new List<string>(parameters.Length);
+            foreach (ParameterInfo p in parameters)
+            {
+                paramNames.Add(p.ParameterType?.Name ?? "Object");
+            }
+            return $"{typeName}.{methodName}({string.Join(", ", paramNames)})";
+        }
+        catch
+        {
+            return method.ToString() ?? "UnknownMethod";
         }
     }
 }

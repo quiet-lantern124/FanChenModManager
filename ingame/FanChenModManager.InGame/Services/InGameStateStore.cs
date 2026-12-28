@@ -22,9 +22,9 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.3.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.4.0 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, StandaloneSaveAndAiService, and NativeGameBridgeService.
-/// Keeps 100% two-way file & native WorldApart ModRegistry/SettingsManager parity with Desktop Python.
+/// Keeps 100% two-way file &amp; native WorldApart ModRegistry/SettingsManager parity with Desktop Python.
 /// </summary>
 public sealed class InGameStateStore
 {
@@ -180,6 +180,10 @@ public sealed class InGameStateStore
 
     public bool GetEffectiveModEnabled(CatalogModEntry mod)
     {
+        if (mod.IsNonDeployableSpecial)
+        {
+            return false;
+        }
         if (_pendingModEnabled.TryGetValue(mod.Id, out bool pending))
         {
             return pending;
@@ -189,6 +193,10 @@ public sealed class InGameStateStore
 
     public bool IsModPendingRestart(CatalogModEntry mod)
     {
+        if (mod.IsNonDeployableSpecial)
+        {
+            return false;
+        }
         if (_pendingModEnabled.TryGetValue(mod.Id, out bool pending))
         {
             return pending != mod.Deployed;
@@ -270,6 +278,10 @@ public sealed class InGameStateStore
 
     public void SetModEnabledPending(CatalogModEntry mod, bool enabled)
     {
+        if (mod.IsNonDeployableSpecial)
+        {
+            return;
+        }
         if (enabled == mod.Deployed && _pendingProfileName == null)
         {
             _pendingModEnabled.Remove(mod.Id);
@@ -411,6 +423,12 @@ public sealed class InGameStateStore
     {
         appliedLive = false;
         message = "";
+
+        if (mod.IsNonDeployableSpecial)
+        {
+            message = "该条目为不可自动部署的特殊或外部资源，请点击「打开目录」按说明使用";
+            return false;
+        }
 
         if (mod.IsPureLiveToggleableUgc)
         {
@@ -1807,6 +1825,7 @@ public sealed class InGameStateStore
                 CategoryLabel = m.CategoryLabel,
                 UgcSubtypes = m.UgcSubtypes != null ? new List<string>(m.UgcSubtypes) : new List<string>(),
                 AffectsSave = m.AffectsSave,
+                ArchivePasswordHint = m.ArchivePasswordHint,
                 Version = string.IsNullOrWhiteSpace(m.Version) ? "1.0.0" : m.Version,
                 Author = WorkshopFormatting.SanitizeExternalUgcText(m.Author),
                 Summary = WorkshopFormatting.SanitizeExternalUgcText(m.Summary),
@@ -2005,7 +2024,11 @@ public sealed class InGameStateStore
                     }
                     string modType = ReadStr(m, "mod_type") ?? "bepinex_mirror";
                     string catLabel = ReadStr(m, "category_label")
-                                      ?? (modType == "native_ugc" ? "角色外观" : (modType == "external_tool" ? "辅助工具" : "功能扩展"));
+                                      ?? (modType == "native_ugc" ? "角色外观"
+                                          : (modType == "melonloader_mod" ? "MelonLoader 专属"
+                                              : (modType == "manual_archive" ? "需手动解压"
+                                                  : (modType == "media_resource_pack" ? "素材资源包"
+                                                      : (modType == "external_tool" ? "外部工具" : "功能扩展")))));
 
                     snap.Mods.Add(new CatalogModEntry
                     {
@@ -2020,6 +2043,7 @@ public sealed class InGameStateStore
                         CategoryLabel = catLabel,
                         UgcSubtypes = ReadStrList(m["ugc_subtypes"]),
                         AffectsSave = ReadBool(m, "affects_save", false),
+                        ArchivePasswordHint = ReadStr(m, "archive_password_hint"),
                         Version = ReadStr(m, "version") ?? "1.0.0",
                         Author = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "author") ?? ""),
                         Summary = WorkshopFormatting.SanitizeExternalUgcText(ReadStr(m, "summary") ?? ""),

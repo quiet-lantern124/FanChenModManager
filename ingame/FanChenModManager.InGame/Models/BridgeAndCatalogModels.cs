@@ -47,6 +47,7 @@ public sealed class CatalogModEntry
     public string CategoryLabel { get; set; } = "功能扩展";
     public List<string> UgcSubtypes { get; set; } = new();
     public bool AffectsSave { get; set; }
+    public string? ArchivePasswordHint { get; set; }
     public string Version { get; set; } = "1.0.0";
     public string Author { get; set; } = "";
     public string Summary { get; set; } = "";
@@ -90,12 +91,35 @@ public sealed class CatalogModEntry
         ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase) ||
         ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase);
 
+    public bool IsMelonLoaderMod => ModType.Equals("melonloader_mod", StringComparison.OrdinalIgnoreCase);
+    public bool IsManualArchive => ModType.Equals("manual_archive", StringComparison.OrdinalIgnoreCase);
+    public bool IsMediaResourcePack => ModType.Equals("media_resource_pack", StringComparison.OrdinalIgnoreCase);
+    public bool IsExternalTool => ModType.Equals("external_tool", StringComparison.OrdinalIgnoreCase);
+    public bool IsNonDeployableSpecial => IsMelonLoaderMod || IsManualArchive || IsMediaResourcePack || IsExternalTool || (!IsCodeMod && !IsNativeUgc);
+    public bool IsDeployable => !IsNonDeployableSpecial;
+
     public bool IsPureLiveToggleableUgc => IsNativeUgc && !AffectsSave;
 
     public string PreciseTypeBadgeLabel
     {
         get
         {
+            if (IsMelonLoaderMod)
+            {
+                return "MelonLoader 专属";
+            }
+            if (IsManualArchive)
+            {
+                return "需手动解压";
+            }
+            if (IsMediaResourcePack)
+            {
+                return "素材资源包";
+            }
+            if (IsExternalTool)
+            {
+                return "外部工具";
+            }
             if (IsCodeMod)
             {
                 return "功能扩展";
@@ -114,6 +138,31 @@ public sealed class CatalogModEntry
             }
             return string.IsNullOrWhiteSpace(CategoryLabel) ? "功能扩展" : CategoryLabel;
         }
+    }
+
+    public string? TryExtractArchivePassword()
+    {
+        if (!string.IsNullOrWhiteSpace(ArchivePasswordHint))
+        {
+            return ArchivePasswordHint!.Trim();
+        }
+        string combined = $"{Summary} {Name}";
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return null;
+        }
+        var m = System.Text.RegularExpressions.Regex.Match(
+            combined,
+            @"密码[:：\s]*([A-Za-z0-9_\u4e00-\u9fff]+)");
+        if (m.Success)
+        {
+            string pwd = m.Groups[1].Value.Trim();
+            if (!string.IsNullOrEmpty(pwd))
+            {
+                return pwd;
+            }
+        }
+        return null;
     }
 
     public ulong TryGetWorkshopUlong()

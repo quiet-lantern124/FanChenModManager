@@ -98,6 +98,17 @@ public static class StandaloneFullDeployer
         "源代码",
         "03-工具",
         "02-素材模板",
+        "tool",
+        "tools",
+        "internal",
+        "bepinexbootstrap",
+        "安装文件",
+        "环境前置",
+        "loader",
+        "runtime",
+        "steam直启",
+        "worldknowledge-archiverepair",
+        "tts-engines",
         "backup",
         "backups",
         ".git",
@@ -1904,6 +1915,34 @@ public static class StandaloneFullDeployer
         bool looseDirectMode = isDirectMod && !hasRootBepInEx;
         string defaultDirectSubdir = DeriveDirectPluginSubdir(mod, sourceRoot);
 
+        // Pre-detect any top-level bootstrap/embedded-runtime folders inside a loose direct mod
+        // (e.g. BepInExBootstrap/, 安装文件/, 环境前置/, python-3.15-embed-win32/) so they never leak into plugins/
+        var skippedTopDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (looseDirectMode)
+        {
+            try
+            {
+                foreach (string child in Directory.GetDirectories(sourceRoot))
+                {
+                    string cname = Path.GetFileName(child);
+                    if (TopLevelClutterDirs.Contains(cname) ||
+                        cname.StartsWith("python", StringComparison.OrdinalIgnoreCase) ||
+                        StandaloneModScanner.IsBackupArtifactName(cname) ||
+                        Directory.Exists(Path.Combine(child, "BepInEx", "core")) ||
+                        Directory.Exists(Path.Combine(child, "dotnet")) ||
+                        File.Exists(Path.Combine(child, "winhttp.dll")) ||
+                        File.Exists(Path.Combine(child, "doorstop_config.ini")))
+                    {
+                        skippedTopDirs.Add(cname);
+                    }
+                }
+            }
+            catch
+            {
+                // Best effort
+            }
+        }
+
         foreach (string srcFile in Directory.EnumerateFiles(sourceRoot, "*", SearchOption.AllDirectories))
         {
             string rawRel = Path.GetRelativePath(sourceRoot, srcFile).Replace('\\', '/');
@@ -1914,10 +1953,38 @@ public static class StandaloneFullDeployer
                 result.StrippedBepInExFiles++;
                 continue;
             }
+            if (looseDirectMode)
+            {
+                int slashPos = rawRel.IndexOf('/');
+                if (slashPos > 0 && skippedTopDirs.Contains(rawRel.Substring(0, slashPos)))
+                {
+                    result.StrippedBepInExFiles++;
+                    continue;
+                }
+                if (slashPos < 0 &&
+                    (fname.Equals("mod.json", StringComparison.OrdinalIgnoreCase) ||
+                     fname.Equals("mod.json.fanchen_disabled", StringComparison.OrdinalIgnoreCase) ||
+                     fname.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (StandaloneModScanner.IsPureBaselineZipFileName(fname))
+                    {
+                        result.StrippedBepInExFiles++;
+                    }
+                    continue;
+                }
+            }
             if (isDirectMod &&
                 (IsTopLevelClutterRelPath(rawRel) ||
                  StandaloneModScanner.IsPureBaselineZipFileName(fname) ||
                  StandaloneModScanner.IsBackupArtifactName(fname)))
+            {
+                continue;
+            }
+            // In loose direct mode, filter out blacklisted runtime DLLs (e.g. LocalModManager.dll, python*.dll, Microsoft.*.dll)
+            if (looseDirectMode &&
+                fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                !rules.IsSharedContract(fname) &&
+                !StandaloneModScanner.IsValidBepInExPluginClassification(StandaloneModScanner.ClassifyDllPeFile(srcFile)))
             {
                 continue;
             }
@@ -2362,6 +2429,101 @@ public static class StandaloneFullDeployer
             }
         }
 
+        // Mode 2 (v1.4.0): Flat/subdir PE-gated BepInEx plugin zip WITHOUT a `BepInEx/plugins/` prefix
+        // (e.g. 3860456011 WorldApartTrainer-1.5.0.zip containing WorldApartTrainer.dll + loader/winhttp.dll + install.ps1).
+        // Strictly extracts ONLY PE-valid BepInEx plugin DLLs (+ shared contracts & optional .cfg), NEVER loader/winhttp.dll or scripts!
+        if (deployedFiles.Count == 0)
+        {
+            foreach (ZipArchiveEntry entry in za.Entries)
+            {
+                string decoded = StandaloneJsonHelper.NormalizeZipEntryName(entry.FullName);
+                if (string.IsNullOrWhiteSpace(decoded) || decoded.EndsWith("/", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string name = decoded.TrimStart('/');
+                string rel = (!string.IsNullOrEmpty(zipRootPrefix) && name.StartsWith(zipRootPrefix, StringComparison.OrdinalIgnoreCase))
+                    ? name.Substring(zipRootPrefix.Length).TrimStart('/')
+                    : name;
+                if (string.IsNullOrWhiteSpace(rel) || ContainsTraversalSegment(rel))
+                {
+                    continue;
+                }
+                if (IsBaselineRelPath(rel) ||
+                    StandaloneModScanner.IsZipEntryInExcludedRuntimePath(rel))
+                {
+                    result.StrippedBepInExFiles++;
+                    continue;
+                }
+
+                string fname = Path.GetFileName(rel);
+                if (string.IsNullOrWhiteSpace(fname) ||
+                    StandaloneModScanner.IsBackupArtifactName(fname))
+                {
+                    continue;
+                }
+
+                if (fname.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) &&
+                    !fname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cfgRel = $"BepInEx/config/{fname}";
+                    string cfgDest = Path.GetFullPath(Path.Combine(gameDir, cfgRel.Replace('/', Path.DirectorySeparatorChar)));
+                    if (cfgDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (File.Exists(cfgDest))
+                        {
+                            result.PreservedConfigs.Add(cfgRel);
+                        }
+                        else
+                        {
+                            ExtractZipEntryToFile(entry, cfgDest);
+                        }
+                    }
+                    continue;
+                }
+
+                if (!fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                    fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (rules.IsSharedContract(fname))
+                {
+                    string cRel = $"BepInEx/plugins/{fname}";
+                    string cDest = Path.GetFullPath(Path.Combine(gameDir, cRel.Replace('/', Path.DirectorySeparatorChar)));
+                    if (cDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ExtractZipEntryToFile(entry, cDest);
+                        RemoveStaleDisabledTwins(cDest);
+                        deployedFiles.Add(cRel);
+                        deployedContracts.Add(fname);
+                    }
+                    continue;
+                }
+
+                DllPeClassification peCls = StandaloneModScanner.ClassifyZipEntryPe(entry, fname);
+                if (!StandaloneModScanner.IsValidBepInExPluginClassification(peCls))
+                {
+                    continue;
+                }
+
+                string stem = Path.GetFileNameWithoutExtension(fname);
+                if (string.IsNullOrWhiteSpace(stem))
+                {
+                    continue;
+                }
+                string dllRel = $"BepInEx/plugins/{stem}/{fname}";
+                string dllDest = Path.GetFullPath(Path.Combine(gameDir, dllRel.Replace('/', Path.DirectorySeparatorChar)));
+                if (dllDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    ExtractZipEntryToFile(entry, dllDest);
+                    RemoveStaleDisabledTwins(dllDest);
+                    deployedFiles.Add(dllRel);
+                }
+            }
+        }
+
         return (deployedFiles, deployedContracts.OrderBy(x => x, StringComparer.Ordinal).ToList());
     }
 
@@ -2484,6 +2646,105 @@ public static class StandaloneFullDeployer
                 {
                     deployedContracts.Add(fname);
                 }
+            }
+        }
+
+        // v1.4.0: Also support flat top-level files directly inside Payload/ (e.g. 3853015218 payload/WorldApartClearScreen.dll
+        // + payload/LocalModManager.Abstractions.dll + payload/com.worldapart.clearscreen.cfg, skipping LocalModManager.dll & baseline zips!)
+        foreach (string srcFile in Directory.GetFiles(payloadDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            string fname = Path.GetFileName(srcFile);
+            if (string.IsNullOrWhiteSpace(fname) ||
+                StandaloneModScanner.IsBackupArtifactName(fname))
+            {
+                continue;
+            }
+
+            if (fname.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                if (StandaloneModScanner.IsPureBaselineZipFileName(fname))
+                {
+                    result.StrippedBepInExFiles++;
+                }
+                continue;
+            }
+
+            if (fname.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+            {
+                if (fname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.StrippedBepInExFiles++;
+                    continue;
+                }
+                string cfgRel = $"BepInEx/config/{fname}";
+                string cfgDest = Path.GetFullPath(Path.Combine(gameDir, cfgRel.Replace('/', Path.DirectorySeparatorChar)));
+                if (cfgDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (File.Exists(cfgDest))
+                    {
+                        result.PreservedConfigs.Add(cfgRel);
+                    }
+                    else
+                    {
+                        string? cfgParent = Path.GetDirectoryName(cfgDest);
+                        if (!string.IsNullOrWhiteSpace(cfgParent))
+                        {
+                            Directory.CreateDirectory(cfgParent);
+                        }
+                        File.Copy(srcFile, cfgDest, overwrite: false);
+                    }
+                }
+                continue;
+            }
+
+            if (!fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (rules.IsSharedContract(fname))
+            {
+                string cRel = $"BepInEx/plugins/{fname}";
+                string cDest = Path.GetFullPath(Path.Combine(gameDir, cRel.Replace('/', Path.DirectorySeparatorChar)));
+                if (cDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? parent = Path.GetDirectoryName(cDest);
+                    if (!string.IsNullOrWhiteSpace(parent))
+                    {
+                        Directory.CreateDirectory(parent);
+                    }
+                    File.Copy(srcFile, cDest, overwrite: true);
+                    RemoveStaleDisabledTwins(cDest);
+                    deployedFiles.Add(cRel);
+                    deployedContracts.Add(fname);
+                }
+                continue;
+            }
+
+            DllPeClassification peCls = StandaloneModScanner.ClassifyDllPeFile(srcFile);
+            if (!StandaloneModScanner.IsValidBepInExPluginClassification(peCls))
+            {
+                continue;
+            }
+
+            string stem = Path.GetFileNameWithoutExtension(fname);
+            if (string.IsNullOrWhiteSpace(stem))
+            {
+                continue;
+            }
+            string dllRel = $"BepInEx/plugins/{stem}/{fname}";
+            string dllDest = Path.GetFullPath(Path.Combine(gameDir, dllRel.Replace('/', Path.DirectorySeparatorChar)));
+            if (dllDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                string? parent = Path.GetDirectoryName(dllDest);
+                if (!string.IsNullOrWhiteSpace(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+                File.Copy(srcFile, dllDest, overwrite: true);
+                RemoveStaleDisabledTwins(dllDest);
+                deployedFiles.Add(dllRel);
             }
         }
 

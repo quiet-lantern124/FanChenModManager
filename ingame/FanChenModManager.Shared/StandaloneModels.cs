@@ -333,6 +333,14 @@ public sealed class StandaloneCompanionAction
     }
 }
 
+public enum DllPeClassification
+{
+    NonBepInExRuntime = 0,
+    BepInExIl2Cpp = 1,
+    MelonLoader = 2,
+    SyntheticStub = 3,
+}
+
 public sealed class StandaloneModRecord
 {
     public string Id { get; set; } = "";
@@ -367,6 +375,7 @@ public sealed class StandaloneModRecord
     public string NativeModId { get; set; } = "";
     public List<string> UgcSubtypes { get; set; } = new();
     public bool AffectsSave { get; set; }
+    public string? ArchivePasswordHint { get; set; }
 
     public List<string> UgcTargets { get; set; } = new();
     public List<string> PluginDirs { get; set; } = new();
@@ -384,6 +393,7 @@ public sealed class StandaloneModRecord
         ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase) ||
         ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase) ||
         ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase);
+    public bool Deployable => IsCodeMod || IsNativeUgc;
 
     public JsonObject ToCatalogJsonObject()
     {
@@ -442,6 +452,8 @@ public sealed class StandaloneModRecord
             ["native_mod_id"] = NativeModId,
             ["ugc_subtypes"] = StandaloneJsonHelper.ToJsonArray(UgcSubtypes),
             ["affects_save"] = AffectsSave,
+            ["deployable"] = Deployable,
+            ["archive_password_hint"] = ArchivePasswordHint,
             ["ugc_targets"] = StandaloneJsonHelper.ToJsonArray(UgcTargets),
             ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(PluginDirs),
             ["contracts"] = StandaloneJsonHelper.ToJsonArray(Contracts),

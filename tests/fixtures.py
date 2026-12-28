@@ -148,7 +148,7 @@ class SyntheticWorkspace:
         )
         _write_bytes(
             mirror / "A1" / "BepInEx" / "plugins" / "A1IndexTTSMod" / "A1IndexTTSMod.dll",
-            b"FAKE-A1INDEXTTS-PLUGIN",
+            b"MZ-FAKE-A1INDEXTTS-PLUGIN",
         )
         _write_text(
             mirror / "A1" / "BepInEx" / "config" / "org.a1indextts.mod.cfg",
@@ -164,22 +164,22 @@ class SyntheticWorkspace:
             zf.writestr("winhttp.dll", b"BUNDLED-OLD-WINHTTP-DO-NOT-OVERWRITE")
             zf.writestr("doorstop_config.ini", "[General]\nenabled = true\n")
             zf.writestr("BepInEx/core/BepInEx.Core.dll", b"BUNDLED-OLD-BEPINEX-CORE-DO-NOT-OVERWRITE")
-            zf.writestr("BepInEx/plugins/BuWenFanChen.Contracts.dll", b"FAKE-BUWENFANCHEN-CONTRACTS")
-            zf.writestr("BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll", b"FAKE-BUWENFANCHEN-PLUGIN")
+            zf.writestr("BepInEx/plugins/BuWenFanChen.Contracts.dll", b"MZ-FAKE-BUWENFANCHEN-CONTRACTS")
+            zf.writestr("BepInEx/plugins/BuWenFanChen/BuWenFanChen.dll", b"MZ-FAKE-BUWENFANCHEN-PLUGIN")
             zf.writestr("BepInEx/config/BuWenFanChen.cfg", "[General]\nDefaultOption = original\n")
 
         # 4. BepInEx Direct Mod (3841847580 - FanChenSuite, F7 hotkey in rules)
         direct_a = self.workshop_dir / "3841847580"
         _write_bytes(
             direct_a / "BepInEx" / "plugins" / "FanChenSuite" / "FanChenSuite.dll",
-            b"FAKE-FANCHENSUITE-PLUGIN",
+            b"MZ-FAKE-FANCHENSUITE-PLUGIN",
         )
 
         # 5. Another Direct Mod colliding on F7 hotkey (小游戏速玩 / MiniGameQuickPlay in rules.json)
         direct_b = self.workshop_dir / "3899990001"
         _write_bytes(
             direct_b / "BepInEx" / "plugins" / "MiniGameQuickPlay" / "MiniGameQuickPlay.dll",
-            b"FAKE-MINIGAME-PLUGIN",
+            b"MZ-FAKE-MINIGAME-PLUGIN",
         )
         _write_text(direct_b / "README.txt", "小游戏速玩 插件，按 F7 打开菜单")
 

@@ -41,9 +41,13 @@ from .paths import (
 )
 from .scanner import (
     CODE_MOD_TYPES,
+    PE_KIND_BEPINEX_IL2CPP,
+    PE_KIND_SYNTHETIC_STUB,
     SELF_PACKAGE_MARKER_FILENAME,
     _decode_zip_name,
     _find_child_ci,
+    classify_dll_pe_bytes,
+    classify_dll_pe_file,
     get_ugc_overlaps,
     is_manager_self_package,
     is_shared_contract,
@@ -55,7 +59,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.3.0"
+_DEFAULT_SELF_RELEASE_VERSION = "1.4.0"
 
 # Verified 《不问凡尘》 (WorldApart) Unity PlayerPrefs Registry Sync constants (Windows HKCU REG_BINARY)
 NATIVE_REGISTRY_SUBKEY = r"Software\Nuverse\WorldApart"
@@ -87,6 +91,11 @@ _IGNORED_INSTALLER_ROOT_FILES = {
     "安装到bepinex.bat",
     "changelog.txt",
     "fanchen_manager_self.json",
+    "mod.json",
+    "使用说明.txt",
+    "创意工坊简介.txt",
+    "工坊介绍.txt",
+    "校验值.txt",
 }
 
 _IGNORED_DIRECT_ROOT_EXTENSIONS = (
@@ -123,12 +132,20 @@ _IGNORED_DIRECT_TOP_DIRS = frozenset(
         "03-工具",
         "04-文档",
         "tools",
+        "tool",
+        "bepinexbootstrap",
+        "loader",
+        "安装文件",
+        "源码",
+        "screenshots",
     }
 )
 
 _PURE_BASELINE_ZIP_PATTERNS = (
     "bepinex-runtime*.zip",
     "bepinex_runtime*.zip",
+    "bepinex-6.*.zip",
+    "bepinex_6.*.zip",
     "unity-libs*.zip",
     "unity_libs*.zip",
 )
@@ -244,7 +261,7 @@ def _is_ignored_direct_root_relpath(rel_posix: str) -> bool:
     top_dir = norm.split("/", 1)[0]
     if top_dir in _IGNORED_DIRECT_TOP_DIRS:
         return True
-    if "源码" in top_dir or "工具" in top_dir or "文档" in top_dir:
+    if any(tok in top_dir for tok in ("源码", "工具", "文档", "bootstrap", "安装文件", "python-", "melonloader")):
         return True
     return False
 
@@ -2044,7 +2061,7 @@ def _deploy_from_zip(
     rules: dict[str, Any],
     result: DeployResult,
 ) -> tuple[list[str], list[str]]:
-    """Extract a zip-packaged mod: BepInEx plugins, UI skin PNGs, and companion GUI tools."""
+    """Extract a zip-packaged mod: standard BepInEx/plugins/ OR flat PE-validated plugin zip (e.g. 3860456011)."""
     deployed_files: list[str] = []
     deployed_contracts: list[str] = []
     prefix_lower = (zip_root_prefix or "").lower()
@@ -2052,7 +2069,74 @@ def _deploy_from_zip(
     headless_set = {str(x).lower() for x in rules.get("headless_executables", [])}
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        has_standard_bepinex_plugins = any(
+            (not info.is_dir()) and "bepinex/plugins/" in _decode_zip_name(info).lstrip("/").lower()
+            for info in infos
+        )
+
+        if not has_standard_bepinex_plugins:
+            # Flat plugin zip mode (e.g. 3860456011 WorldApartTrainer-1.5.0.zip):
+            # Extract ONLY PE-validated bepinex_il2cpp/synthetic_stub plugin DLLs, shared contracts,
+            # and non-BepInEx .cfg files; NEVER extract loader/winhttp.dll, install.ps1, .bat, etc.
+            for info in infos:
+                if info.is_dir() or (info.flag_bits & 0x1):
+                    continue
+                name = _decode_zip_name(info).lstrip("/")
+                if not name or ".." in Path(name).parts:
+                    continue
+                low = name.lower()
+                parts = [p for p in name.split("/") if p]
+                fname = parts[-1]
+                fl = fname.lower()
+                if _is_baseline_relpath(name) or fl == "winhttp.dll" or "loader/" in low:
+                    result.stripped_bepinex_files += 1
+                    continue
+                if _has_bak_segment(name) or _is_ignored_direct_root_relpath(name):
+                    continue
+                if fl.endswith(".cfg") and fl != "bepinex.cfg":
+                    cfg_rel = f"BepInEx/config/{fname}"
+                    dest = game_dir / Path(cfg_rel)
+                    if dest.exists():
+                        result.preserved_configs.append(cfg_rel)
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    continue
+                if not fl.endswith(".dll"):
+                    continue
+                if is_shared_contract(fname, rules):
+                    dest_rel = f"BepInEx/plugins/{fname}"
+                    dest = game_dir / Path(dest_rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    deployed_contracts.append(fname)
+                    continue
+                try:
+                    read_len = info.file_size if info.file_size <= 2 * 1024 * 1024 else 512 * 1024
+                    with zf.open(info, "r") as ef:
+                        pe_raw = ef.read(read_len)
+                except (OSError, RuntimeError, zipfile.BadZipFile):
+                    continue
+                pe_kind = classify_dll_pe_bytes(pe_raw, fname)
+                if pe_kind not in (PE_KIND_BEPINEX_IL2CPP, PE_KIND_SYNTHETIC_STUB):
+                    continue
+                dll_stem = Path(fname).stem
+                dest_rel = f"BepInEx/plugins/{dll_stem}/{fname}"
+                dest = game_dir / Path(dest_rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                deployed_files.append(dest_rel)
+                for stale_ext in (".disabled", ".off"):
+                    twin = dest.with_name(dest.name + stale_ext)
+                    if twin.is_file():
+                        twin.unlink(missing_ok=True)
+            return deployed_files, sorted(set(deployed_contracts))
+
+        for info in infos:
             if info.is_dir():
                 continue
             name = _decode_zip_name(info).lstrip("/")
@@ -2187,11 +2271,36 @@ def _deploy_from_payload_dir(
                             if twin.is_file():
                                 twin.unlink(missing_ok=True)
 
-        elif entry.is_file() and entry.name.lower().endswith(".dll") and is_shared_contract(entry.name, rules):
-            dest = game_dir / "BepInEx" / "plugins" / entry.name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(entry, dest)
-            deployed_contracts.append(entry.name)
+        elif entry.is_file():
+            el = entry.name.lower()
+            if el.endswith(".zip") and _is_pure_baseline_zip_relpath(entry.name):
+                result.stripped_bepinex_files += 1
+                continue
+            if el.endswith(".cfg") and el != "bepinex.cfg":
+                cfg_rel = f"BepInEx/config/{entry.name}"
+                dest = game_dir / Path(cfg_rel)
+                if dest.exists():
+                    result.preserved_configs.append(cfg_rel)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(entry, dest)
+                continue
+            if el.endswith(".dll") and el != "winhttp.dll" and ".bak" not in el:
+                if is_shared_contract(entry.name, rules):
+                    dest = game_dir / "BepInEx" / "plugins" / entry.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(entry, dest)
+                    deployed_contracts.append(entry.name)
+                elif classify_dll_pe_file(entry) in (PE_KIND_BEPINEX_IL2CPP, PE_KIND_SYNTHETIC_STUB):
+                    dest_rel = f"BepInEx/plugins/{entry.stem}/{entry.name}"
+                    dest = game_dir / Path(dest_rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(entry, dest)
+                    deployed_files.append(dest_rel)
+                    for stale_ext in (".disabled", ".off"):
+                        twin = dest.with_name(dest.name + stale_ext)
+                        if twin.is_file():
+                            twin.unlink(missing_ok=True)
 
     return deployed_files, sorted(set(deployed_contracts))
 

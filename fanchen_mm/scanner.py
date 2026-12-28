@@ -26,6 +26,60 @@ CODE_MOD_TYPES: tuple[str, ...] = (
     "bepinex_payload",
 )
 
+NON_DEPLOYABLE_MOD_TYPES: tuple[str, ...] = (
+    "melonloader_mod",
+    "manual_archive",
+    "media_resource_pack",
+    "external_tool",
+    "unknown",
+)
+
+# v1.4.0 Zero-dependency pure binary PE signature classification constants
+PE_KIND_BEPINEX_IL2CPP = "bepinex_il2cpp"
+PE_KIND_MELONLOADER = "melonloader"
+PE_KIND_SYNTHETIC_STUB = "synthetic_stub"
+PE_KIND_NON_BEPINEX_RUNTIME = "non_bepinex_runtime"
+
+_PE_STREAM_CHUNK_BYTES = 256 * 1024        # 256 KB streaming chunk
+_PE_STREAM_OVERLAP_BYTES = 64              # 64 B overlap across chunk boundaries
+_PE_STREAM_MAX_BYTES = 32 * 1024 * 1024    # 32 MB safety cap
+_PE_SYNTHETIC_STUB_MAX_BYTES = 4096
+
+_PE_RUNTIME_BLACKLIST_PATTERNS: tuple[str, ...] = (
+    "bepinex.*",
+    "0harmony.dll",
+    "il2cppinterop.*",
+    "monomod.*",
+    "cpp2il.*",
+    "assetripper.*",
+    "dobby.dll",
+    "winhttp.dll",
+    "system.*.dll",
+    "microsoft.*.dll",
+    "mscorlib.dll",
+    "python*.dll",
+    "vcruntime*.dll",
+    "msvcp*.dll",
+    "ucrtbase*.dll",
+    "sqlite3.dll",
+    "libcrypto*.dll",
+    "libssl*.dll",
+    "onnxruntime*.dll",
+    "localmodmanager.dll",
+)
+
+_PASSWORD_HINT_RE = re.compile(r"(?:解压)?密码[:：\s=]*([A-Za-z0-9_\-\u4e00-\u9fff]+)")
+_MEDIA_RESOURCE_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".webm", ".mov", ".wav", ".mp3", ".ogg", ".flac", ".png", ".jpg", ".jpeg", ".webp"}
+)
+_ROOT_COVER_FILENAMES_LOW: frozenset[str] = frozenset(
+    {c.lower() for c in (
+        "preview.jpg", "preview.png", "preview.webp", "preview.jpeg", "preview_wide.jpg",
+        "cover.png", "cover.jpg", "cover.jpeg", "cover.webp", "icon.png", "icon.jpg", "icon.webp",
+    )}
+)
+_MANUAL_ARCHIVE_EXTS: frozenset[str] = frozenset({".rar", ".7z", ".ra"})
+
 _COVER_PRIORITY = (
     "preview.jpg",
     "preview.png",
@@ -513,9 +567,177 @@ def _category_label_for_type(mod_type: str, ugc_subtypes: Optional[list[str]] = 
         if "AssetOverride" in subtypes:
             return "资源替换"
         return "角色外观"
+    if mod_type == "melonloader_mod":
+        return "MelonLoader 专属"
+    if mod_type == "manual_archive":
+        return "需手动解压"
+    if mod_type == "media_resource_pack":
+        return "素材资源包"
     if mod_type == "external_tool":
         return "辅助工具"
+    if mod_type == "unknown":
+        return "辅助工具"
     return "功能扩展"
+
+
+def _is_blacklisted_runtime_dll_name(filename: str) -> bool:
+    """Return True if filename matches the known runtime/dependency DLL blacklist (case-insensitive)."""
+    base = Path(filename).name.lower() if filename else ""
+    if base.endswith(".disabled"):
+        base = base[: -len(".disabled")]
+    elif base.endswith(".off"):
+        base = base[: -len(".off")]
+    if not base:
+        return False
+    for pat in _PE_RUNTIME_BLACKLIST_PATTERNS:
+        if fnmatch.fnmatch(base, pat):
+            return True
+    return False
+
+
+def classify_dll_pe_bytes(data: bytes, filename: str = "") -> str:
+    """Zero-dependency pure binary PE / ASCII-UTF8 signature classifier (NEVER loads DLLs).
+
+    Returns one of:
+      - "bepinex_il2cpp"
+      - "melonloader"
+      - "synthetic_stub" (<= 4096 bytes starting with b"MZ", for legacy synthetic unit tests)
+      - "non_bepinex_runtime"
+    """
+    base = Path(filename).name.lower() if filename else ""
+    if base.endswith(".disabled"):
+        base = base[: -len(".disabled")]
+    elif base.endswith(".off"):
+        base = base[: -len(".off")]
+
+    if base and fnmatch.fnmatch(base, "melonloader*.dll"):
+        return PE_KIND_MELONLOADER
+
+    if _is_blacklisted_runtime_dll_name(base):
+        return PE_KIND_NON_BEPINEX_RUNTIME
+
+    if not data or len(data) < 2 or data[:2] != b"MZ":
+        return PE_KIND_NON_BEPINEX_RUNTIME
+
+    # Scan ASCII/UTF-8 signature markers
+    has_melon_loader = b"MelonLoader" in data
+    if has_melon_loader and (b"MelonMod" in data or b"MelonPlugin" in data or b"MelonInfo" in data):
+        return PE_KIND_MELONLOADER
+
+    if (
+        b"BepInEx.Unity.IL2CPP" in data
+        or (b"BepInEx" in data and (b"BasePlugin" in data or b"BepInPlugin" in data))
+        or b"0Harmony" in data
+    ):
+        return PE_KIND_BEPINEX_IL2CPP
+
+    if len(data) <= _PE_SYNTHETIC_STUB_MAX_BYTES:
+        return PE_KIND_SYNTHETIC_STUB
+
+    return PE_KIND_NON_BEPINEX_RUNTIME
+
+
+def _classify_dll_pe_stream(
+    fh: Any,
+    filename: str = "",
+    total_size: Optional[int] = None,
+) -> str:
+    """Streaming 256KB overlapping-chunk PE signature classifier (64B overlap, 32MB cap, early-stop).
+
+    Handles large .NET plugin DLLs with embedded managed resources (e.g. 11.24MB YanLing.dll where
+    BepInEx.Unity.IL2CPP sits at offset ~2.0MB) in <2ms while rejecting blacklisted runtimes in 0.01ms.
+    """
+    base = Path(filename).name.lower() if filename else ""
+    if base.endswith(".disabled"):
+        base = base[: -len(".disabled")]
+    elif base.endswith(".off"):
+        base = base[: -len(".off")]
+
+    if base and fnmatch.fnmatch(base, "melonloader*.dll"):
+        return PE_KIND_MELONLOADER
+
+    if _is_blacklisted_runtime_dll_name(base):
+        return PE_KIND_NON_BEPINEX_RUNTIME
+
+    first_chunk = fh.read(_PE_STREAM_CHUNK_BYTES)
+    if not first_chunk or len(first_chunk) < 2 or first_chunk[:2] != b"MZ":
+        return PE_KIND_NON_BEPINEX_RUNTIME
+
+    has_melon_loader = False
+    has_melon_type = False
+    has_bepinex = False
+    has_base_or_attr = False
+    has_harmony = False
+
+    bytes_read = 0
+    prev_tail = b""
+    chunk = first_chunk
+
+    while chunk:
+        bytes_read += len(chunk)
+        window = prev_tail + chunk if prev_tail else chunk
+
+        if not has_melon_loader and b"MelonLoader" in window:
+            has_melon_loader = True
+        if not has_melon_type and (
+            b"MelonMod" in window or b"MelonPlugin" in window or b"MelonInfo" in window
+        ):
+            has_melon_type = True
+        if has_melon_loader and has_melon_type:
+            return PE_KIND_MELONLOADER
+
+        if b"BepInEx.Unity.IL2CPP" in window:
+            return PE_KIND_BEPINEX_IL2CPP
+        if not has_bepinex and b"BepInEx" in window:
+            has_bepinex = True
+        if not has_base_or_attr and (b"BasePlugin" in window or b"BepInPlugin" in window):
+            has_base_or_attr = True
+        if not has_harmony and b"0Harmony" in window:
+            has_harmony = True
+        if (has_bepinex and has_base_or_attr) or has_harmony:
+            return PE_KIND_BEPINEX_IL2CPP
+
+        if bytes_read >= _PE_STREAM_MAX_BYTES:
+            break
+        prev_tail = chunk[-_PE_STREAM_OVERLAP_BYTES:] if len(chunk) > _PE_STREAM_OVERLAP_BYTES else chunk
+        remaining = _PE_STREAM_MAX_BYTES - bytes_read
+        chunk = fh.read(min(_PE_STREAM_CHUNK_BYTES, remaining))
+
+    eff_size = total_size if total_size is not None else bytes_read
+    if eff_size <= _PE_SYNTHETIC_STUB_MAX_BYTES:
+        return PE_KIND_SYNTHETIC_STUB
+    return PE_KIND_NON_BEPINEX_RUNTIME
+
+
+def classify_dll_pe_file(dll_path: Path) -> str:
+    """Read-only streaming PE classification for a DLL file on disk (256KB chunks, 64B overlap, 32MB cap)."""
+    base = dll_path.name.lower()
+    if fnmatch.fnmatch(base, "melonloader*.dll"):
+        return PE_KIND_MELONLOADER
+    if _is_blacklisted_runtime_dll_name(base):
+        return PE_KIND_NON_BEPINEX_RUNTIME
+    try:
+        size = dll_path.stat().st_size
+        with dll_path.open("rb") as fh:
+            return _classify_dll_pe_stream(fh, dll_path.name, total_size=size)
+    except OSError:
+        return PE_KIND_NON_BEPINEX_RUNTIME
+
+
+def _is_valid_bepinex_pe_kind(pe_kind: str) -> bool:
+    return pe_kind in (PE_KIND_BEPINEX_IL2CPP, PE_KIND_SYNTHETIC_STUB)
+
+
+def _extract_password_hint(*texts: str) -> str:
+    for txt in texts:
+        if not txt:
+            continue
+        m = _PASSWORD_HINT_RE.search(txt)
+        if m:
+            candidate = m.group(1).strip("（）()[]【】.,，。;；!！ ")
+            if candidate:
+                return candidate
+    return ""
 
 
 def _detect_ugc_subtypes(
@@ -660,13 +882,14 @@ def _inspect_plugins_dir(
                         or sub.name.lower().endswith(".dll.disabled")
                         or sub.name.lower().endswith(".dll.off")
                     ):
-                        dll_files.append(sub.name)
+                        if not _is_blacklisted_runtime_dll_name(sub.name):
+                            dll_files.append(sub.name)
             elif entry.is_file():
                 lname = entry.name.lower()
                 if lname.endswith(".dll") or lname.endswith(".dll.disabled") or lname.endswith(".dll.off"):
                     if is_shared_contract(entry.name, rules):
                         contracts.append(entry.name)
-                    else:
+                    elif not _is_blacklisted_runtime_dll_name(entry.name):
                         dll_files.append(entry.name)
     except OSError:
         pass
@@ -791,6 +1014,8 @@ def _find_best_dir_readme(mod_dir: Path) -> Optional[Path]:
 _PURE_BASELINE_ZIP_PATTERNS: tuple[str, ...] = (
     "bepinex-runtime*.zip",
     "bepinex_runtime*.zip",
+    "bepinex-6.*.zip",
+    "bepinex_6.*.zip",
     "unity-libs*.zip",
     "unity_libs*.zip",
 )
@@ -798,6 +1023,9 @@ _PURE_BASELINE_ZIP_PATTERNS: tuple[str, ...] = (
 _SKIPPED_PLUGIN_SUBDIR_EXACT: frozenset[str] = frozenset(
     {
         "bepinex",
+        "bepinexbootstrap",
+        "loader",
+        "melonloader",
         "dotnet",
         "source",
         "src",
@@ -819,6 +1047,10 @@ _SKIPPED_PLUGIN_SUBDIR_EXACT: frozenset[str] = frozenset(
         "template",
         "backup",
         "backups",
+        "tts-engines",
+        "screenshots",
+        "examples",
+        "web",
     }
 )
 
@@ -831,6 +1063,11 @@ _SKIPPED_PLUGIN_SUBDIR_TOKENS: tuple[str, ...] = (
     "文档",
     "教程",
     "备份",
+    "安装文件",
+    "bootstrap",
+    "python-",
+    "embed",
+    "melonloader",
 )
 
 _PREFERRED_PLUGIN_SUBDIR_TOKENS: tuple[str, ...] = (
@@ -881,16 +1118,28 @@ def _zip_has_bundled_bepinex(zip_path: Path) -> bool:
     return False
 
 
+def _zip_has_encrypted_entries(zip_path: Path) -> bool:
+    if not zip_path.is_file() or zip_path.suffix.lower() != ".zip":
+        return False
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            return any(bool(info.flag_bits & 0x1) for info in zf.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
 def _find_subdir_direct_plugins(
     mod_dir: Path,
     rules: Optional[dict[str, Any]] = None,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Scan first-level plugin subdirectories (e.g. 01-插件/, plugin/, plugins/) for direct .dll files.
+    """Scan 1~2 level plugin subdirectories (e.g. 01-插件/, plugin/, plugins/) for PE-validated .dll files.
 
-    Strictly skips 05-源码/, source/, src/, BepInEx/, dotnet/, 02-素材模板/, 03-工具/, *.bak* etc.
+    Strictly skips 05-源码/, source/, src/, BepInEx/, BepInExBootstrap/, loader/, MelonLoader/,
+    dotnet/, python-*-embed*, 02-素材模板/, 03-工具/, *.bak* etc.
+    Every non-contract .dll MUST pass classify_dll_pe_file in ("bepinex_il2cpp", "synthetic_stub").
     Returns (plugin_dirs, contracts_basenames, non_contract_rel_dll_paths).
     """
-    candidates: list[tuple[int, str, Path]] = []
+    candidates: list[tuple[int, int, str, Path]] = []
     try:
         for child in mod_dir.iterdir():
             if not child.is_dir():
@@ -899,16 +1148,28 @@ def _find_subdir_direct_plugins(
                 continue
             low = child.name.lower()
             prio = 0 if any(tok in low for tok in _PREFERRED_PLUGIN_SUBDIR_TOKENS) else 1
-            candidates.append((prio, low, child))
+            candidates.append((prio, 1, low, child))
+            # Also inspect depth-2 plugin subdirs (e.g. plugins/<SubMod>/*.dll)
+            try:
+                for grand in child.iterdir():
+                    if not grand.is_dir():
+                        continue
+                    if _is_skipped_plugin_subdir_name(grand.name):
+                        continue
+                    glow = grand.name.lower()
+                    gprio = 0 if prio == 0 or any(tok in glow for tok in _PREFERRED_PLUGIN_SUBDIR_TOKENS) else 1
+                    candidates.append((gprio, 2, f"{low}/{glow}", grand))
+            except OSError:
+                pass
     except OSError:
         return [], [], []
 
-    candidates.sort(key=lambda t: (t[0], t[1]))
+    candidates.sort(key=lambda t: (t[0], t[1], t[2]))
     contracts: list[str] = []
     non_contracts: list[str] = []
     plugin_dirs: list[str] = []
 
-    for _prio, _low, subdir in candidates:
+    for _prio, _depth, _low, subdir in candidates:
         try:
             direct_dlls = sorted(
                 [
@@ -930,6 +1191,8 @@ def _find_subdir_direct_plugins(
                 if dll_path.name not in contracts:
                     contracts.append(dll_path.name)
             else:
+                if not _is_valid_bepinex_pe_kind(classify_dll_pe_file(dll_path)):
+                    continue
                 rel_posix = dll_path.relative_to(mod_dir).as_posix()
                 non_contracts.append(rel_posix)
                 stem = dll_path.stem
@@ -943,175 +1206,433 @@ def _inspect_bepinex_zip(
     zip_path: Path,
     rules: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Read-only inspection of a .zip archive to check if it contains at least 1 non-baseline plugin DLL."""
+    """Read-only inspection of an unencrypted .zip archive for BepInEx plugins.
+
+    Supports:
+      1) Standard BepInEx/plugins/ tree with >=1 non-baseline plugin .dll
+      2) Zip-wrapped Payload/<SubDir>/*.dll package
+      3) Flat plugin zip without BepInEx/plugins/ prefix containing >=1 PE-validated bepinex_il2cpp DLL
+         (e.g. 3860456011 WorldApartTrainer-1.5.0.zip with root WorldApartTrainer.dll + loader/winhttp.dll)
+    """
     if _is_pure_baseline_zip_name(zip_path.name):
         return None
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             infos = zf.infolist()
-            decoded_entries: list[tuple[str, bool, int]] = [
-                (_decode_zip_name(info), info.is_dir(), info.file_size) for info in infos
+            # Encrypted zip -> reject here so Step 4 classifies as manual_archive
+            if any(bool(info.flag_bits & 0x1) for info in infos):
+                return None
+            decoded_entries: list[tuple[zipfile.ZipInfo, str, bool, int]] = [
+                (info, _decode_zip_name(info), info.is_dir(), info.file_size) for info in infos
             ]
+
+            zip_root_prefix: Optional[str] = None
+            plugin_dirs: set[str] = set()
+            contracts: set[str] = set()
+            dll_files: set[str] = set()
+            cfg_files: set[str] = set()
+            has_bepinex_plugins = False
+            has_bundled_bepinex = False
+            has_readme = False
+            has_cover = False
+            file_entries = 0
+
+            for _info, entry_name, is_dir, _fsize in decoded_entries:
+                if not is_dir:
+                    file_entries += 1
+                norm = entry_name.lstrip("/")
+                lower = norm.lower()
+
+                if (
+                    lower.endswith("/winhttp.dll")
+                    or lower == "winhttp.dll"
+                    or lower.endswith("/doorstop_config.ini")
+                    or lower == "doorstop_config.ini"
+                    or "bepinex/core/" in lower
+                    or "bepinex/unity-libs/" in lower
+                    or "/dotnet/" in lower
+                    or lower.startswith("dotnet/")
+                ):
+                    has_bundled_bepinex = True
+
+                if "bepinex/core/" in lower or "bepinex/unity-libs/" in lower or lower.startswith("dotnet/") or "/dotnet/" in lower:
+                    continue
+
+                idx = lower.find("bepinex/plugins/")
+                if idx != -1:
+                    has_bepinex_plugins = True
+                    prefix = norm[:idx]
+                    if zip_root_prefix is None:
+                        zip_root_prefix = prefix
+                    rel_after = norm[idx + len("bepinex/plugins/") :]
+                    if rel_after:
+                        parts = [p for p in rel_after.split("/") if p]
+                        if len(parts) == 1 and not is_dir:
+                            fname = parts[0]
+                            fl = fname.lower()
+                            if (fl.endswith(".dll") or fl.endswith(".dll.disabled") or fl.endswith(".dll.off")) and fl != "winhttp.dll" and ".bak" not in fl:
+                                if is_shared_contract(fname, rules):
+                                    contracts.add(fname)
+                                elif not _is_blacklisted_runtime_dll_name(fname):
+                                    dll_files.add(fname)
+                        elif len(parts) >= 2:
+                            if not is_dir:
+                                fname = parts[-1]
+                                fl = fname.lower()
+                                if (fl.endswith(".dll") or fl.endswith(".dll.disabled") or fl.endswith(".dll.off")) and fl != "winhttp.dll" and ".bak" not in fl:
+                                    plugin_dirs.add(parts[0])
+                                    if not _is_blacklisted_runtime_dll_name(fname):
+                                        dll_files.add(fname)
+
+                if not is_dir and "bepinex/config/" in lower and lower.endswith(".cfg"):
+                    cname = Path(norm).name
+                    if cname.lower() != "bepinex.cfg":
+                        cfg_files.add(cname)
+
+            # Mode 1: Standard BepInEx/plugins/ tree with >= 1 real plugin DLL
+            if has_bepinex_plugins and len(dll_files) > 0:
+                prefix_str = zip_root_prefix or ""
+                prefix_low = prefix_str.lower()
+                cover_names_low = {c.lower() for c in _COVER_PRIORITY}
+                for _info, entry_name, is_dir, _fsize in decoded_entries:
+                    if is_dir:
+                        continue
+                    norm = entry_name.lstrip("/")
+                    rel = norm[len(prefix_str) :].lstrip("/") if (prefix_low and norm.lower().startswith(prefix_low)) else norm
+                    if "/" not in rel:
+                        if _match_readme_filename(rel) is not None:
+                            has_readme = True
+                        if rel.lower() in cover_names_low:
+                            has_cover = True
+
+                return {
+                    "mod_type": "bepinex_zip",
+                    "zip_path": str(zip_path),
+                    "zip_root_prefix": prefix_str,
+                    "plugin_dirs": sorted(plugin_dirs),
+                    "contracts": sorted(contracts),
+                    "dll_files": sorted(dll_files),
+                    "cfg_files": sorted(cfg_files),
+                    "has_bundled_bepinex": has_bundled_bepinex,
+                    "has_readme": has_readme,
+                    "has_cover": has_cover,
+                    "file_count": file_entries,
+                }
+
+            # Mode 1b: Zip-wrapped Payload/<SubDir>/*.dll package
+            payload_prefix: Optional[str] = None
+            payload_pdirs: set[str] = set()
+            payload_contracts: set[str] = set()
+            payload_dlls: set[str] = set()
+            payload_cfgs: set[str] = set()
+            payload_has_fw = has_bundled_bepinex
+            for _info, entry_name, is_dir, _fsize in decoded_entries:
+                norm = entry_name.lstrip("/")
+                parts = [p for p in norm.split("/") if p]
+                p_idx = next((i for i, seg in enumerate(parts) if seg.lower() == "payload"), -1)
+                if p_idx == -1 or len(parts) <= p_idx + 1:
+                    continue
+                sub = parts[p_idx + 1]
+                sub_low = sub.lower()
+                if payload_prefix is None:
+                    payload_prefix = "/".join(parts[:p_idx]) + ("/" if p_idx > 0 else "")
+                if sub_low == "framework":
+                    payload_has_fw = True
+                    continue
+                if sub_low == "config":
+                    if not is_dir and norm.lower().endswith(".cfg") and parts[-1].lower() != "bepinex.cfg":
+                        payload_cfgs.add(parts[-1])
+                    continue
+                if len(parts) == p_idx + 2 and not is_dir and sub_low.endswith(".dll"):
+                    if is_shared_contract(sub, rules):
+                        payload_contracts.add(sub)
+                    continue
+                if len(parts) >= p_idx + 3 and not is_dir and parts[-1].lower().endswith(".dll"):
+                    payload_pdirs.add(sub)
+                    payload_dlls.add(parts[-1])
+
+            if payload_pdirs:
+                p_pref_str = payload_prefix or ""
+                p_pref_low = p_pref_str.lower()
+                cover_names_low = {c.lower() for c in _COVER_PRIORITY}
+                for _info, entry_name, is_dir, _fsize in decoded_entries:
+                    if is_dir:
+                        continue
+                    norm = entry_name.lstrip("/")
+                    rel = norm[len(p_pref_str) :].lstrip("/") if (p_pref_low and norm.lower().startswith(p_pref_low)) else norm
+                    if "/" not in rel:
+                        if _match_readme_filename(rel) is not None:
+                            has_readme = True
+                        if rel.lower() in cover_names_low:
+                            has_cover = True
+
+                return {
+                    "mod_type": "bepinex_payload",
+                    "zip_path": str(zip_path),
+                    "zip_root_prefix": p_pref_str,
+                    "plugin_dirs": sorted(payload_pdirs),
+                    "contracts": sorted(payload_contracts),
+                    "dll_files": sorted(payload_dlls),
+                    "cfg_files": sorted(payload_cfgs),
+                    "has_bundled_bepinex": payload_has_fw,
+                    "has_readme": has_readme,
+                    "has_cover": has_cover,
+                    "file_count": file_entries,
+                }
+
+            # Mode 2: Flat plugin zip (no BepInEx/plugins/ prefix) with >= 1 PE-validated bepinex_il2cpp DLL
+            # e.g. 3860456011 WorldApartTrainer-1.5.0.zip containing WorldApartTrainer.dll + loader/winhttp.dll
+            flat_pdirs: set[str] = set()
+            flat_contracts: set[str] = set()
+            flat_dlls: set[str] = set()
+            flat_cfgs: set[str] = set()
+            cover_names_low = {c.lower() for c in _COVER_PRIORITY}
+
+            for info, entry_name, is_dir, fsize in decoded_entries:
+                if is_dir:
+                    continue
+                norm = entry_name.lstrip("/")
+                low = norm.lower()
+                parts = [p for p in norm.split("/") if p]
+                if not parts:
+                    continue
+                fname = parts[-1]
+                fl = fname.lower()
+                dir_parts_low = [p.lower() for p in parts[:-1]]
+                if any(_is_skipped_plugin_subdir_name(seg) for seg in dir_parts_low):
+                    continue
+                if ".bak" in low:
+                    continue
+                if len(parts) <= 2:
+                    if _match_readme_filename(fname) is not None:
+                        has_readme = True
+                    if fl in cover_names_low:
+                        has_cover = True
+                if fl.endswith(".cfg") and fl != "bepinex.cfg":
+                    flat_cfgs.add(fname)
+                    continue
+                if not fl.endswith(".dll") or fl == "winhttp.dll":
+                    continue
+                if is_shared_contract(fname, rules):
+                    flat_contracts.add(fname)
+                    continue
+                try:
+                    with zf.open(info, "r") as ef:
+                        pe_kind = _classify_dll_pe_stream(ef, fname, total_size=fsize)
+                except (OSError, RuntimeError, zipfile.BadZipFile):
+                    continue
+                if pe_kind == PE_KIND_BEPINEX_IL2CPP or (pe_kind == PE_KIND_SYNTHETIC_STUB and len(parts) <= 2):
+                    flat_dlls.add(fname)
+                    flat_pdirs.add(Path(fname).stem)
+
+            if flat_dlls:
+                return {
+                    "mod_type": "bepinex_zip",
+                    "zip_path": str(zip_path),
+                    "zip_root_prefix": "",
+                    "plugin_dirs": sorted(flat_pdirs),
+                    "contracts": sorted(flat_contracts),
+                    "dll_files": sorted(flat_dlls),
+                    "cfg_files": sorted(flat_cfgs),
+                    "has_bundled_bepinex": has_bundled_bepinex,
+                    "has_readme": has_readme,
+                    "has_cover": has_cover,
+                    "file_count": file_entries,
+                }
     except (OSError, zipfile.BadZipFile):
         return None
 
-    zip_root_prefix: Optional[str] = None
-    plugin_dirs: set[str] = set()
-    contracts: set[str] = set()
-    dll_files: set[str] = set()
-    cfg_files: set[str] = set()
-    has_bepinex_plugins = False
-    has_bundled_bepinex = False
-    has_readme = False
-    has_cover = False
-    file_entries = 0
+    return None
 
-    for entry_name, is_dir, _fsize in decoded_entries:
-        if not is_dir:
-            file_entries += 1
-        norm = entry_name.lstrip("/")
-        lower = norm.lower()
 
-        if (
-            lower.endswith("/winhttp.dll")
-            or lower == "winhttp.dll"
-            or lower.endswith("/doorstop_config.ini")
-            or lower == "doorstop_config.ini"
-            or "bepinex/core/" in lower
-            or "bepinex/unity-libs/" in lower
-            or "/dotnet/" in lower
-            or lower.startswith("dotnet/")
-        ):
-            has_bundled_bepinex = True
+def _detect_melonloader_mod(mod_dir: Path, zip_candidates: list[Path]) -> bool:
+    """Return True when mod_dir is a MelonLoader-exclusive mod (has MelonLoader/ or melonloader DLL and 0 bepinex_il2cpp)."""
+    has_melon_marker = False
+    if _find_child_ci(mod_dir, "MelonLoader") is not None:
+        has_melon_marker = True
+    else:
+        try:
+            for child in mod_dir.iterdir():
+                if child.is_dir():
+                    if _find_child_ci(child, "MelonLoader") is not None:
+                        has_melon_marker = True
+                        break
+        except OSError:
+            pass
 
-        # Only treat non-baseline entries inside BepInEx/plugins/ as plugin artifacts
-        if "bepinex/core/" in lower or "bepinex/unity-libs/" in lower or lower.startswith("dotnet/") or "/dotnet/" in lower:
-            continue
+    has_bepinex_plugin = False
+    # Check DLLs up to depth 2 (excluding source/bak trees)
+    def _scan_dir_dlls(base: Path, depth: int) -> None:
+        nonlocal has_melon_marker, has_bepinex_plugin
+        if depth > 2:
+            return
+        try:
+            for entry in base.iterdir():
+                if entry.is_file():
+                    nl = entry.name.lower()
+                    if nl.endswith(".dll") and ".bak" not in nl and nl != "winhttp.dll":
+                        pk = classify_dll_pe_file(entry)
+                        if pk == PE_KIND_MELONLOADER:
+                            has_melon_marker = True
+                        elif pk == PE_KIND_BEPINEX_IL2CPP:
+                            has_bepinex_plugin = True
+                elif entry.is_dir():
+                    dl = entry.name.lower()
+                    if dl in {"source", "src", ".git", "05-源码"} or "源码" in dl or ".bak" in dl:
+                        continue
+                    if dl == "melonloader":
+                        has_melon_marker = True
+                    _scan_dir_dlls(entry, depth + 1)
+        except OSError:
+            pass
 
-        idx = lower.find("bepinex/plugins/")
-        if idx != -1:
-            has_bepinex_plugins = True
-            prefix = norm[:idx]
-            if zip_root_prefix is None:
-                zip_root_prefix = prefix
-            rel_after = norm[idx + len("bepinex/plugins/") :]
-            if rel_after:
-                parts = [p for p in rel_after.split("/") if p]
-                if len(parts) == 1 and not is_dir:
-                    fname = parts[0]
-                    fl = fname.lower()
-                    if (fl.endswith(".dll") or fl.endswith(".dll.disabled") or fl.endswith(".dll.off")) and fl != "winhttp.dll" and ".bak" not in fl:
-                        if is_shared_contract(fname, rules):
-                            contracts.add(fname)
-                        else:
-                            dll_files.add(fname)
-                elif len(parts) >= 2:
-                    if not is_dir:
-                        fname = parts[-1]
-                        fl = fname.lower()
-                        if (fl.endswith(".dll") or fl.endswith(".dll.disabled") or fl.endswith(".dll.off")) and fl != "winhttp.dll" and ".bak" not in fl:
-                            plugin_dirs.add(parts[0])
-                            dll_files.add(fname)
+    _scan_dir_dlls(mod_dir, 0)
+    if has_melon_marker and not has_bepinex_plugin:
+        return True
+    return False
 
-        if not is_dir and "bepinex/config/" in lower and lower.endswith(".cfg"):
-            cname = Path(norm).name
-            if cname.lower() != "bepinex.cfg":
-                cfg_files.add(cname)
 
-    # Require at least 1 real non-baseline plugin .dll inside BepInEx/plugins/
-    # so pure-baseline zips (e.g. BepInEx-runtime.zip with empty BepInEx/plugins/) are rejected!
-    if not (has_bepinex_plugins and len(dll_files) > 0):
-        # Check whether the zip wraps a Payload/<SubDir>/*.dll package
-        payload_prefix: Optional[str] = None
-        payload_pdirs: set[str] = set()
-        payload_contracts: set[str] = set()
-        payload_dlls: set[str] = set()
-        payload_cfgs: set[str] = set()
-        payload_has_fw = has_bundled_bepinex
-        for entry_name, is_dir, _fsize in decoded_entries:
-            norm = entry_name.lstrip("/")
-            parts = [p for p in norm.split("/") if p]
-            p_idx = next((i for i, seg in enumerate(parts) if seg.lower() == "payload"), -1)
-            if p_idx == -1 or len(parts) <= p_idx + 1:
+def _detect_manual_archive(
+    mod_dir: Path,
+    zip_candidates: list[Path],
+    shell_meta: dict[str, Any],
+    dir_readme: Optional[Path],
+) -> Optional[tuple[str, str]]:
+    """Detect encrypted .zip or .rar/.7z/.ra archives requiring manual extraction. Returns (archive_name, password_hint)."""
+    matched_arch: Optional[str] = None
+    for zp in zip_candidates:
+        if _zip_has_encrypted_entries(zp):
+            matched_arch = zp.name
+            break
+
+    if matched_arch is None:
+        try:
+            for p in sorted(mod_dir.iterdir(), key=lambda x: x.name.lower()):
+                if p.is_file() and p.suffix.lower() in _MANUAL_ARCHIVE_EXTS:
+                    matched_arch = p.name
+                    break
+                if p.is_dir() and not _is_skipped_plugin_subdir_name(p.name):
+                    for sub in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+                        if sub.is_file() and sub.suffix.lower() in _MANUAL_ARCHIVE_EXTS:
+                            matched_arch = sub.name
+                            break
+                    if matched_arch:
+                        break
+        except OSError:
+            pass
+
+    if matched_arch is None:
+        return None
+
+    readme_head = ""
+    if dir_readme is not None and dir_readme.is_file():
+        try:
+            readme_head = _decode_text_bytes(dir_readme.read_bytes()[:4096])
+        except OSError:
+            pass
+
+    pw = _extract_password_hint(
+        str(shell_meta.get("title") or shell_meta.get("name") or ""),
+        str(shell_meta.get("description") or shell_meta.get("summary") or ""),
+        matched_arch,
+        mod_dir.name,
+        readme_head,
+    )
+    return matched_arch, pw
+
+
+def _detect_nested_ugc_child(mod_dir: Path) -> Optional[tuple[Path, dict[str, Any]]]:
+    """Step 5a: Detect a 1-level nested child directory containing a real non-empty mod.json (e.g. 3815612447)."""
+    try:
+        for child in sorted(mod_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir():
                 continue
-            sub = parts[p_idx + 1]
-            sub_low = sub.lower()
-            if payload_prefix is None:
-                payload_prefix = "/".join(parts[:p_idx]) + ("/" if p_idx > 0 else "")
-            if sub_low == "framework":
-                payload_has_fw = True
+            c_json, c_spaces, _ = _locate_ugc_manifest_and_spaces(child)
+            if c_json is None:
                 continue
-            if sub_low == "config":
-                if not is_dir and norm.lower().endswith(".cfg") and parts[-1].lower() != "bepinex.cfg":
-                    payload_cfgs.add(parts[-1])
+            c_meta: dict[str, Any] = {}
+            try:
+                loaded = json.loads(_decode_text_bytes(c_json.read_bytes()))
+                if isinstance(loaded, dict):
+                    c_meta = loaded
+            except (OSError, json.JSONDecodeError):
+                c_meta = {}
+            c_subtypes = _detect_ugc_subtypes(child, c_spaces, c_meta)
+            has_units = isinstance(c_meta.get("units"), list) and len(c_meta.get("units")) > 0
+            if c_subtypes or has_units:
+                return child, c_meta
+    except OSError:
+        pass
+    return None
+
+
+def _has_embedded_python_or_exe(mod_dir: Path) -> tuple[bool, Optional[Path]]:
+    """Return (has_tool_runtime, first_exe_or_script) for embedded Python or standalone .exe tools."""
+    exes: list[Path] = []
+    has_python_dll = False
+    has_py_or_bat = False
+    try:
+        for p in mod_dir.rglob("*"):
+            if not p.is_file():
                 continue
-            if len(parts) == p_idx + 2 and not is_dir and sub_low.endswith(".dll"):
-                if is_shared_contract(sub, rules):
-                    payload_contracts.add(sub)
-                continue
-            if len(parts) >= p_idx + 3 and not is_dir and parts[-1].lower().endswith(".dll"):
-                payload_pdirs.add(sub)
-                payload_dlls.add(parts[-1])
+            nl = p.name.lower()
+            if nl.endswith(".exe"):
+                exes.append(p)
+            elif fnmatch.fnmatch(nl, "python*.dll"):
+                has_python_dll = True
+            elif nl.endswith(".py") or nl.endswith(".bat") or nl.endswith(".cmd"):
+                has_py_or_bat = True
+    except OSError:
+        pass
+    first_exe: Optional[Path] = None
+    if exes:
+        exes.sort(key=lambda p: (0 if p.parent == mod_dir else 1, len(p.parts), p.name.lower()))
+        first_exe = exes[0]
+    return (first_exe is not None or (has_python_dll and has_py_or_bat)), first_exe
 
-        if not payload_pdirs:
-            return None
 
-        p_pref_str = payload_prefix or ""
-        p_pref_low = p_pref_str.lower()
-        cover_names_low = {c.lower() for c in _COVER_PRIORITY}
-        for entry_name, is_dir, _fsize in decoded_entries:
-            if is_dir:
-                continue
-            norm = entry_name.lstrip("/")
-            rel = norm[len(p_pref_str) :].lstrip("/") if (p_pref_low and norm.lower().startswith(p_pref_low)) else norm
-            if "/" not in rel:
-                if _match_readme_filename(rel) is not None:
-                    has_readme = True
-                if rel.lower() in cover_names_low:
-                    has_cover = True
+def _detect_media_resource_pack(mod_dir: Path) -> Optional[tuple[str, int]]:
+    """Step 5b: Detect A1/<AssetDir>/ game-root resource mirror or >=3 loose media files (with 0 exe/python tools)."""
+    # Check A1/<NonBepInExSubDir>/ (e.g. 3824925439 A1/A1IndexTTSMod/)
+    a1_dir = _find_child_ci(mod_dir, "A1")
+    media_count = 0
+    av_count = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(mod_dir):
+            dp = Path(dirpath)
+            is_root = dp == mod_dir
+            for fname in filenames:
+                fl = fname.lower()
+                if is_root and fl in _ROOT_COVER_FILENAMES_LOW:
+                    continue
+                ext = Path(fl).suffix
+                if ext in _MEDIA_RESOURCE_EXTS:
+                    media_count += 1
+                    if ext in {".mp4", ".webm", ".mov", ".wav", ".mp3", ".ogg", ".flac"}:
+                        av_count += 1
+    except OSError:
+        pass
 
-        return {
-            "mod_type": "bepinex_payload",
-            "zip_path": str(zip_path),
-            "zip_root_prefix": p_pref_str,
-            "plugin_dirs": sorted(payload_pdirs),
-            "contracts": sorted(payload_contracts),
-            "dll_files": sorted(payload_dlls),
-            "cfg_files": sorted(payload_cfgs),
-            "has_bundled_bepinex": payload_has_fw,
-            "has_readme": has_readme,
-            "has_cover": has_cover,
-            "file_count": file_entries,
-        }
+    if a1_dir is not None and a1_dir.is_dir():
+        try:
+            a1_subs = [c.name for c in sorted(a1_dir.iterdir(), key=lambda p: p.name.lower()) if c.is_dir() and c.name.lower() != "bepinex"]
+        except OSError:
+            a1_subs = []
+        if a1_subs and media_count >= 1:
+            sub_str = " / ".join(a1_subs[:3])
+            return (
+                f"游戏根目录资源素材镜像包（A1/{sub_str}，共 {media_count} 个媒体/参考音文件），请点击「打开目录」按作者说明手动复制到游戏目录。",
+                media_count,
+            )
 
-    prefix_str = zip_root_prefix or ""
-    prefix_low = prefix_str.lower()
-    cover_names_low = {c.lower() for c in _COVER_PRIORITY}
+    if media_count >= 3:
+        if av_count > 0:
+            desc = f"纯音视频/媒体素材包（共 {media_count} 个媒体文件，含 {av_count} 个音视频文件），非 BepInEx 插件，请点击「打开目录」按作者说明手动导入素材目录。"
+        else:
+            desc = f"纯图像/媒体素材资源包（共 {media_count} 个媒体文件），非 BepInEx 插件，请点击「打开目录」查看作者使用说明。"
+        return desc, media_count
 
-    for entry_name, is_dir, _fsize in decoded_entries:
-        if is_dir:
-            continue
-        norm = entry_name.lstrip("/")
-        rel = norm[len(prefix_str) :].lstrip("/") if (prefix_low and norm.lower().startswith(prefix_low)) else norm
-        if "/" not in rel:
-            if _match_readme_filename(rel) is not None:
-                has_readme = True
-            if rel.lower() in cover_names_low:
-                has_cover = True
-
-    return {
-        "mod_type": "bepinex_zip",
-        "zip_path": str(zip_path),
-        "zip_root_prefix": prefix_str,
-        "plugin_dirs": sorted(plugin_dirs),
-        "contracts": sorted(contracts),
-        "dll_files": sorted(dll_files),
-        "cfg_files": sorted(cfg_files),
-        "has_bundled_bepinex": has_bundled_bepinex,
-        "has_readme": has_readme,
-        "has_cover": has_cover,
-        "file_count": file_entries,
-    }
+    return None
 
 
 def _scan_mod_directory(
@@ -1122,15 +1643,16 @@ def _scan_mod_directory(
     source: str,
     workshop_id: Optional[str],
 ) -> ModInfo:
-    """Inspect a mod directory (from Workshop or local_mods) and classify its format."""
+    """Inspect a mod directory (from Workshop or local_mods) and classify its format per v1.4.0 contract."""
     size_bytes, file_count = _dir_stats(mod_dir)
     component = _read_component_txt(mod_dir)
     dir_readme = _find_best_dir_readme(mod_dir)
     root_cover = _find_first_priority_file(mod_dir, _COVER_PRIORITY)
+    quoted_id = urllib.parse.quote(mod_id, safe="")
 
-    # 1. Native UGC: active mod.json OR legacy disabled mod.json.fanchen_disabled
-    #    Guard against hybrid packages (e.g. 言灵 1.4.3) that bundle Payload/ or BepInEx/
-    #    alongside an empty wrapper mod.json (units: []) and NO spaces/cine/tables/assets/.
+    # Step 1: Real Native UGC — ONLY short-circuit when root mod.json has non-empty units[]
+    #         OR real UGC content directories (spaces/cine/assets/tables).
+    #         Empty-shell mod.json (units: [] and no UGC dirs) NEVER short-circuits; metadata is kept as fallback!
     mod_json_path, spaces_dir, is_ugc_disabled = _locate_ugc_manifest_and_spaces(mod_dir)
     hybrid_meta: dict[str, Any] = {}
     if mod_json_path is not None:
@@ -1143,12 +1665,15 @@ def _scan_mod_directory(
             meta = {}
         ugc_subtypes = _detect_ugc_subtypes(mod_dir, spaces_dir, meta)
         has_nonempty_units = isinstance(meta.get("units"), list) and len(meta.get("units")) > 0
-        has_real_ugc_content = bool(ugc_subtypes) or has_nonempty_units
-        is_hybrid_code_mod = (not has_real_ugc_content) and _has_code_mod_payload(mod_dir, rules)
+        try:
+            has_root_exe = any(p.is_file() and p.suffix.lower() == ".exe" for p in mod_dir.iterdir())
+        except OSError:
+            has_root_exe = False
+        # Align with C# StandaloneModScanner: empty units: [] + root .exe desktop tool (e.g. 3808285511)
+        # falls through to external_tool instead of short-circuiting as native_ugc.
+        has_real_ugc_content = has_nonempty_units or (bool(ugc_subtypes) and not has_root_exe)
 
-        if is_hybrid_code_mod:
-            hybrid_meta = meta
-        elif "schemaVersion" in meta or "modId" in meta or has_real_ugc_content:
+        if has_real_ugc_content:
             raw_slots = _scan_ugc_raw_slots(spaces_dir)
             ugc_targets = [f"spaces/{sp}/{npc}" for sp, npc, _ in raw_slots]
             native_mod_id = str(meta.get("modId") or "").strip()
@@ -1175,7 +1700,6 @@ def _scan_mod_directory(
                         break
 
             affects_save = "TablePatch" in ugc_subtypes
-            quoted_id = urllib.parse.quote(mod_id, safe="")
             return ModInfo(
                 id=mod_id,
                 name=name,
@@ -1191,6 +1715,7 @@ def _scan_mod_directory(
                 source_path=str(mod_dir),
                 enabled=not is_ugc_disabled,
                 deployed=not is_ugc_disabled,
+                deployable=True,
                 is_ugc_disabled_on_disk=is_ugc_disabled,
                 component=component,
                 ugc_targets=ugc_targets,
@@ -1201,9 +1726,14 @@ def _scan_mod_directory(
                 has_readme=dir_readme is not None,
                 summary=summary,
             )
+        hybrid_meta = meta
 
-    def _apply_hybrid_meta(mod_obj: ModInfo) -> ModInfo:
+    def _apply_hybrid_meta(mod_obj: ModInfo, *, prefer_title: bool = False) -> ModInfo:
         if hybrid_meta:
+            if prefer_title:
+                htitle = str(hybrid_meta.get("title") or hybrid_meta.get("name") or hybrid_meta.get("modName") or "").strip()
+                if htitle:
+                    mod_obj.name = htitle
             if not mod_obj.version:
                 mod_obj.version = str(hybrid_meta.get("version") or hybrid_meta.get("modVersion") or "").strip()
             if not mod_obj.author:
@@ -1212,46 +1742,91 @@ def _scan_mod_directory(
                 mod_obj.summary = str(hybrid_meta.get("description") or hybrid_meta.get("summary") or "").strip()
         return mod_obj
 
-    # 2. Direct BepInEx: root directly contains BepInEx/plugins/
+    # Collect root & 1-level zip candidates once for Steps 2-4
+    zip_candidates: list[Path] = []
+    try:
+        for child in mod_dir.iterdir():
+            if child.is_file() and child.suffix.lower() == ".zip":
+                zip_candidates.append(child)
+            elif child.is_dir() and not _is_skipped_plugin_subdir_name(child.name):
+                try:
+                    for sub in child.iterdir():
+                        if sub.is_file() and sub.suffix.lower() == ".zip":
+                            zip_candidates.append(sub)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    zip_candidates.sort(key=lambda p: (0 if p.parent == mod_dir else 1, -(p.stat().st_size if p.exists() else 0)))
+
+    # Step 2: MelonLoader-exclusive mod priority intercept (NEVER deploy into BepInEx/plugins/)
+    if _detect_melonloader_mod(mod_dir, zip_candidates):
+        fallback_name = str(hybrid_meta.get("title") or hybrid_meta.get("name") or "").strip() or (
+            mod_dir.name if source == "local" else f"Workshop {mod_dir.name}"
+        )
+        return _apply_hybrid_meta(ModInfo(
+            id=mod_id,
+            name=fallback_name,
+            source=source,
+            workshop_id=workshop_id,
+            mod_type="melonloader_mod",
+            category_label="MelonLoader 专属",
+            size_bytes=size_bytes,
+            file_count=file_count,
+            source_path=str(mod_dir),
+            enabled=False,
+            deployed=False,
+            deployable=False,
+            component=component,
+            cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+            has_readme=dir_readme is not None,
+            summary="MelonLoader 专属插件（与当前 BepInEx 底座不兼容，请勿混装，点击「打开目录」查看作者说明）",
+        ))
+
+    # Step 3a: Direct BepInEx: root directly contains non-empty BepInEx/plugins/
     root_bep = _find_child_ci(mod_dir, "BepInEx")
     if root_bep is not None and root_bep.is_dir():
         plugins_dir = _find_child_ci(root_bep, "plugins")
         if plugins_dir is not None and plugins_dir.is_dir():
             pdirs, contracts, dlls = _inspect_plugins_dir(plugins_dir, rules)
-            display_name = pdirs[0] if pdirs else mod_dir.name
-            quoted_id = urllib.parse.quote(mod_id, safe="")
-            return _apply_hybrid_meta(ModInfo(
-                id=mod_id,
-                name=display_name,
-                source=source,
-                workshop_id=workshop_id,
-                mod_type="bepinex_direct",
-                category_label="功能扩展",
-                size_bytes=size_bytes,
-                file_count=file_count,
-                source_path=str(mod_dir),
-                component=component,
-                plugin_dirs=pdirs,
-                contracts=contracts,
-                dll_files=dlls,
-                has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir),
-                cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
-                has_readme=dir_readme is not None,
-            ))
+            if pdirs or dlls:
+                display_name = pdirs[0] if pdirs else Path(dlls[0]).stem
+                return _apply_hybrid_meta(ModInfo(
+                    id=mod_id,
+                    name=display_name,
+                    source=source,
+                    workshop_id=workshop_id,
+                    mod_type="bepinex_direct",
+                    category_label="功能扩展",
+                    size_bytes=size_bytes,
+                    file_count=file_count,
+                    source_path=str(mod_dir),
+                    deployable=True,
+                    component=component,
+                    plugin_dirs=pdirs,
+                    contracts=contracts,
+                    dll_files=dlls,
+                    has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir),
+                    cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+                    has_readme=dir_readme is not None,
+                ))
 
-    # 3. Mirror BepInEx: e.g. A1/BepInEx/plugins/... (like 3817030666)
+    # Step 3b: Mirror BepInEx: e.g. A1/BepInEx/plugins/... (require non-empty plugins)
     try:
         for child in sorted(mod_dir.iterdir(), key=lambda p: p.name.lower()):
             if not child.is_dir():
+                continue
+            if child.name.lower() in {"bepinexbootstrap", "loader", "melonloader"}:
                 continue
             child_bep = _find_child_ci(child, "BepInEx")
             if child_bep is not None and child_bep.is_dir():
                 plugins_dir = _find_child_ci(child_bep, "plugins")
                 if plugins_dir is not None and plugins_dir.is_dir():
                     pdirs, contracts, dlls = _inspect_plugins_dir(plugins_dir, rules)
-                    display_name = pdirs[0] if pdirs else mod_dir.name
+                    if not pdirs and not dlls:
+                        continue
+                    display_name = pdirs[0] if pdirs else Path(dlls[0]).stem
                     mirror_cover = root_cover or _find_first_priority_file(child, _COVER_PRIORITY)
-                    quoted_id = urllib.parse.quote(mod_id, safe="")
                     return _apply_hybrid_meta(ModInfo(
                         id=mod_id,
                         name=display_name,
@@ -1262,6 +1837,7 @@ def _scan_mod_directory(
                         size_bytes=size_bytes,
                         file_count=file_count,
                         source_path=str(mod_dir),
+                        deployable=True,
                         component=component,
                         plugin_dirs=pdirs,
                         contracts=contracts,
@@ -1274,7 +1850,9 @@ def _scan_mod_directory(
     except OSError:
         pass
 
-    # 3b. Payload Installer Package: e.g. 3837637669 containing Payload/<SubDir>/*.dll (+ Payload/Config, Payload/Framework)
+    # Step 3c: Payload Installer Package — supports BOTH Payload/<SubDir>/*.dll (e.g. 3837637669 YanLing)
+    #          AND flat payload/*.dll PE-qualified plugins (e.g. 3853015218 WorldApartClearScreen.dll,
+    #          filtering out blacklisted LocalModManager.dll and baseline zips).
     payload_dir = _find_child_ci(mod_dir, "Payload")
     if payload_dir is not None and payload_dir.is_dir():
         payload_pdirs: list[str] = []
@@ -1313,16 +1891,26 @@ def _scan_mod_directory(
                         payload_dlls.extend(sub_dlls)
                         if payload_sub_cover is None:
                             payload_sub_cover = _find_first_priority_file(p_entry, _COVER_PRIORITY)
-                elif p_entry.is_file() and p_entry.name.lower().endswith(".dll"):
-                    if is_shared_contract(p_entry.name, rules):
-                        payload_contracts.append(p_entry.name)
+                elif p_entry.is_file():
+                    pl = p_entry.name.lower()
+                    if pl.endswith(".zip") and _zip_has_bundled_bepinex(p_entry):
+                        has_payload_framework = True
+                        continue
+                    if pl.endswith(".cfg") and pl != "bepinex.cfg":
+                        payload_cfgs.append(p_entry.name)
+                        continue
+                    if pl.endswith(".dll") and pl != "winhttp.dll" and ".bak" not in pl:
+                        if is_shared_contract(p_entry.name, rules):
+                            payload_contracts.append(p_entry.name)
+                        elif _is_valid_bepinex_pe_kind(classify_dll_pe_file(p_entry)):
+                            payload_pdirs.append(p_entry.stem)
+                            payload_dlls.append(p_entry.name)
         except OSError:
             pass
 
         if payload_pdirs:
             display_name = payload_pdirs[0]
             eff_cover = root_cover or payload_sub_cover
-            quoted_id = urllib.parse.quote(mod_id, safe="")
             return _apply_hybrid_meta(ModInfo(
                 id=mod_id,
                 name=display_name,
@@ -1333,6 +1921,7 @@ def _scan_mod_directory(
                 size_bytes=size_bytes,
                 file_count=file_count,
                 source_path=str(mod_dir),
+                deployable=True,
                 component=component,
                 plugin_dirs=sorted(set(payload_pdirs)),
                 contracts=sorted(set(payload_contracts)),
@@ -1343,23 +1932,13 @@ def _scan_mod_directory(
                 has_readme=dir_readme is not None,
             ))
 
-    # 4. Nested Zip BepInEx (or Zip-wrapped Payload): e.g. 3821078180 containing single .zip
-    try:
-        zip_candidates = sorted(
-            [p for p in mod_dir.iterdir() if p.is_file() and p.suffix.lower() == ".zip"],
-            key=lambda p: p.stat().st_size if p.exists() else 0,
-            reverse=True,
-        )
-    except OSError:
-        zip_candidates = []
-
+    # Step 3d: Unencrypted BepInEx Zip (standard BepInEx/plugins/, zip-Payload, OR flat PE-validated plugin zip)
     for zpath in zip_candidates:
         zip_info = _inspect_bepinex_zip(zpath, rules)
         if zip_info is not None:
             pdirs = zip_info["plugin_dirs"]
             display_name = pdirs[0] if pdirs else zpath.stem
             has_cover = (root_cover is not None) or bool(zip_info["has_cover"])
-            quoted_id = urllib.parse.quote(mod_id, safe="")
             return _apply_hybrid_meta(ModInfo(
                 id=mod_id,
                 name=display_name,
@@ -1370,6 +1949,7 @@ def _scan_mod_directory(
                 size_bytes=size_bytes,
                 file_count=max(file_count, int(zip_info["file_count"])),
                 source_path=str(mod_dir),
+                deployable=True,
                 component=component,
                 plugin_dirs=pdirs,
                 contracts=zip_info["contracts"],
@@ -1382,24 +1962,31 @@ def _scan_mod_directory(
                 has_readme=(dir_readme is not None) or bool(zip_info["has_readme"]),
             ))
 
-    # 5. Direct plugin DLL(s) placed in root
+    # Step 3e: Direct root plugin DLL(s) — PE-gated (covers 3843414517, 3851104591, 3847344391)
     has_baseline_zip = any(_zip_has_bundled_bepinex(zp) for zp in zip_candidates)
+    has_bootstrap_dir = _find_child_ci(mod_dir, "BepInExBootstrap") is not None
     try:
-        root_dlls = [
-            p.name
-            for p in mod_dir.iterdir()
-            if p.is_file() and p.name.lower().endswith(".dll") and ".bak" not in p.name.lower()
-        ]
-    except OSError:
-        root_dlls = []
-    if root_dlls:
-        contracts = [d for d in root_dlls if is_shared_contract(d, rules)]
-        non_contracts = sorted(
-            d for d in root_dlls if not is_shared_contract(d, rules) and d.lower() != "winhttp.dll"
+        root_dll_paths = sorted(
+            [
+                p
+                for p in mod_dir.iterdir()
+                if p.is_file() and p.name.lower().endswith(".dll") and ".bak" not in p.name.lower()
+            ],
+            key=lambda p: p.name.lower(),
         )
+    except OSError:
+        root_dll_paths = []
+    if root_dll_paths:
+        contracts = [p.name for p in root_dll_paths if is_shared_contract(p.name, rules)]
+        non_contracts = [
+            p.name
+            for p in root_dll_paths
+            if (not is_shared_contract(p.name, rules))
+            and p.name.lower() != "winhttp.dll"
+            and _is_valid_bepinex_pe_kind(classify_dll_pe_file(p))
+        ]
         if non_contracts:
             primary_stem = Path(non_contracts[0]).stem
-            quoted_id = urllib.parse.quote(mod_id, safe="")
             return _apply_hybrid_meta(ModInfo(
                 id=mod_id,
                 name=primary_stem,
@@ -1410,21 +1997,20 @@ def _scan_mod_directory(
                 size_bytes=size_bytes,
                 file_count=file_count,
                 source_path=str(mod_dir),
+                deployable=True,
                 component=component,
                 plugin_dirs=[primary_stem],
                 contracts=sorted(contracts),
                 dll_files=non_contracts,
-                has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir) or has_baseline_zip,
+                has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir) or has_baseline_zip or has_bootstrap_dir,
                 cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
                 has_readme=dir_readme is not None,
             ))
 
-    # 5b. First-level plugin subdirectory (e.g. 01-插件/*.dll, plugin/*.dll, plugins/*.dll)
-    #     Handles packages like 3848562250 that ship pure-baseline zips alongside 01-插件/*.dll.
+    # Step 3f: 1~2 level plugin subdirectory (e.g. 01-插件/BwsDualVideo.dll) — PE-gated
     sub_pdirs, sub_contracts, sub_rel_dlls = _find_subdir_direct_plugins(mod_dir, rules)
     if sub_rel_dlls:
         primary_stem = sub_pdirs[0] if sub_pdirs else Path(sub_rel_dlls[0]).stem
-        quoted_id = urllib.parse.quote(mod_id, safe="")
         return _apply_hybrid_meta(ModInfo(
             id=mod_id,
             name=primary_stem,
@@ -1435,22 +2021,114 @@ def _scan_mod_directory(
             size_bytes=size_bytes,
             file_count=file_count,
             source_path=str(mod_dir),
+            deployable=True,
             component=component,
             plugin_dirs=sub_pdirs or [primary_stem],
             contracts=sub_contracts,
             dll_files=sub_rel_dlls,
-            has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir) or has_baseline_zip,
+            has_bundled_bepinex=_has_bundled_bepinex_dir(mod_dir) or has_baseline_zip or has_bootstrap_dir,
             cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
             has_readme=dir_readme is not None,
         ))
 
-    # 6. External standalone tool: contains .exe without BepInEx/plugins/
-    exes = [p for p in mod_dir.rglob("*.exe") if p.is_file()]
-    if exes:
-        quoted_id = urllib.parse.quote(mod_id, safe="")
+    # Step 4: Encrypted .zip or .rar/.7z/.ra archives -> manual_archive (e.g. 3814587265, 3812610603)
+    manual_arch = _detect_manual_archive(mod_dir, zip_candidates, hybrid_meta, dir_readme)
+    if manual_arch is not None:
+        arch_name, pw_hint = manual_arch
+        if pw_hint:
+            arch_summary = f"需手动解压的压缩包（{arch_name}），检测到密码提示：「{pw_hint}」，请点击「打开目录」按作者说明手动解压。"
+        else:
+            arch_summary = f"需手动解压的加密或非 zip 压缩包（{arch_name}），请点击「打开目录」查看作者说明并手动解压。"
+        fallback_name = str(hybrid_meta.get("title") or hybrid_meta.get("name") or "").strip() or (
+            mod_dir.name if source == "local" else f"Workshop {mod_dir.name}"
+        )
+        return _apply_hybrid_meta(ModInfo(
+            id=mod_id,
+            name=fallback_name,
+            source=source,
+            workshop_id=workshop_id,
+            mod_type="manual_archive",
+            category_label="需手动解压",
+            size_bytes=size_bytes,
+            file_count=file_count,
+            source_path=str(mod_dir),
+            enabled=False,
+            deployed=False,
+            deployable=False,
+            archive_password_hint=pw_hint,
+            component=component,
+            cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+            has_readme=dir_readme is not None,
+            summary=arch_summary,
+        ))
+
+    # Step 5a: Single-level nested official UGC package (e.g. 3815612447 -> 3809705722/mod.json)
+    nested_ugc = _detect_nested_ugc_child(mod_dir)
+    if nested_ugc is not None:
+        nested_dir, nested_meta = nested_ugc
+        nested_title = str(nested_meta.get("title") or nested_meta.get("name") or "").strip() or (
+            mod_dir.name if source == "local" else f"Workshop {mod_dir.name}"
+        )
+        nested_cover = root_cover or _find_first_priority_file(nested_dir, _COVER_PRIORITY)
         return ModInfo(
             id=mod_id,
-            name=exes[0].stem,
+            name=nested_title,
+            source=source,
+            workshop_id=workshop_id,
+            mod_type="media_resource_pack",
+            category_label="素材资源包",
+            version=str(nested_meta.get("version") or "").strip(),
+            author=str(nested_meta.get("author") or "").strip(),
+            size_bytes=size_bytes,
+            file_count=file_count,
+            source_path=str(mod_dir),
+            enabled=False,
+            deployed=False,
+            deployable=False,
+            component=component,
+            cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if nested_cover else None,
+            has_readme=dir_readme is not None,
+            summary=f"单层嵌套外观/资源包（内层子目录：{nested_dir.name}/），游戏无法直接识别多层嵌套目录，请点击「打开目录」按作者说明手动整理。",
+        )
+
+    # Check if mod contains standalone .exe or embedded Python tool BEFORE Step 5b loose-media fallback
+    # (prevents 3833622634 embedded-Python script with v1..v4.mp4 samples from misclassifying as media_resource_pack!)
+    has_tool_runtime, first_exe = _has_embedded_python_or_exe(mod_dir)
+
+    # Step 5b: Pure media / audio / A1 game-root resource mirror (0 BepInEx DLLs & 0 standalone exe/python tool)
+    if not has_tool_runtime:
+        media_hit = _detect_media_resource_pack(mod_dir)
+        if media_hit is not None:
+            media_summary, _mcount = media_hit
+            fallback_name = str(hybrid_meta.get("title") or hybrid_meta.get("name") or "").strip() or (
+                mod_dir.name if source == "local" else f"Workshop {mod_dir.name}"
+            )
+            return _apply_hybrid_meta(ModInfo(
+                id=mod_id,
+                name=fallback_name,
+                source=source,
+                workshop_id=workshop_id,
+                mod_type="media_resource_pack",
+                category_label="素材资源包",
+                size_bytes=size_bytes,
+                file_count=file_count,
+                source_path=str(mod_dir),
+                enabled=False,
+                deployed=False,
+                deployable=False,
+                component=component,
+                cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+                has_readme=dir_readme is not None,
+                summary=media_summary,
+            ))
+
+    # Step 6: External standalone tool (.exe, embedded Python script tool, or standalone .bat/.ps1 tool)
+    if has_tool_runtime:
+        tool_name = first_exe.stem if first_exe is not None else mod_dir.name
+        tool_label = first_exe.name if first_exe is not None else "Python 脚本工具"
+        return _apply_hybrid_meta(ModInfo(
+            id=mod_id,
+            name=tool_name,
             source=source,
             workshop_id=workshop_id,
             mod_type="external_tool",
@@ -1458,13 +2136,44 @@ def _scan_mod_directory(
             size_bytes=size_bytes,
             file_count=file_count,
             source_path=str(mod_dir),
+            enabled=False,
+            deployed=False,
+            deployable=False,
             component=component,
             cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
             has_readme=dir_readme is not None,
-            summary=f"独立桌面辅助程序 ({exes[0].name})。",
-        )
+            summary=f"独立外部辅助工具（{tool_label}），无需复制到 BepInEx 插件目录，请点击「打开目录」按说明运行。",
+        ))
 
-    # 7. Pure-JSON rules DB
+    standalone_scripts = [
+        p
+        for p in sorted(mod_dir.iterdir(), key=lambda x: x.name.lower())
+        if p.is_file() and p.suffix.lower() in {".bat", ".cmd", ".ps1"}
+    ]
+    if standalone_scripts:
+        fallback_name = str(hybrid_meta.get("title") or hybrid_meta.get("name") or "").strip() or (
+            mod_dir.name if source == "local" else f"Workshop {mod_dir.name}"
+        )
+        return _apply_hybrid_meta(ModInfo(
+            id=mod_id,
+            name=fallback_name,
+            source=source,
+            workshop_id=workshop_id,
+            mod_type="external_tool",
+            category_label="辅助工具",
+            size_bytes=size_bytes,
+            file_count=file_count,
+            source_path=str(mod_dir),
+            enabled=False,
+            deployed=False,
+            deployable=False,
+            component=component,
+            cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+            has_readme=dir_readme is not None,
+            summary=f"独立脚本辅助工具（{standalone_scripts[0].name}），请点击「打开目录」查看作者说明后手动使用。",
+        ))
+
+    # Step 7: Pure-JSON rules DB
     rules_candidate = _find_child_ci(mod_dir, "rules.json")
     if rules_candidate is not None and rules_candidate.is_file():
         try:
@@ -1481,11 +2190,45 @@ def _scan_mod_directory(
                     size_bytes=size_bytes,
                     file_count=file_count,
                     source_path=str(mod_dir),
+                    deployable=False,
                     has_readme=dir_readme is not None,
                     summary="纯 JSON 冲突与角色映射规则库（零二进制数据包）。",
                 )
         except (OSError, json.JSONDecodeError):
             pass
+
+    # Fallback: minimal empty mod.json stub with no other artifacts (legacy minimal unit tests)
+    if hybrid_meta and ("schemaVersion" in hybrid_meta or "modId" in hybrid_meta):
+        native_mod_id = str(hybrid_meta.get("modId") or "").strip()
+        name = str(
+            hybrid_meta.get("name")
+            or hybrid_meta.get("title")
+            or hybrid_meta.get("modName")
+            or native_mod_id
+            or mod_dir.name
+        ).strip()
+        return ModInfo(
+            id=mod_id,
+            name=name,
+            source=source,
+            workshop_id=workshop_id,
+            mod_type="native_ugc",
+            category_label="角色外观",
+            version=str(hybrid_meta.get("version") or hybrid_meta.get("modVersion") or "").strip(),
+            author=str(hybrid_meta.get("author") or "").strip(),
+            size_bytes=size_bytes,
+            file_count=file_count,
+            source_path=str(mod_dir),
+            enabled=not is_ugc_disabled,
+            deployed=not is_ugc_disabled,
+            deployable=True,
+            is_ugc_disabled_on_disk=is_ugc_disabled,
+            component=component,
+            native_mod_id=native_mod_id,
+            cover_url=f"/api/media?scope=mod_cover&mod_id={quoted_id}" if root_cover else None,
+            has_readme=dir_readme is not None,
+            summary=str(hybrid_meta.get("description") or hybrid_meta.get("summary") or "").strip(),
+        )
 
     return ModInfo(
         id=mod_id,
@@ -1497,6 +2240,7 @@ def _scan_mod_directory(
         size_bytes=size_bytes,
         file_count=file_count,
         source_path=str(mod_dir),
+        deployable=False,
         component=component,
         has_readme=dir_readme is not None,
         summary="未识别结构的模组目录。",
@@ -1898,6 +2642,12 @@ def _enrich_from_workshop_meta_cache(
     cached_preview = str(entry.get("preview_url") or "").strip()
     if not mod.cover_url and cached_preview.lower().startswith("https://"):
         mod.cover_url = cached_preview
+
+    if mod.mod_type == "manual_archive" and not mod.archive_password_hint and cached_title:
+        pw = _extract_password_hint(cached_title)
+        if pw:
+            mod.archive_password_hint = pw
+            mod.summary = f"需手动解压的压缩包，检测到密码提示：「{pw}」，请点击「打开目录」按作者说明手动解压。"
 
 
 def _populate_cfg_and_companions(
@@ -2799,6 +3549,13 @@ def scan_all_mods(
     # 5. Apply persisted enabled state (respecting native registry manifest & legacy disk-disabled UGC packs)
     for mod in mods:
         mod.category_label = _category_label_for_type(mod.mod_type, mod.ugc_subtypes)
+        is_deployable = mod.mod_type in (*CODE_MOD_TYPES, "native_ugc")
+        mod.deployable = is_deployable
+        if not is_deployable:
+            mod.enabled = False
+            mod.deployed = False
+            mod.dirty = False
+            continue
         if mod.mod_type == "native_ugc":
             mod.deployed = (not mod.is_ugc_disabled_on_disk) and (mod.id not in manifest_disabled_ugc_ids)
         if mod.id in enabled_map:

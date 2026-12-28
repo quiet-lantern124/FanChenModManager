@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -899,26 +900,52 @@ public static class StandaloneModScanner
         string folderName = Path.GetFileName(modDir.TrimEnd('\\', '/'));
 
         // 1. Native UGC: active mod.json OR legacy disabled mod.json.fanchen_disabled
-        // Guardrail (v1.3.0): Mixed packages like YanLing 1.4.3 that contain Payload/ or BepInEx/ plus an empty
-        // `units: []` mod.json (and zero spaces/cine/assets/tables) MUST fall through to code-mod classification!
+        // Guardrail (v1.4.0): ONLY short-circuit as native_ugc when mod.json has non-empty `units` OR real UGC
+        // content dirs (`spaces/`/`cine/`/`assets/`/`tables/`). Empty-shell `mod.json (units: [])` NEVER short-circuits!
+        string shellTitle = "";
+        string shellVersion = "";
+        string shellAuthor = "";
+        string shellSummary = "";
+
         (string? modJsonPath, string? spacesDir, bool isUgcDisabled) = LocateUgcManifestAndSpaces(modDir);
         if (modJsonPath != null)
         {
             JsonObject? meta = StandaloneJsonHelper.TryParseJsonObjectFile(modJsonPath);
+            shellTitle = (
+                StandaloneJsonHelper.GetString(meta, "name") ??
+                StandaloneJsonHelper.GetString(meta, "title") ??
+                StandaloneJsonHelper.GetString(meta, "modName") ??
+                ""
+            ).Trim();
+            shellVersion = (
+                StandaloneJsonHelper.GetString(meta, "version") ??
+                StandaloneJsonHelper.GetString(meta, "modVersion") ??
+                ""
+            ).Trim();
+            shellAuthor = (StandaloneJsonHelper.GetString(meta, "author") ?? "").Trim();
+            shellSummary = (
+                StandaloneJsonHelper.GetString(meta, "description") ??
+                StandaloneJsonHelper.GetString(meta, "summary") ??
+                ""
+            ).Trim();
+
             bool hasSpaces = !string.IsNullOrWhiteSpace(spacesDir) && Directory.Exists(spacesDir);
             bool hasCine = FindChildCaseInsensitive(modDir, "cine", expectDirectory: true) != null;
             bool hasAssets = FindChildCaseInsensitive(modDir, "assets", expectDirectory: true) != null;
             bool hasTables = FindChildCaseInsensitive(modDir, "tables", expectDirectory: true) != null;
             bool hasDeclaredUnits = meta?["units"] is JsonArray unitsArr && unitsArr.Count > 0;
-            bool hasRealUgcContent = hasSpaces || hasCine || hasAssets || hasTables || hasDeclaredUnits;
+            bool hasRootExe = false;
+            try
+            {
+                hasRootExe = Directory.EnumerateFiles(modDir, "*.exe", SearchOption.TopDirectoryOnly).Any();
+            }
+            catch
+            {
+                hasRootExe = false;
+            }
+            bool hasRealUgcContent = hasDeclaredUnits || (!hasRootExe && (hasSpaces || hasCine || hasAssets || hasTables));
 
-            bool hasCodeModPayload =
-                FindChildCaseInsensitive(modDir, "Payload", expectDirectory: true) != null ||
-                FindChildCaseInsensitive(modDir, "BepInEx", expectDirectory: true) != null ||
-                HasMirrorBepInExChild(modDir);
-
-            bool validUgc = (hasRealUgcContent || (!hasCodeModPayload && meta != null && (meta.ContainsKey("schemaVersion") || meta.ContainsKey("modId"))));
-            if (validUgc)
+            if (hasRealUgcContent)
             {
                 List<(string SpaceId, string NpcFolder, string SlotDir)> rawSlots = ScanUgcRawSlots(spacesDir);
                 List<string> ugcTargets = rawSlots.Select(s => $"spaces/{s.SpaceId}/{s.NpcFolder}").ToList();
@@ -926,27 +953,11 @@ public static class StandaloneModScanner
                 bool affectsSave = ugcSubtypes.Contains("TablePatch", StringComparer.OrdinalIgnoreCase);
                 string nativeModId = (StandaloneJsonHelper.GetString(meta, "modId") ?? "").Trim();
 
-                string name = (
-                    StandaloneJsonHelper.GetString(meta, "name") ??
-                    StandaloneJsonHelper.GetString(meta, "title") ??
-                    StandaloneJsonHelper.GetString(meta, "modName") ??
-                    nativeModId
-                ).Trim();
+                string name = !string.IsNullOrEmpty(shellTitle) ? shellTitle : nativeModId;
                 if (string.IsNullOrEmpty(name))
                 {
                     name = folderName;
                 }
-                string version = (
-                    StandaloneJsonHelper.GetString(meta, "version") ??
-                    StandaloneJsonHelper.GetString(meta, "modVersion") ??
-                    ""
-                ).Trim();
-                string author = (StandaloneJsonHelper.GetString(meta, "author") ?? "").Trim();
-                string summary = (
-                    StandaloneJsonHelper.GetString(meta, "description") ??
-                    StandaloneJsonHelper.GetString(meta, "summary") ??
-                    ""
-                ).Trim();
                 int rawPrio = StandaloneJsonHelper.GetInt(meta, "priority", 0);
 
                 string? resolvedCover = rootCover;
@@ -980,8 +991,8 @@ public static class StandaloneModScanner
                     WorkshopId = workshopId,
                     ModType = "native_ugc",
                     CategoryLabel = ugcCatLabel,
-                    Version = version,
-                    Author = author,
+                    Version = shellVersion,
+                    Author = shellAuthor,
                     Priority = rawPrio,
                     SizeBytes = sizeBytes,
                     FileCount = fileCount,
@@ -997,12 +1008,41 @@ public static class StandaloneModScanner
                     CoverFile = resolvedCover,
                     CoverUrl = resolvedCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                     HasReadme = dirReadme != null,
-                    Summary = summary,
+                    Summary = shellSummary,
                 };
             }
         }
 
-        // 2. Direct BepInEx: root directly contains BepInEx/plugins/
+        // 2. MelonLoader-only mod priority intercept (v1.4.0): NEVER deploy into BepInEx/plugins/!
+        if (DetectMelonLoaderOnlyMod(modDir, out string? melonDisplayName))
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle)
+                ? shellTitle
+                : (!string.IsNullOrEmpty(melonDisplayName) ? melonDisplayName! : folderName);
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "melonloader_mod",
+                CategoryLabel = "MelonLoader 专属",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = "MelonLoader 专属插件（与当前 BepInEx 底座不兼容，请勿混装，点击「打开目录」查看作者说明）。",
+            };
+        }
+
+        // 3a. Direct BepInEx: root directly contains BepInEx/plugins/ with valid plugin DLLs
         string? rootBep = FindChildCaseInsensitive(modDir, "BepInEx", expectDirectory: true);
         if (rootBep != null)
         {
@@ -1010,31 +1050,39 @@ public static class StandaloneModScanner
             if (pluginsDir != null)
             {
                 (List<string> pdirs, List<string> contracts, List<string> dlls) = InspectPluginsDirectory(pluginsDir, rules);
-                string displayName = pdirs.Count > 0 ? pdirs[0] : folderName;
-                return new StandaloneModRecord
+                if (dlls.Count > 0 || contracts.Count > 0)
                 {
-                    Id = modId,
-                    Name = displayName,
-                    Source = source,
-                    WorkshopId = workshopId,
-                    ModType = "bepinex_direct",
-                    CategoryLabel = "功能扩展",
-                    SizeBytes = sizeBytes,
-                    FileCount = fileCount,
-                    SourcePath = modDir,
-                    Component = component,
-                    PluginDirs = pdirs,
-                    Contracts = contracts,
-                    DllFiles = dlls,
-                    HasBundledBepInEx = HasBundledBepInExDirectory(modDir),
-                    CoverFile = rootCover,
-                    CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
-                    HasReadme = dirReadme != null,
-                };
+                    string displayName = !string.IsNullOrEmpty(shellTitle)
+                        ? shellTitle
+                        : (pdirs.Count > 0 ? pdirs[0] : (dlls.Count > 0 ? Path.GetFileNameWithoutExtension(dlls[0]) : folderName));
+                    return new StandaloneModRecord
+                    {
+                        Id = modId,
+                        Name = displayName,
+                        Source = source,
+                        WorkshopId = workshopId,
+                        ModType = "bepinex_direct",
+                        CategoryLabel = "功能扩展",
+                        Version = shellVersion,
+                        Author = shellAuthor,
+                        SizeBytes = sizeBytes,
+                        FileCount = fileCount,
+                        SourcePath = modDir,
+                        Component = component,
+                        PluginDirs = pdirs,
+                        Contracts = contracts,
+                        DllFiles = dlls,
+                        HasBundledBepInEx = HasBundledBepInExDirectory(modDir),
+                        CoverFile = rootCover,
+                        CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                        HasReadme = dirReadme != null,
+                        Summary = shellSummary,
+                    };
+                }
             }
         }
 
-        // 3. Mirror BepInEx: e.g. A1/BepInEx/plugins/... (like 3817030666)
+        // 3b. Mirror BepInEx: e.g. A1/BepInEx/plugins/... (like 3817030666)
         try
         {
             string[] children = Directory.GetDirectories(modDir);
@@ -1053,7 +1101,13 @@ public static class StandaloneModScanner
                 }
 
                 (List<string> pdirs, List<string> contracts, List<string> dlls) = InspectPluginsDirectory(pluginsDir, rules);
-                string displayName = pdirs.Count > 0 ? pdirs[0] : folderName;
+                if (dlls.Count == 0 && contracts.Count == 0)
+                {
+                    continue;
+                }
+                string displayName = !string.IsNullOrEmpty(shellTitle)
+                    ? shellTitle
+                    : (pdirs.Count > 0 ? pdirs[0] : folderName);
                 string? mirrorCover = rootCover ?? FindFirstPriorityFile(child, CoverPriority);
                 return new StandaloneModRecord
                 {
@@ -1063,6 +1117,8 @@ public static class StandaloneModScanner
                     WorkshopId = workshopId,
                     ModType = "bepinex_mirror",
                     CategoryLabel = "功能扩展",
+                    Version = shellVersion,
+                    Author = shellAuthor,
                     SizeBytes = sizeBytes,
                     FileCount = fileCount,
                     SourcePath = modDir,
@@ -1075,6 +1131,7 @@ public static class StandaloneModScanner
                     CoverFile = mirrorCover,
                     CoverUrl = mirrorCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                     HasReadme = dirReadme != null,
+                    Summary = shellSummary,
                 };
             }
         }
@@ -1083,14 +1140,14 @@ public static class StandaloneModScanner
             // Continue classification
         }
 
-        // 3b. Payload BepInEx Installer Package: e.g. 3837637669 (言灵 1.4.3) with Payload/<SubDir>/*.dll
+        // 3c. Payload BepInEx Installer Package: e.g. 3837637669 (Payload/YanLing/*.dll) OR 3853015218 (flat payload/WorldApartClearScreen.dll)
         string? payloadDir = FindChildCaseInsensitive(modDir, "Payload", expectDirectory: true);
         if (payloadDir != null)
         {
             PayloadInspectionInfo? payloadInfo = InspectPayloadDirectory(payloadDir, rules);
             if (payloadInfo != null)
             {
-                string displayName = payloadInfo.PluginDirs[0];
+                string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : payloadInfo.PluginDirs[0];
                 string? payloadCover = rootCover ?? FindFirstPriorityFile(payloadDir, CoverPriority);
                 return new StandaloneModRecord
                 {
@@ -1100,6 +1157,8 @@ public static class StandaloneModScanner
                     WorkshopId = workshopId,
                     ModType = "bepinex_payload",
                     CategoryLabel = "功能扩展",
+                    Version = shellVersion,
+                    Author = shellAuthor,
                     SizeBytes = sizeBytes,
                     FileCount = fileCount,
                     SourcePath = modDir,
@@ -1112,32 +1171,36 @@ public static class StandaloneModScanner
                     CoverFile = payloadCover,
                     CoverUrl = payloadCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                     HasReadme = dirReadme != null,
+                    Summary = shellSummary,
                 };
             }
         }
 
-        // 4. Nested Zip BepInEx: e.g. 3821078180 containing .zip with BepInEx/plugins/...
-        List<FileInfo> zipCandidates;
-        try
-        {
-            zipCandidates = new DirectoryInfo(modDir)
-                .GetFiles("*.zip", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(f => f.Length)
-                .ToList();
-        }
-        catch
-        {
-            zipCandidates = new List<FileInfo>();
-        }
+        // 3d. Nested Zip BepInEx (root or 1-level non-excluded subdir):
+        //     Mode 1: BepInEx/plugins/ with >=1 non-baseline plugin DLL (3821078180, 3857732358, 3857601655)
+        //     Mode 2: Flat/subdir PE-valid BepInExIl2Cpp plugin DLL inside zip without BepInEx/plugins/ prefix (3860456011)
+        var zipCandidates = CollectCandidateZipFiles(modDir);
+        var encryptedZipNames = new List<string>();
 
         foreach (FileInfo zfi in zipCandidates)
         {
+            if (IsPureBaselineZipFileName(zfi.Name))
+            {
+                continue;
+            }
+            if (IsZipArchiveEncrypted(zfi.FullName))
+            {
+                encryptedZipNames.Add(zfi.Name);
+                continue;
+            }
             ZipInspectionInfo? zipInfo = InspectBepInExZip(zfi.FullName, rules);
             if (zipInfo != null)
             {
-                string displayName = zipInfo.PluginDirs.Count > 0
-                    ? zipInfo.PluginDirs[0]
-                    : Path.GetFileNameWithoutExtension(zfi.Name);
+                string displayName = !string.IsNullOrEmpty(shellTitle)
+                    ? shellTitle
+                    : (zipInfo.PluginDirs.Count > 0
+                        ? zipInfo.PluginDirs[0]
+                        : Path.GetFileNameWithoutExtension(zfi.Name));
                 bool hasCover = rootCover != null || zipInfo.HasCover;
                 return new StandaloneModRecord
                 {
@@ -1147,6 +1210,8 @@ public static class StandaloneModScanner
                     WorkshopId = workshopId,
                     ModType = "bepinex_zip",
                     CategoryLabel = "功能扩展",
+                    Version = shellVersion,
+                    Author = shellAuthor,
                     SizeBytes = sizeBytes,
                     FileCount = Math.Max(fileCount, zipInfo.FileCount),
                     SourcePath = modDir,
@@ -1161,71 +1226,88 @@ public static class StandaloneModScanner
                     CoverFile = rootCover,
                     CoverUrl = hasCover ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                     HasReadme = dirReadme != null || zipInfo.HasReadme,
+                    Summary = shellSummary,
                 };
             }
         }
 
-        // 5. Direct plugin DLL(s) placed in mod root
-        List<string> rootDlls;
+        // 3e. Direct plugin DLL(s) placed in mod root (STRICTLY PE-gated!)
+        var rootContracts = new List<string>();
+        var rootValidPlugins = new List<string>();
         try
         {
-            rootDlls = Directory.GetFiles(modDir, "*.dll", SearchOption.TopDirectoryOnly)
-                .Select(Path.GetFileName)
-                .Where(n => !string.IsNullOrEmpty(n) &&
-                            !n!.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
-                            !IsBackupArtifactName(n!))
-                .Select(n => n!)
-                .ToList();
+            string[] rootDllPaths = Directory.GetFiles(modDir, "*.dll", SearchOption.TopDirectoryOnly);
+            Array.Sort(rootDllPaths, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+            foreach (string dllPath in rootDllPaths)
+            {
+                string fname = Path.GetFileName(dllPath);
+                if (string.IsNullOrEmpty(fname) ||
+                    fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                    IsBackupArtifactName(fname))
+                {
+                    continue;
+                }
+                if (rules.IsSharedContract(fname))
+                {
+                    rootContracts.Add(fname);
+                    continue;
+                }
+                if (IsValidBepInExPluginClassification(ClassifyDllPeFile(dllPath)))
+                {
+                    rootValidPlugins.Add(fname);
+                }
+            }
         }
         catch
         {
-            rootDlls = new List<string>();
+            // Continue classification
         }
 
-        if (rootDlls.Count > 0)
+        if (rootValidPlugins.Count > 0)
         {
-            List<string> contracts = rootDlls.Where(rules.IsSharedContract).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
-            List<string> nonContracts = rootDlls.Where(d => !rules.IsSharedContract(d)).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
-            if (nonContracts.Count > 0)
-            {
-                string primaryStem = Path.GetFileNameWithoutExtension(nonContracts[0]);
-                return new StandaloneModRecord
-                {
-                    Id = modId,
-                    Name = primaryStem,
-                    Source = source,
-                    WorkshopId = workshopId,
-                    ModType = "bepinex_direct",
-                    CategoryLabel = "功能扩展",
-                    SizeBytes = sizeBytes,
-                    FileCount = fileCount,
-                    SourcePath = modDir,
-                    Component = component,
-                    PluginDirs = new List<string> { primaryStem },
-                    Contracts = contracts,
-                    DllFiles = nonContracts,
-                    HasBundledBepInEx = HasBundledBepInExDirectory(modDir) || HasPureBaselineZipInRoot(modDir),
-                    CoverFile = rootCover,
-                    CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
-                    HasReadme = dirReadme != null,
-                };
-            }
-        }
-
-        // 5b. Direct plugin DLL(s) placed in a first-level plugin subdirectory (e.g. 01-插件/*.dll, plugin/*.dll, plugins/*.dll)
-        // Handles real Workshop packages like 3848562250 that bundle BepInEx-runtime.zip + 01-插件/*.dll + 02-素材模板/ + 05-源码/.
-        SubdirDirectPluginInfo? subdirDirectInfo = InspectDirectPluginSubdirs(modDir, rules);
-        if (subdirDirectInfo != null)
-        {
-            string primaryStem = subdirDirectInfo.PluginDirs[0];
+            string primaryStem = Path.GetFileNameWithoutExtension(rootValidPlugins[0]);
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : primaryStem;
             return new StandaloneModRecord
             {
                 Id = modId,
-                Name = primaryStem,
+                Name = displayName,
                 Source = source,
                 WorkshopId = workshopId,
                 ModType = "bepinex_direct",
                 CategoryLabel = "功能扩展",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Component = component,
+                PluginDirs = new List<string> { primaryStem },
+                Contracts = rootContracts,
+                DllFiles = rootValidPlugins,
+                HasBundledBepInEx = HasBundledBepInExDirectory(modDir) || HasPureBaselineZipInRoot(modDir),
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = shellSummary,
+            };
+        }
+
+        // 3f. Direct plugin DLL(s) placed in 1~2 level plugin subdirectory (e.g. 01-插件/*.dll, plugin/*.dll, plugins/*.dll) — PE-gated!
+        SubdirDirectPluginInfo? subdirDirectInfo = InspectDirectPluginSubdirs(modDir, rules);
+        if (subdirDirectInfo != null)
+        {
+            string primaryStem = subdirDirectInfo.PluginDirs[0];
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : primaryStem;
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "bepinex_direct",
+                CategoryLabel = "功能扩展",
+                Version = shellVersion,
+                Author = shellAuthor,
                 SizeBytes = sizeBytes,
                 FileCount = fileCount,
                 SourcePath = modDir,
@@ -1237,37 +1319,190 @@ public static class StandaloneModScanner
                 CoverFile = rootCover,
                 CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                 HasReadme = dirReadme != null,
+                Summary = shellSummary,
             };
         }
 
-        // 6. External standalone tool: contains .exe without BepInEx/plugins/
-        string? firstExe = null;
-        try
+        // 4. Manual archive (v1.4.0): encrypted .zip OR .rar / .7z / .ra archives (e.g. 3814587265, 3812610603)
+        List<string> manualArchiveFiles = CollectManualArchiveFiles(modDir, encryptedZipNames);
+        if (manualArchiveFiles.Count > 0)
         {
-            firstExe = Directory.EnumerateFiles(modDir, "*.exe", FastRecursiveOptions).FirstOrDefault();
-        }
-        catch
-        {
-            firstExe = null;
-        }
-        if (firstExe != null)
-        {
+            string? pwHint = ExtractPasswordHintFromMod(modDir, manualArchiveFiles, shellTitle, dirReadme);
+            string displayName = !string.IsNullOrEmpty(shellTitle)
+                ? shellTitle
+                : Path.GetFileNameWithoutExtension(manualArchiveFiles[0]);
+            string archiveListStr = string.Join("、", manualArchiveFiles.Take(2));
+            if (manualArchiveFiles.Count > 2)
+            {
+                archiveListStr += $" 等 {manualArchiveFiles.Count} 个文件";
+            }
+            string summaryText = !string.IsNullOrWhiteSpace(pwHint)
+                ? $"包含需手动解压的压缩包（{archiveListStr}），识别到解压密码提示：{pwHint}。请点击「打开目录」按作者说明手动解压。"
+                : $"包含需手动解压的加密或分卷压缩包（{archiveListStr}），无法自动注入，请点击「打开目录」手动解压并查看说明。";
+
             return new StandaloneModRecord
             {
                 Id = modId,
-                Name = Path.GetFileNameWithoutExtension(firstExe),
+                Name = displayName,
                 Source = source,
                 WorkshopId = workshopId,
-                ModType = "external_tool",
-                CategoryLabel = "辅助工具",
+                ModType = "manual_archive",
+                CategoryLabel = "需手动解压",
+                Version = shellVersion,
+                Author = shellAuthor,
                 SizeBytes = sizeBytes,
                 FileCount = fileCount,
                 SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                ArchivePasswordHint = pwHint,
                 Component = component,
                 CoverFile = rootCover,
                 CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
                 HasReadme = dirReadme != null,
-                Summary = $"独立桌面辅助程序 ({Path.GetFileName(firstExe)})。",
+                Summary = summaryText,
+            };
+        }
+
+        // 5a. Nested 1-level native UGC appearance/resource pack (e.g. 3815612447/3809705722/mod.json)
+        if (TryDetectNestedUgcSubdir(modDir, out string? nestedSubName, out string? nestedCover, out string? nestedTitle))
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle)
+                ? shellTitle
+                : (!string.IsNullOrEmpty(nestedTitle) ? nestedTitle! : folderName);
+            string? effCover = rootCover ?? nestedCover;
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "media_resource_pack",
+                CategoryLabel = "素材资源包",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = effCover,
+                CoverUrl = effCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = $"单层嵌套外观资源包（内含子目录 {nestedSubName}/mod.json），游戏无法直接识别嵌套目录，请点击「打开目录」将该子目录复制到游戏 Mods 目录或按作者说明手动放置。",
+            };
+        }
+
+        // Pre-check whether this folder is an external executable / embedded-Python tool (e.g. 3833622634 has both python-embed + 4 mp4 samples!)
+        string? firstExe = FindFirstExecutableFile(modDir);
+        bool hasEmbeddedPythonTool = HasEmbeddedPythonScriptTool(modDir);
+
+        // 5b. Media / reference-audio resource pack (e.g. 3824925439 A1/A1IndexTTSMod/, 3851574332, 3860892689)
+        if (firstExe == null && !hasEmbeddedPythonTool &&
+            TryDetectMediaResourcePack(modDir, out string mediaSummary))
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : folderName;
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "media_resource_pack",
+                CategoryLabel = "素材资源包",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = mediaSummary,
+            };
+        }
+
+        // 6. External standalone tool: contains .exe OR embedded Python script tool OR standalone .bat/.ps1 script tool (with 0 BepInEx DLLs)
+        if (firstExe != null)
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : Path.GetFileNameWithoutExtension(firstExe);
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "external_tool",
+                CategoryLabel = "辅助工具",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = $"独立桌面辅助程序 ({Path.GetFileName(firstExe)})，无需注入游戏目录，请点击「打开目录」按说明运行。",
+            };
+        }
+
+        if (hasEmbeddedPythonTool)
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : folderName;
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "external_tool",
+                CategoryLabel = "辅助工具",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = "内嵌 Python 运行时的独立辅助脚本工具（非 BepInEx 游戏插件），请点击「打开目录」按作者说明独立运行。",
+            };
+        }
+
+        string? standaloneScript = FindFirstStandaloneScriptTool(modDir);
+        if (standaloneScript != null)
+        {
+            string displayName = !string.IsNullOrEmpty(shellTitle) ? shellTitle : folderName;
+            return new StandaloneModRecord
+            {
+                Id = modId,
+                Name = displayName,
+                Source = source,
+                WorkshopId = workshopId,
+                ModType = "external_tool",
+                CategoryLabel = "辅助工具",
+                Version = shellVersion,
+                Author = shellAuthor,
+                SizeBytes = sizeBytes,
+                FileCount = fileCount,
+                SourcePath = modDir,
+                Enabled = false,
+                Deployed = false,
+                Component = component,
+                CoverFile = rootCover,
+                CoverUrl = rootCover != null ? $"/api/media?scope=mod_cover&mod_id={quotedId}" : null,
+                HasReadme = dirReadme != null,
+                Summary = $"独立批处理/脚本工具 ({Path.GetFileName(standaloneScript)})，请点击「打开目录」查看说明后手动运行。",
             };
         }
 
@@ -1313,6 +1548,803 @@ public static class StandaloneModScanner
         };
     }
 
+    private static readonly byte[] PeMarkerMelonLoader = Encoding.ASCII.GetBytes("MelonLoader");
+    private static readonly byte[] PeMarkerMelonMod = Encoding.ASCII.GetBytes("MelonMod");
+    private static readonly byte[] PeMarkerMelonPlugin = Encoding.ASCII.GetBytes("MelonPlugin");
+    private static readonly byte[] PeMarkerMelonInfo = Encoding.ASCII.GetBytes("MelonInfo");
+    private static readonly byte[] PeMarkerBepInExIl2Cpp = Encoding.ASCII.GetBytes("BepInEx.Unity.IL2CPP");
+    private static readonly byte[] PeMarkerBepInEx = Encoding.ASCII.GetBytes("BepInEx");
+    private static readonly byte[] PeMarkerBasePlugin = Encoding.ASCII.GetBytes("BasePlugin");
+    private static readonly byte[] PeMarkerBepInPlugin = Encoding.ASCII.GetBytes("BepInPlugin");
+    private static readonly byte[] PeMarkerHarmony = Encoding.ASCII.GetBytes("0Harmony");
+
+    private static readonly Regex ArchivePasswordRegex = new(
+        @"(?:解压密码|密码|提取码|password)\s*[:：=]?\s*([A-Za-z0-9_\u4e00-\u9fff]{1,32})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> MediaFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".webm", ".mov", ".mkv", ".avi",
+        ".wav", ".mp3", ".ogg", ".flac", ".m4a",
+        ".png", ".jpg", ".jpeg", ".webp",
+    };
+
+    private static readonly HashSet<string> ManualArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".rar", ".7z", ".ra",
+    };
+
+    public static bool IsValidBepInExPluginClassification(DllPeClassification classification)
+    {
+        return classification == DllPeClassification.BepInExIl2Cpp ||
+               classification == DllPeClassification.SyntheticStub;
+    }
+
+    /// <summary>
+    /// Zero-dependency binary PE classifier aligned 100% with Python classify_dll_pe_bytes().
+    /// Reads at most 512KB (or full file &lt;= 2MB), gates known runtime/framework DLLs, distinguishes
+    /// BepInEx IL2CPP plugins vs MelonLoader plugins vs &lt;=4096B synthetic test stubs vs generic runtimes.
+    /// </summary>
+    public static DllPeClassification ClassifyDllPeBytes(ReadOnlySpan<byte> data, string? filename = "", long? totalFileLength = null)
+    {
+        long effectiveLen = totalFileLength ?? data.Length;
+        if (data.Length < 2 || data[0] != (byte)'M' || data[1] != (byte)'Z')
+        {
+            return DllPeClassification.NonBepInExRuntime;
+        }
+
+        string lowName = Path.GetFileName(filename ?? "").Trim().ToLowerInvariant();
+        if (lowName.Length > 0)
+        {
+            if (lowName.StartsWith("melonloader", StringComparison.Ordinal))
+            {
+                return DllPeClassification.MelonLoader;
+            }
+            if (IsBlacklistedRuntimeDllName(lowName))
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+        }
+
+        bool hasMelon = data.IndexOf(PeMarkerMelonLoader) >= 0 &&
+                        (data.IndexOf(PeMarkerMelonMod) >= 0 ||
+                         data.IndexOf(PeMarkerMelonPlugin) >= 0 ||
+                         data.IndexOf(PeMarkerMelonInfo) >= 0);
+        if (hasMelon)
+        {
+            return DllPeClassification.MelonLoader;
+        }
+
+        bool hasBepInExIl2Cpp = data.IndexOf(PeMarkerBepInExIl2Cpp) >= 0 ||
+                                (data.IndexOf(PeMarkerBepInEx) >= 0 &&
+                                 (data.IndexOf(PeMarkerBasePlugin) >= 0 || data.IndexOf(PeMarkerBepInPlugin) >= 0)) ||
+                                data.IndexOf(PeMarkerHarmony) >= 0;
+        if (hasBepInExIl2Cpp)
+        {
+            return DllPeClassification.BepInExIl2Cpp;
+        }
+
+        if (effectiveLen <= 4096)
+        {
+            return DllPeClassification.SyntheticStub;
+        }
+
+        return DllPeClassification.NonBepInExRuntime;
+    }
+
+    private const int PeStreamChunkBytes = 256 * 1024;
+    private const int PeStreamOverlapBytes = 64;
+    private const long PeStreamMaxScanBytes = 32L * 1024 * 1024;
+
+    private static DllPeClassification ClassifyDllPeStream(Stream stream, string? filename, long totalLen)
+    {
+        string lowName = Path.GetFileName(filename ?? "").Trim().ToLowerInvariant();
+        if (lowName.Length > 0)
+        {
+            if (lowName.StartsWith("melonloader", StringComparison.Ordinal))
+            {
+                return DllPeClassification.MelonLoader;
+            }
+            if (IsBlacklistedRuntimeDllName(lowName))
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+        }
+        if (totalLen < 2)
+        {
+            return DllPeClassification.NonBepInExRuntime;
+        }
+
+        byte[] buf = new byte[PeStreamChunkBytes + PeStreamOverlapBytes];
+        long totalRead = 0;
+        int overlap = 0;
+        bool verifiedMz = false;
+
+        bool hasMelonLoader = false;
+        bool hasMelonType = false;
+        bool hasBepInExIl2Cpp = false;
+        bool hasBepInEx = false;
+        bool hasBaseOrAttr = false;
+        bool hasHarmony = false;
+
+        while (totalRead < PeStreamMaxScanBytes)
+        {
+            int maxToRead = (int)Math.Min(PeStreamChunkBytes, PeStreamMaxScanBytes - totalRead);
+            int chunkRead = 0;
+            while (chunkRead < maxToRead)
+            {
+                int r = stream.Read(buf, overlap + chunkRead, maxToRead - chunkRead);
+                if (r <= 0)
+                {
+                    break;
+                }
+                chunkRead += r;
+            }
+
+            if (chunkRead == 0)
+            {
+                break;
+            }
+
+            if (!verifiedMz)
+            {
+                if (chunkRead < 2 || buf[0] != (byte)'M' || buf[1] != (byte)'Z')
+                {
+                    return DllPeClassification.NonBepInExRuntime;
+                }
+                verifiedMz = true;
+            }
+
+            totalRead += chunkRead;
+            int validLen = overlap + chunkRead;
+            ReadOnlySpan<byte> span = buf.AsSpan(0, validLen);
+
+            if (!hasMelonLoader && span.IndexOf(PeMarkerMelonLoader) >= 0)
+            {
+                hasMelonLoader = true;
+            }
+            if (!hasMelonType &&
+                (span.IndexOf(PeMarkerMelonMod) >= 0 ||
+                 span.IndexOf(PeMarkerMelonPlugin) >= 0 ||
+                 span.IndexOf(PeMarkerMelonInfo) >= 0))
+            {
+                hasMelonType = true;
+            }
+            if (hasMelonLoader && hasMelonType)
+            {
+                return DllPeClassification.MelonLoader;
+            }
+
+            if (!hasBepInExIl2Cpp && span.IndexOf(PeMarkerBepInExIl2Cpp) >= 0)
+            {
+                hasBepInExIl2Cpp = true;
+            }
+            if (!hasBepInEx && span.IndexOf(PeMarkerBepInEx) >= 0)
+            {
+                hasBepInEx = true;
+            }
+            if (!hasBaseOrAttr &&
+                (span.IndexOf(PeMarkerBasePlugin) >= 0 ||
+                 span.IndexOf(PeMarkerBepInPlugin) >= 0))
+            {
+                hasBaseOrAttr = true;
+            }
+            if (!hasHarmony && span.IndexOf(PeMarkerHarmony) >= 0)
+            {
+                hasHarmony = true;
+            }
+
+            if (hasBepInExIl2Cpp || (hasBepInEx && hasBaseOrAttr) || hasHarmony)
+            {
+                return DllPeClassification.BepInExIl2Cpp;
+            }
+
+            if (chunkRead < maxToRead)
+            {
+                break;
+            }
+
+            overlap = Math.Min(PeStreamOverlapBytes, validLen);
+            Buffer.BlockCopy(buf, validLen - overlap, buf, 0, overlap);
+        }
+
+        if (verifiedMz && totalLen <= 4096)
+        {
+            return DllPeClassification.SyntheticStub;
+        }
+
+        return DllPeClassification.NonBepInExRuntime;
+    }
+
+    public static DllPeClassification ClassifyDllPeFile(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return DllPeClassification.NonBepInExRuntime;
+        }
+        try
+        {
+            string fname = Path.GetFileName(filePath);
+            string lowName = fname.ToLowerInvariant();
+            if (lowName.StartsWith("melonloader", StringComparison.Ordinal))
+            {
+                return DllPeClassification.MelonLoader;
+            }
+            if (IsBlacklistedRuntimeDllName(lowName))
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+
+            var fi = new FileInfo(filePath);
+            long totalLen = fi.Length;
+            if (totalLen < 2)
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return ClassifyDllPeStream(fs, fname, totalLen);
+        }
+        catch
+        {
+            return DllPeClassification.NonBepInExRuntime;
+        }
+    }
+
+    internal static DllPeClassification ClassifyZipEntryPe(ZipArchiveEntry entry, string filename)
+    {
+        try
+        {
+            string lowName = Path.GetFileName(filename ?? "").ToLowerInvariant();
+            if (lowName.StartsWith("melonloader", StringComparison.Ordinal))
+            {
+                return DllPeClassification.MelonLoader;
+            }
+            if (IsBlacklistedRuntimeDllName(lowName))
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+            long totalLen = entry.Length;
+            if (totalLen < 2)
+            {
+                return DllPeClassification.NonBepInExRuntime;
+            }
+            using Stream s = entry.Open();
+            return ClassifyDllPeStream(s, filename, totalLen);
+        }
+        catch
+        {
+            return DllPeClassification.NonBepInExRuntime;
+        }
+    }
+
+    private static bool IsBlacklistedRuntimeDllName(string lowName)
+    {
+        if (lowName is "0harmony.dll" or "dobby.dll" or "winhttp.dll" or "mscorlib.dll" or
+            "netstandard.dll" or "sqlite3.dll" or "localmodmanager.dll" or
+            "il2cppmscorlib.dll" or "userenv.dll" or "userenv_orig.dll")
+        {
+            return true;
+        }
+        return lowName.StartsWith("bepinex.", StringComparison.Ordinal) ||
+               lowName.StartsWith("il2cppinterop.", StringComparison.Ordinal) ||
+               lowName.StartsWith("monomod.", StringComparison.Ordinal) ||
+               lowName.StartsWith("cpp2il.", StringComparison.Ordinal) ||
+               lowName.StartsWith("assetripper.", StringComparison.Ordinal) ||
+               lowName.StartsWith("asmresolver.", StringComparison.Ordinal) ||
+               lowName.StartsWith("system.", StringComparison.Ordinal) ||
+               lowName.StartsWith("microsoft.", StringComparison.Ordinal) ||
+               lowName.StartsWith("python", StringComparison.Ordinal) ||
+               lowName.StartsWith("vcruntime", StringComparison.Ordinal) ||
+               lowName.StartsWith("msvcp", StringComparison.Ordinal) ||
+               lowName.StartsWith("ucrtbase", StringComparison.Ordinal) ||
+               lowName.StartsWith("libcrypto", StringComparison.Ordinal) ||
+               lowName.StartsWith("libssl", StringComparison.Ordinal) ||
+               lowName.StartsWith("onnxruntime", StringComparison.Ordinal) ||
+               lowName.StartsWith("unityengine.", StringComparison.Ordinal) ||
+               lowName.StartsWith("unity.", StringComparison.Ordinal) ||
+               lowName.StartsWith("il2cppsystem", StringComparison.Ordinal);
+    }
+
+    internal static bool IsZipEntryInExcludedRuntimePath(string relPosix)
+    {
+        string low = relPosix.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+        string[] segs = low.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segs.Length - 1; i++)
+        {
+            string s = segs[i];
+            if (s is "loader" or "bepinexbootstrap" or "dotnet" or "core" or "unity-libs" or
+                "source" or "src" or "05-源码" or "源码" or "03-工具" or "tool" or "tools" or
+                "安装文件" or "环境前置" or "runtime" or "steam直启" or "internal" ||
+                s.StartsWith("python", StringComparison.Ordinal) ||
+                s.Contains("源码", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsZipArchiveEncrypted(string zipPath)
+    {
+        try
+        {
+            using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            // Fast binary scan of local file header(s) (PK\x03\x04) & central directory header (PK\x01\x02) general-purpose bit flag 0x0001
+            long len = fs.Length;
+            if (len < 30)
+            {
+                return false;
+            }
+            byte[] head = new byte[(int)Math.Min(len, 65536)];
+            int read = fs.Read(head, 0, head.Length);
+            if (read >= 30 && head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04)
+            {
+                ushort gpb = (ushort)(head[6] | (head[7] << 8));
+                if ((gpb & 0x0001) != 0)
+                {
+                    return true;
+                }
+            }
+            // Check central directory entries near EOF (up to 128KB tail) for bit 0x0001 on any file entry
+            int tailLen = (int)Math.Min(len, 131072);
+            byte[] tail = new byte[tailLen];
+            fs.Seek(len - tailLen, SeekOrigin.Begin);
+            int tailRead = fs.Read(tail, 0, tailLen);
+            for (int i = 0; i <= tailRead - 46; i++)
+            {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x01 && tail[i + 3] == 0x02)
+                {
+                    ushort gpb = (ushort)(tail[i + 8] | (tail[i + 9] << 8));
+                    if ((gpb & 0x0001) != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable archive
+        }
+        return false;
+    }
+
+    private static List<FileInfo> CollectCandidateZipFiles(string modDir)
+    {
+        var results = new List<FileInfo>();
+        try
+        {
+            var rootInfo = new DirectoryInfo(modDir);
+            results.AddRange(rootInfo.GetFiles("*.zip", SearchOption.TopDirectoryOnly));
+            foreach (DirectoryInfo sub in rootInfo.GetDirectories())
+            {
+                if (IsExcludedDirectPluginSubdirName(sub.Name) ||
+                    sub.Name.Equals("Payload", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                results.AddRange(sub.GetFiles("*.zip", SearchOption.TopDirectoryOnly));
+            }
+        }
+        catch
+        {
+            // Best effort
+        }
+        return results.OrderByDescending(f => f.Length).ToList();
+    }
+
+    private static bool DetectMelonLoaderOnlyMod(string modDir, out string? melonDisplayName)
+    {
+        melonDisplayName = null;
+        bool hasMelonSignal = false;
+        bool hasBepInExPlugin = false;
+
+        try
+        {
+            if (FindChildCaseInsensitive(modDir, "MelonLoader", expectDirectory: true) != null)
+            {
+                hasMelonSignal = true;
+            }
+            foreach (string child in Directory.GetDirectories(modDir))
+            {
+                string cname = Path.GetFileName(child);
+                if (FindChildCaseInsensitive(child, "MelonLoader", expectDirectory: true) != null)
+                {
+                    hasMelonSignal = true;
+                }
+                if (cname.Equals("BepInEx", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? pdir = FindChildCaseInsensitive(child, "plugins", expectDirectory: true);
+                    if (pdir != null)
+                    {
+                        foreach (string dll in Directory.EnumerateFiles(pdir, "*.dll", FastRecursiveOptions))
+                        {
+                            if (ClassifyDllPeFile(dll) == DllPeClassification.BepInExIl2Cpp)
+                            {
+                                hasBepInExPlugin = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scan DLLs up to depth 2 (excluding excluded/source/python dirs)
+            var scanDirs = new List<string> { modDir };
+            foreach (string child in Directory.GetDirectories(modDir))
+            {
+                string cname = Path.GetFileName(child);
+                if (cname.Equals("BepInEx", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("dotnet", StringComparison.OrdinalIgnoreCase) ||
+                    cname.StartsWith("python", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Contains("源码", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("src", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("source", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                scanDirs.Add(child);
+                try
+                {
+                    foreach (string grand in Directory.GetDirectories(child))
+                    {
+                        scanDirs.Add(grand);
+                    }
+                }
+                catch
+                {
+                    // Ignore inaccessible grandchild
+                }
+            }
+
+            foreach (string dir in scanDirs)
+            {
+                string[] dlls;
+                try
+                {
+                    dlls = Directory.GetFiles(dir, "*.dll", SearchOption.TopDirectoryOnly);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (string dll in dlls)
+                {
+                    string fname = Path.GetFileName(dll);
+                    if (IsBackupArtifactName(fname))
+                    {
+                        continue;
+                    }
+                    DllPeClassification cls = ClassifyDllPeFile(dll);
+                    if (cls == DllPeClassification.MelonLoader)
+                    {
+                        hasMelonSignal = true;
+                        if (melonDisplayName == null &&
+                            !fname.StartsWith("melonloader", StringComparison.OrdinalIgnoreCase))
+                        {
+                            melonDisplayName = Path.GetFileNameWithoutExtension(fname);
+                        }
+                    }
+                    else if (cls == DllPeClassification.BepInExIl2Cpp)
+                    {
+                        hasBepInExPlugin = true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        return hasMelonSignal && !hasBepInExPlugin;
+    }
+
+    private static List<string> CollectManualArchiveFiles(string modDir, List<string> encryptedZipNames)
+    {
+        var list = new List<string>(encryptedZipNames);
+        var seen = new HashSet<string>(encryptedZipNames, StringComparer.OrdinalIgnoreCase);
+
+        void ScanDir(string dir)
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    string fname = Path.GetFileName(f);
+                    string ext = Path.GetExtension(fname);
+                    if (ManualArchiveExtensions.Contains(ext) && seen.Add(fname))
+                    {
+                        list.Add(fname);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+        }
+
+        ScanDir(modDir);
+        try
+        {
+            foreach (string child in Directory.GetDirectories(modDir))
+            {
+                string cname = Path.GetFileName(child);
+                if (!cname.StartsWith(".", StringComparison.Ordinal) &&
+                    !cname.Equals("BepInEx", StringComparison.OrdinalIgnoreCase) &&
+                    !cname.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+                {
+                    ScanDir(child);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore
+        }
+
+        list.Sort(StringComparer.OrdinalIgnoreCase);
+        return list;
+    }
+
+    private static string? ExtractPasswordHintFromMod(
+        string modDir,
+        List<string> archiveFiles,
+        string shellTitle,
+        string? readmePath)
+    {
+        var texts = new List<string>();
+        texts.AddRange(archiveFiles);
+        if (!string.IsNullOrWhiteSpace(shellTitle))
+        {
+            texts.Add(shellTitle);
+        }
+        texts.Add(Path.GetFileName(modDir.TrimEnd('\\', '/')));
+
+        if (!string.IsNullOrWhiteSpace(readmePath) && File.Exists(readmePath))
+        {
+            try
+            {
+                byte[] bytes = ReadFirstBytes(readmePath!, 8192);
+                texts.Add(StandaloneJsonHelper.DecodeTextBytes(bytes));
+            }
+            catch
+            {
+                // Ignore unreadable readme
+            }
+        }
+
+        foreach (string text in texts)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+            Match m = ArchivePasswordRegex.Match(text);
+            if (m.Success)
+            {
+                string hint = m.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(hint))
+                {
+                    return hint;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static bool TryDetectNestedUgcSubdir(
+        string modDir,
+        out string? nestedSubName,
+        out string? nestedCover,
+        out string? nestedTitle)
+    {
+        nestedSubName = null;
+        nestedCover = null;
+        nestedTitle = null;
+
+        try
+        {
+            string[] children = Directory.GetDirectories(modDir);
+            Array.Sort(children, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+            foreach (string child in children)
+            {
+                string cname = Path.GetFileName(child);
+                if (cname.StartsWith(".", StringComparison.Ordinal) ||
+                    cname.Equals("BepInEx", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("dotnet", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("Payload", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                (string? mjPath, string? spDir, _) = LocateUgcManifestAndSpaces(child);
+                if (mjPath == null)
+                {
+                    continue;
+                }
+                JsonObject? meta = StandaloneJsonHelper.TryParseJsonObjectFile(mjPath);
+                bool hasUnits = meta?["units"] is JsonArray ua && ua.Count > 0;
+                bool hasSpaces = !string.IsNullOrWhiteSpace(spDir) && Directory.Exists(spDir);
+                bool hasCine = FindChildCaseInsensitive(child, "cine", expectDirectory: true) != null;
+                bool hasAssets = FindChildCaseInsensitive(child, "assets", expectDirectory: true) != null;
+                bool hasTables = FindChildCaseInsensitive(child, "tables", expectDirectory: true) != null;
+                if (hasUnits || hasSpaces || hasCine || hasAssets || hasTables)
+                {
+                    nestedSubName = cname;
+                    nestedCover = FindFirstPriorityFile(child, CoverPriority);
+                    nestedTitle = (
+                        StandaloneJsonHelper.GetString(meta, "name") ??
+                        StandaloneJsonHelper.GetString(meta, "title") ??
+                        ""
+                    ).Trim();
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    private static bool TryDetectMediaResourcePack(string modDir, out string summary)
+    {
+        summary = "";
+        int videoCount = 0;
+        int audioCount = 0;
+        int imageCount = 0;
+        bool hasA1AssetMirror = false;
+
+        try
+        {
+            string? a1Dir = FindChildCaseInsensitive(modDir, "A1", expectDirectory: true);
+            if (a1Dir != null && FindChildCaseInsensitive(a1Dir, "BepInEx", expectDirectory: true) == null)
+            {
+                string[] a1Children = Directory.GetDirectories(a1Dir);
+                if (a1Children.Length > 0)
+                {
+                    hasA1AssetMirror = true;
+                }
+            }
+
+            foreach (string f in Directory.EnumerateFiles(modDir, "*", FastRecursiveOptions))
+            {
+                string rel = Path.GetRelativePath(modDir, f).Replace('\\', '/');
+                string fname = Path.GetFileName(f);
+                // Exclude root preview/cover/icon images
+                if (!rel.Contains('/'))
+                {
+                    string lowName = fname.ToLowerInvariant();
+                    if (lowName.StartsWith("preview", StringComparison.Ordinal) ||
+                        lowName.StartsWith("cover", StringComparison.Ordinal) ||
+                        lowName.StartsWith("icon", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                }
+                string ext = Path.GetExtension(fname);
+                if (!MediaFileExtensions.Contains(ext))
+                {
+                    continue;
+                }
+                if (ext.Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".webm", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".mov", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".mkv", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".avi", StringComparison.OrdinalIgnoreCase))
+                {
+                    videoCount++;
+                }
+                else if (ext.Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".ogg", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".flac", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".m4a", StringComparison.OrdinalIgnoreCase))
+                {
+                    audioCount++;
+                }
+                else
+                {
+                    imageCount++;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        int totalMedia = videoCount + audioCount + imageCount;
+        if (!hasA1AssetMirror && totalMedia < 3)
+        {
+            return false;
+        }
+
+        var parts = new List<string>();
+        if (audioCount > 0) parts.Add($"{audioCount} 个音频");
+        if (videoCount > 0) parts.Add($"{videoCount} 个视频");
+        if (imageCount > 0) parts.Add($"{imageCount} 张图片");
+        string detail = parts.Count > 0 ? $"（含 {string.Join("、", parts)}）" : "";
+        summary = hasA1AssetMirror
+            ? $"参考音/媒体资源镜像包{detail}，不含 BepInEx 插件 DLL，请点击「打开目录」按作者说明手动放入对应插件素材目录。"
+            : $"纯音视频/图片素材资源包{detail}，无需自动注入 BepInEx，请点击「打开目录」按作者说明使用。";
+        return true;
+    }
+
+    private static string? FindFirstExecutableFile(string modDir)
+    {
+        try
+        {
+            foreach (string exe in Directory.EnumerateFiles(modDir, "*.exe", FastRecursiveOptions))
+            {
+                string rel = Path.GetRelativePath(modDir, exe).Replace('\\', '/').ToLowerInvariant();
+                if (rel.Contains("bepinex/core/") || rel.Contains("dotnet/") || rel.Contains("python"))
+                {
+                    continue;
+                }
+                return exe;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        return null;
+    }
+
+    private static bool HasEmbeddedPythonScriptTool(string modDir)
+    {
+        try
+        {
+            bool hasPythonDll = false;
+            bool hasScript = false;
+            foreach (string f in Directory.EnumerateFiles(modDir, "*", FastRecursiveOptions))
+            {
+                string fname = Path.GetFileName(f).ToLowerInvariant();
+                if (fname.StartsWith("python", StringComparison.Ordinal) && fname.EndsWith(".dll", StringComparison.Ordinal))
+                {
+                    hasPythonDll = true;
+                }
+                else if (fname.EndsWith(".py", StringComparison.Ordinal) || fname.EndsWith(".bat", StringComparison.Ordinal))
+                {
+                    hasScript = true;
+                }
+                if (hasPythonDll && hasScript)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    private static string? FindFirstStandaloneScriptTool(string modDir)
+    {
+        try
+        {
+            foreach (string ext in new[] { "*.bat", "*.ps1", "*.py" })
+            {
+                string? found = Directory.GetFiles(modDir, ext, SearchOption.TopDirectoryOnly)
+                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        return null;
+    }
+
     private sealed class SubdirDirectPluginInfo
     {
         public List<string> PluginDirs { get; init; } = new();
@@ -1333,12 +2365,16 @@ public static class StandaloneModScanner
         }
         return low.StartsWith("bepinex-runtime", StringComparison.Ordinal) ||
                low.StartsWith("bepinex_runtime", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex-6", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex_6", StringComparison.Ordinal) ||
+               low.StartsWith("bepinex-be", StringComparison.Ordinal) ||
                low.StartsWith("unity-libs", StringComparison.Ordinal) ||
                low.StartsWith("unity_libs", StringComparison.Ordinal) ||
                low.StartsWith("bepinex-il2cpp", StringComparison.Ordinal) ||
                low.StartsWith("bepinex_il2cpp", StringComparison.Ordinal) ||
                low.StartsWith("bepinex-unity", StringComparison.Ordinal) ||
-               low.StartsWith("bepinex_unity", StringComparison.Ordinal);
+               low.StartsWith("bepinex_unity", StringComparison.Ordinal) ||
+               low.StartsWith("python", StringComparison.Ordinal);
     }
 
     internal static bool IsBackupArtifactName(string? name)
@@ -1367,11 +2403,14 @@ public static class StandaloneModScanner
         }
         if (low is "05-源码" or "源码" or "源代码" or "source" or "src" or "bepinex" or "dotnet" or
             "docs" or "doc" or "licenses" or "03-工具" or "tools" or "tool" or "02-素材模板" or
-            "04-说明" or "04-文档" or "backup" or "backups" or "spaces" or "cine" or "assets" or "tables")
+            "04-说明" or "04-文档" or "backup" or "backups" or "spaces" or "cine" or "assets" or "tables" or
+            "bepinexbootstrap" or "安装文件" or "环境前置" or "loader" or "runtime" or "steam直启" or
+            "internal" or "tts-engines" or "worldknowledge-archiverepair" or "melonloader")
         {
             return true;
         }
-        if (low.Contains("源码", StringComparison.Ordinal) ||
+        if (low.StartsWith("python", StringComparison.Ordinal) ||
+            low.Contains("源码", StringComparison.Ordinal) ||
             low.Contains("source", StringComparison.Ordinal) ||
             low.Contains("素材模板", StringComparison.Ordinal) ||
             low.Contains("工具", StringComparison.Ordinal) ||
@@ -1430,35 +2469,68 @@ public static class StandaloneModScanner
         foreach (string childDir in candidates)
         {
             string childName = Path.GetFileName(childDir);
-            string[] dlls;
-            try
-            {
-                dlls = Directory.GetFiles(childDir, "*.dll", SearchOption.TopDirectoryOnly);
-                Array.Sort(dlls, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
-            }
-            catch
+            // Skip any bootstrap subdir containing winhttp.dll / BepInEx/core / dotnet
+            if (Directory.Exists(Path.Combine(childDir, "BepInEx", "core")) ||
+                Directory.Exists(Path.Combine(childDir, "dotnet")) ||
+                File.Exists(Path.Combine(childDir, "winhttp.dll")))
             {
                 continue;
             }
 
-            var localNonContracts = new List<string>();
-            var localContracts = new List<string>();
-            foreach (string dllPath in dlls)
+            // Scan depth 1 (childDir) and depth 2 (immediate non-excluded subdirs of childDir)
+            var scanTargets = new List<(string Dir, string RelPrefix)> { (childDir, childName) };
+            try
             {
-                string fname = Path.GetFileName(dllPath);
-                if (string.IsNullOrWhiteSpace(fname) ||
-                    fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
-                    IsBackupArtifactName(fname))
+                string[] grandDirs = Directory.GetDirectories(childDir);
+                Array.Sort(grandDirs, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+                foreach (string gd in grandDirs)
+                {
+                    string gname = Path.GetFileName(gd);
+                    if (!IsExcludedDirectPluginSubdirName(gname))
+                    {
+                        scanTargets.Add((gd, $"{childName}/{gname}"));
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible grandchildren
+            }
+
+            var localNonContracts = new List<(string RelPath, string FileName)>();
+            var localContracts = new List<string>();
+            foreach (var (scanDir, relPrefix) in scanTargets)
+            {
+                string[] dlls;
+                try
+                {
+                    dlls = Directory.GetFiles(scanDir, "*.dll", SearchOption.TopDirectoryOnly);
+                    Array.Sort(dlls, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+                }
+                catch
                 {
                     continue;
                 }
-                if (rules.IsSharedContract(fname))
+
+                foreach (string dllPath in dlls)
                 {
-                    localContracts.Add(fname);
-                }
-                else
-                {
-                    localNonContracts.Add(fname);
+                    string fname = Path.GetFileName(dllPath);
+                    if (string.IsNullOrWhiteSpace(fname) ||
+                        fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                        IsBackupArtifactName(fname))
+                    {
+                        continue;
+                    }
+                    if (rules.IsSharedContract(fname))
+                    {
+                        localContracts.Add(fname);
+                        continue;
+                    }
+                    if (!IsValidBepInExPluginClassification(ClassifyDllPeFile(dllPath)))
+                    {
+                        continue;
+                    }
+                    localNonContracts.Add(($"{relPrefix}/{fname}", fname));
                 }
             }
 
@@ -1475,10 +2547,9 @@ public static class StandaloneModScanner
                 }
             }
 
-            foreach (string dllName in localNonContracts)
+            foreach (var (relPath, dllName) in localNonContracts)
             {
-                string rel = $"{childName}/{dllName}";
-                dllFiles.Add(rel);
+                dllFiles.Add(relPath);
                 string stem = Path.GetFileNameWithoutExtension(dllName);
                 if (!string.IsNullOrWhiteSpace(stem) && pluginDirsSeen.Add(stem))
                 {
@@ -1566,13 +2637,15 @@ public static class StandaloneModScanner
                         fn.EndsWith(".dll.disabled", StringComparison.OrdinalIgnoreCase) ||
                         fn.EndsWith(".dll.off", StringComparison.OrdinalIgnoreCase))
                     {
-                        subHasDll = true;
-                        if (rules.IsSharedContract(fn))
+                        string baseDllName = StandaloneNpcAndRulesDb.StripDisabledSuffix(fn);
+                        if (rules.IsSharedContract(baseDllName))
                         {
-                            contracts.Add(StandaloneNpcAndRulesDb.StripDisabledSuffix(fn));
+                            subHasDll = true;
+                            contracts.Add(baseDllName);
                         }
-                        else
+                        else if (IsValidBepInExPluginClassification(ClassifyDllPeFile(f)))
                         {
+                            subHasDll = true;
                             dllFiles.Add(fn);
                         }
                     }
@@ -1581,6 +2654,55 @@ public static class StandaloneModScanner
                 if (subHasDll)
                 {
                     pluginDirs.Add(subName);
+                }
+            }
+
+            // v1.4.0: Also inspect flat top-level files directly inside Payload/ (e.g. 3853015218 payload/WorldApartClearScreen.dll
+            // + payload/LocalModManager.Abstractions.dll + payload/com.worldapart.clearscreen.cfg, skipping LocalModManager.dll & baseline zips!)
+            string[] flatFiles = Directory.GetFiles(payloadDir, "*", SearchOption.TopDirectoryOnly);
+            Array.Sort(flatFiles, (a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+            foreach (string f in flatFiles)
+            {
+                string fn = Path.GetFileName(f);
+                if (string.IsNullOrWhiteSpace(fn) || IsBackupArtifactName(fn))
+                {
+                    continue;
+                }
+                if (fn.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsPureBaselineZipFileName(fn))
+                    {
+                        hasFramework = true;
+                    }
+                    continue;
+                }
+                if (fn.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!fn.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase) && !InternalBridgeCfgs.Contains(fn))
+                    {
+                        cfgFiles.Add(fn);
+                    }
+                    continue;
+                }
+                if (!fn.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                    fn.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (rules.IsSharedContract(fn))
+                {
+                    contracts.Add(fn);
+                    continue;
+                }
+                if (IsValidBepInExPluginClassification(ClassifyDllPeFile(f)))
+                {
+                    dllFiles.Add(fn);
+                    string stem = Path.GetFileNameWithoutExtension(fn);
+                    if (!string.IsNullOrWhiteSpace(stem) &&
+                        !pluginDirs.Contains(stem, StringComparer.OrdinalIgnoreCase))
+                    {
+                        pluginDirs.Add(stem);
+                    }
                 }
             }
         }
@@ -1714,6 +2836,22 @@ public static class StandaloneModScanner
     private static ZipInspectionInfo? InspectBepInExZip(string zipPath, StandaloneNpcAndRulesDb rules)
     {
         var decodedEntries = new List<(string Name, bool IsDir)>();
+        var flatPePluginDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var flatPeContracts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var flatPeDllFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var flatPeCfgFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasBepInExPlugins = false;
+        bool hasBundledBepInEx = false;
+        bool hasReadme = false;
+        bool hasCover = false;
+        int fileEntries = 0;
+
+        string? zipRootPrefix = null;
+        var pluginDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var contracts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dllFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cfgFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
             using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -1723,6 +2861,118 @@ public static class StandaloneModScanner
                 string decoded = StandaloneJsonHelper.NormalizeZipEntryName(entry.FullName);
                 bool isDir = decoded.EndsWith("/", StringComparison.Ordinal) || (entry.Length == 0 && string.IsNullOrEmpty(entry.Name));
                 decodedEntries.Add((decoded, isDir));
+                if (!isDir)
+                {
+                    fileEntries++;
+                }
+
+                string norm = decoded.TrimStart('/');
+                bool isBaselinePath =
+                    norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase);
+
+                int idx = norm.IndexOf("bepinex/plugins/", StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0 && !isBaselinePath)
+                {
+                    hasBepInExPlugins = true;
+                    string prefix = norm.Substring(0, idx);
+                    zipRootPrefix ??= prefix;
+                    string relAfter = norm.Substring(idx + "bepinex/plugins/".Length);
+                    if (!string.IsNullOrEmpty(relAfter))
+                    {
+                        string[] parts = relAfter.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length == 1 && !isDir)
+                        {
+                            string fname = parts[0];
+                            if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                                !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                                !IsBackupArtifactName(fname))
+                            {
+                                if (rules.IsSharedContract(fname))
+                                {
+                                    contracts.Add(fname);
+                                }
+                                else if (IsValidBepInExPluginClassification(ClassifyZipEntryPe(entry, fname)))
+                                {
+                                    dllFiles.Add(fname);
+                                }
+                            }
+                        }
+                        else if (parts.Length >= 2)
+                        {
+                            string fname = parts[^1];
+                            if (!isDir &&
+                                fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                                !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                                !IsBackupArtifactName(fname))
+                            {
+                                if (rules.IsSharedContract(fname))
+                                {
+                                    pluginDirs.Add(parts[0]);
+                                    contracts.Add(fname);
+                                }
+                                else if (IsValidBepInExPluginClassification(ClassifyZipEntryPe(entry, fname)))
+                                {
+                                    pluginDirs.Add(parts[0]);
+                                    dllFiles.Add(fname);
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (!isDir && !isBaselinePath && !IsZipEntryInExcludedRuntimePath(norm))
+                {
+                    // Mode 2 candidate (v1.4.0): Flat/subdir PE-valid BepInEx plugin DLL without `BepInEx/plugins/` prefix (e.g. 3860456011)
+                    string fname = Path.GetFileName(norm);
+                    if (fname.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) &&
+                        !fname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
+                    {
+                        flatPeCfgFiles.Add(fname);
+                    }
+                    else if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                             !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
+                             !IsBackupArtifactName(fname))
+                    {
+                        if (rules.IsSharedContract(fname))
+                        {
+                            flatPeContracts.Add(fname);
+                        }
+                        else if (IsValidBepInExPluginClassification(ClassifyZipEntryPe(entry, fname)))
+                        {
+                            flatPeDllFiles.Add(fname);
+                            string stem = Path.GetFileNameWithoutExtension(fname);
+                            if (!string.IsNullOrWhiteSpace(stem))
+                            {
+                                flatPePluginDirs.Add(stem);
+                            }
+                        }
+                    }
+                }
+
+                if (!isDir &&
+                    norm.Contains("bepinex/config/", StringComparison.OrdinalIgnoreCase) &&
+                    norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cname = Path.GetFileName(norm);
+                    if (!cname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cfgFiles.Add(cname);
+                    }
+                }
+
+                if (norm.EndsWith("/winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
+                    norm.EndsWith("/doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Equals("doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase) ||
+                    norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasBundledBepInEx = true;
+                }
             }
         }
         catch
@@ -1730,112 +2980,30 @@ public static class StandaloneModScanner
             return null;
         }
 
-        string? zipRootPrefix = null;
-        var pluginDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var contracts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var dllFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var cfgFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        bool hasBepInExPlugins = false;
-        bool hasBundledBepInEx = false;
-        bool hasReadme = false;
-        bool hasCover = false;
-        int fileEntries = 0;
+        // Mode 1: standard BepInEx/plugins/ zip with >= 1 PE-valid plugin DLL or shared contract
+        bool mode1Valid = hasBepInExPlugins && (dllFiles.Count > 0 || contracts.Count > 0);
+        // Mode 2: flat/subdir zip without BepInEx/plugins/ containing >= 1 PE-valid BepInEx plugin DLL (3860456011)
+        bool mode2Valid = !mode1Valid && flatPeDllFiles.Count > 0;
 
-        foreach (var (entryName, isDir) in decodedEntries)
-        {
-            if (!isDir)
-            {
-                fileEntries++;
-            }
-            string norm = entryName.TrimStart('/');
-            bool isBaselinePath =
-                norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
-                norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
-                norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase) ||
-                norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase);
-
-            int idx = norm.IndexOf("bepinex/plugins/", StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0 && !isBaselinePath)
-            {
-                hasBepInExPlugins = true;
-                string prefix = norm.Substring(0, idx);
-                zipRootPrefix ??= prefix;
-                string relAfter = norm.Substring(idx + "bepinex/plugins/".Length);
-                if (!string.IsNullOrEmpty(relAfter))
-                {
-                    string[] parts = relAfter.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length == 1 && !isDir)
-                    {
-                        string fname = parts[0];
-                        if (fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
-                            !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
-                            !IsBackupArtifactName(fname))
-                        {
-                            if (rules.IsSharedContract(fname))
-                            {
-                                contracts.Add(fname);
-                            }
-                            else
-                            {
-                                dllFiles.Add(fname);
-                            }
-                        }
-                    }
-                    else if (parts.Length >= 2)
-                    {
-                        string fname = parts[^1];
-                        if (!isDir &&
-                            fname.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
-                            !fname.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) &&
-                            !IsBackupArtifactName(fname))
-                        {
-                            pluginDirs.Add(parts[0]);
-                            if (rules.IsSharedContract(fname))
-                            {
-                                contracts.Add(fname);
-                            }
-                            else
-                            {
-                                dllFiles.Add(fname);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!isDir &&
-                norm.Contains("bepinex/config/", StringComparison.OrdinalIgnoreCase) &&
-                norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
-            {
-                string cname = Path.GetFileName(norm);
-                if (!cname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
-                {
-                    cfgFiles.Add(cname);
-                }
-            }
-
-            if (norm.EndsWith("/winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
-                norm.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase) ||
-                norm.EndsWith("/doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
-                norm.Equals("doorstop_config.ini", StringComparison.OrdinalIgnoreCase) ||
-                norm.Contains("bepinex/core/", StringComparison.OrdinalIgnoreCase) ||
-                norm.Contains("bepinex/unity-libs/", StringComparison.OrdinalIgnoreCase) ||
-                norm.Contains("/dotnet/", StringComparison.OrdinalIgnoreCase) ||
-                norm.StartsWith("dotnet/", StringComparison.OrdinalIgnoreCase))
-            {
-                hasBundledBepInEx = true;
-            }
-        }
-
-        // Guardrail: Pure-baseline archives (e.g. BepInEx-runtime.zip, unity-libs-*.zip) with an empty
-        // BepInEx/plugins/ folder and zero non-baseline plugin DLLs MUST NOT be classified as bepinex_zip!
-        if (!hasBepInExPlugins || (dllFiles.Count == 0 && contracts.Count == 0))
+        if (!mode1Valid && !mode2Valid)
         {
             return null;
         }
-        if (IsPureBaselineZipFileName(Path.GetFileName(zipPath)) && dllFiles.Count == 0)
+        if (IsPureBaselineZipFileName(Path.GetFileName(zipPath)) && dllFiles.Count == 0 && flatPeDllFiles.Count == 0)
         {
             return null;
+        }
+
+        if (mode2Valid)
+        {
+            zipRootPrefix = "";
+            pluginDirs = flatPePluginDirs;
+            contracts = flatPeContracts;
+            dllFiles = flatPeDllFiles;
+            foreach (string c in flatPeCfgFiles)
+            {
+                cfgFiles.Add(c);
+            }
         }
 
         string prefixStr = zipRootPrefix ?? "";
@@ -2831,7 +3999,8 @@ public static class StandaloneModScanner
             foreach (string file in Directory.GetFiles(pluginsDir))
             {
                 string fn = Path.GetFileName(file);
-                if (InternalBridgeDlls.Contains(fn))
+                if (InternalBridgeDlls.Contains(fn) ||
+                    fn.Equals("LocalModManager.dll", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -3179,7 +4348,20 @@ public static class StandaloneModScanner
         {
             return "角色外观";
         }
-        if (modType.Equals("external_tool", StringComparison.OrdinalIgnoreCase))
+        if (modType.Equals("melonloader_mod", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MelonLoader 专属";
+        }
+        if (modType.Equals("manual_archive", StringComparison.OrdinalIgnoreCase))
+        {
+            return "需手动解压";
+        }
+        if (modType.Equals("media_resource_pack", StringComparison.OrdinalIgnoreCase))
+        {
+            return "素材资源包";
+        }
+        if (modType.Equals("external_tool", StringComparison.OrdinalIgnoreCase) ||
+            modType.Equals("unknown", StringComparison.OrdinalIgnoreCase))
         {
             return "辅助工具";
         }

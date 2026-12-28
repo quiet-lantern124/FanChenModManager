@@ -1,5 +1,5 @@
 /* ==========================================================================
-   凡尘模组盒子 (FanChenModManager) v1.3.0 — Desktop Frontend Application
+   凡尘模组盒子 (FanChenModManager) v1.4.0 — Desktop Frontend Application
    100% Offline Vanilla ES6, Zero External Dependencies
    ========================================================================== */
 
@@ -285,6 +285,61 @@
     AssetOverride: { key: "AssetOverride", label: "资源替换", badgeCls: "badge-sky", emblemKind: "ugc" },
   };
 
+  const NON_DEPLOYABLE_MOD_META = {
+    melonloader_mod: {
+      key: "melonloader_mod",
+      label: "MelonLoader 专属",
+      badgeCls: "badge-rose",
+      emblemKind: "melon",
+      slotCls: "slot-melon",
+      cardCls: "is-melonloader",
+      statusLabel: "底座不兼容",
+      guidanceTone: "danger",
+      guidanceTitle: "MelonLoader 专属插件（请勿与 BepInEx 混装）",
+      defaultSummary: "MelonLoader 专属插件（与当前 BepInEx 底座不兼容，请勿混装，点击「打开目录」查看作者说明）",
+      extraNote: "当前盒子基于 BepInEx 底座运行，切勿将 MelonLoader 插件强行放入 BepInEx/plugins/ 目录，以免与现有底座冲突闪退。",
+    },
+    manual_archive: {
+      key: "manual_archive",
+      label: "需手动解压",
+      badgeCls: "badge-amber",
+      emblemKind: "archive",
+      slotCls: "slot-archive",
+      cardCls: "is-manual-archive",
+      statusLabel: "需手动解压",
+      guidanceTone: "warning",
+      guidanceTitle: "加密或特殊归档压缩包（需手动解压）",
+      defaultSummary: "检测到加密压缩包或分卷归档，无法自动部署，请点击「打开目录」按作者说明手动解压后使用。",
+      extraNote: "",
+    },
+    media_resource_pack: {
+      key: "media_resource_pack",
+      label: "素材资源包",
+      badgeCls: "badge-sky",
+      emblemKind: "media",
+      slotCls: "slot-media",
+      cardCls: "is-media-pack",
+      statusLabel: "手动资源包",
+      guidanceTone: "info",
+      guidanceTitle: "素材与资源包（无需部署到插件目录）",
+      defaultSummary: "音视频素材、参考音或嵌套资源包，请点击「打开目录」查看作者提供的放置与导入指引。",
+      extraNote: "",
+    },
+    external_tool: {
+      key: "external_tool",
+      label: "外部工具",
+      badgeCls: "badge-neutral",
+      emblemKind: "tool",
+      slotCls: "slot-tool",
+      cardCls: "is-external-tool",
+      statusLabel: "外部独立工具",
+      guidanceTone: "info",
+      guidanceTitle: "独立外部程序 / 脚本工具",
+      defaultSummary: "独立桌面辅助程序或脚本工具，无需部署到插件目录，可点击「打开目录」或工具入口直接运行。",
+      extraNote: "",
+    },
+  };
+
   function isCodeMod(mod) {
     return ["bepinex_mirror", "bepinex_zip", "bepinex_direct", "bepinex_payload"].includes(mod.mod_type);
   }
@@ -293,8 +348,29 @@
     return mod.mod_type === "native_ugc";
   }
 
+  function getSpecialNonDeployableMeta(mod) {
+    if (!mod) return null;
+    if (NON_DEPLOYABLE_MOD_META[mod.mod_type]) {
+      return NON_DEPLOYABLE_MOD_META[mod.mod_type];
+    }
+    if (mod.deployable === false && !isCodeMod(mod) && !isUgcMod(mod)) {
+      return NON_DEPLOYABLE_MOD_META.external_tool;
+    }
+    return null;
+  }
+
+  function isSpecialNonDeployableMod(mod) {
+    return Boolean(getSpecialNonDeployableMeta(mod));
+  }
+
   function isToolMod(mod) {
-    return mod.mod_type === "external_tool";
+    return isSpecialNonDeployableMod(mod);
+  }
+
+  function extractArchivePasswordHint(text) {
+    const s = String(text || "");
+    const m = s.match(/(?:解压)?密码\s*[:：]\s*([A-Za-z0-9_\-\u4e00-\u9fff]{1,32})/);
+    return m ? m[1].trim() : "";
   }
 
   function getModUgcSubtypes(mod) {
@@ -318,8 +394,12 @@
     if (isCodeMod(mod)) {
       return { label: "功能扩展", badgeCls: "badge-indigo", emblemKind: "code" };
     }
-    if (isToolMod(mod) || (mod && mod.category_label === "辅助工具")) {
-      return { label: "辅助工具", badgeCls: "badge-neutral", emblemKind: "tool" };
+    const specialMeta = getSpecialNonDeployableMeta(mod);
+    if (specialMeta) {
+      return { label: specialMeta.label, badgeCls: specialMeta.badgeCls, emblemKind: specialMeta.emblemKind };
+    }
+    if (mod && mod.category_label === "辅助工具") {
+      return { label: "外部工具", badgeCls: "badge-neutral", emblemKind: "tool" };
     }
     if (isUgcMod(mod)) {
       const subtypes = getModUgcSubtypes(mod);
@@ -368,7 +448,74 @@
     return parts.join("");
   }
 
+  function renderManualSlotHtml(specialMeta) {
+    let iconSvg = "";
+    if (specialMeta.key === "melonloader_mod") {
+      iconSvg = `
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+          <path d="M10 3.2l7 12.6H3L10 3.2z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          <path d="M10 8v3.6m0 2.2h.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+        </svg>
+      `;
+    } else if (specialMeta.key === "manual_archive") {
+      iconSvg = `
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+          <rect x="4.5" y="9" width="11" height="7.5" rx="2" stroke="currentColor" stroke-width="1.7" />
+          <path d="M7 9V6.8a3 3 0 016 0V9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+        </svg>
+      `;
+    } else if (specialMeta.key === "media_resource_pack") {
+      iconSvg = `
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+          <path d="M3.2 6.2A1.8 1.8 0 015 4.4h3.3l1.6 1.8H15a1.8 1.8 0 011.8 1.8v6.2A1.8 1.8 0 0115 16H5a1.8 1.8 0 01-1.8-1.8V6.2z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" />
+        </svg>
+      `;
+    } else {
+      iconSvg = `
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" aria-hidden="true">
+          <path d="M13.6 4.4a3.4 3.4 0 00-4.2 4.2L4.9 13.1a1.4 1.4 0 102 2l4.5-4.5a3.4 3.4 0 004.2-4.2l-2 2-1.7-.4-.4-1.7 2.1-1.9z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" />
+        </svg>
+      `;
+    }
+    const tip = `${specialMeta.label}（不可自动部署，点击卡片查看操作指引）`;
+    return `<div class="mod-manual-slot ${specialMeta.slotCls}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${iconSvg}</div>`;
+  }
+
   function renderCategoryEmblemSvg(emblemKind, size = 30) {
+    if (emblemKind === "melon") {
+      // Rose Warning Shield Motif for MelonLoader 专属
+      return `
+        <div class="mod-cover-emblem emblem-melon js-img-fallback">
+          <svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+            <path d="M16 5.5l10.5 19H5.5L16 5.5z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            <path d="M16 12.2v5.4m0 3.2h.01" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+          </svg>
+        </div>
+      `;
+    }
+    if (emblemKind === "archive") {
+      // Amber Locked Archive Motif for 需手动解压
+      return `
+        <div class="mod-cover-emblem emblem-archive js-img-fallback">
+          <svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+            <rect x="7" y="14" width="18" height="12" rx="3" stroke="currentColor" stroke-width="2" />
+            <path d="M11 14v-3.2a5 5 0 0110 0V14" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            <circle cx="16" cy="20" r="1.6" fill="currentColor" />
+          </svg>
+        </div>
+      `;
+    }
+    if (emblemKind === "media") {
+      // Sky Folder/Media Motif for 素材资源包
+      return `
+        <div class="mod-cover-emblem emblem-media js-img-fallback">
+          <svg viewBox="0 0 32 32" width="${size}" height="${size}" fill="none" aria-hidden="true">
+            <path d="M5 10a3 3 0 013-3h5l2.4 2.8H24a3 3 0 013 3V22a3 3 0 01-3 3H8a3 3 0 01-3-3V10z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+            <path d="M14 14.5l5 2.8-5 2.8v-5.6z" fill="currentColor" />
+          </svg>
+        </div>
+      `;
+    }
     if (emblemKind === "video") {
       // Violet Film Frame Motif for 过场影像
       return `
@@ -487,14 +634,18 @@
     }
 
     if (!raw) {
-      if (isUgcMod(mod)) {
+      const specialMeta = getSpecialNonDeployableMeta(mod);
+      if (specialMeta) {
+        raw = specialMeta.defaultSummary;
+      } else if (isUgcMod(mod)) {
         const catLabel = getModCategoryMeta(mod).label;
         if (catLabel === "过场影像") raw = "过场影像与剧情演出扩展";
         else if (catLabel === "配表修改") raw = "游戏数据与配表修改扩展";
         else if (catLabel === "资源替换") raw = "游戏美术与界面资源替换";
         else raw = "角色动态立绘与外观包";
-      } else if (isToolMod(mod)) raw = "独立桌面辅助工具";
-      else raw = "游戏功能与体验扩展";
+      } else {
+        raw = "游戏功能与体验扩展";
+      }
     }
 
     const parts = [raw];
@@ -805,7 +956,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.3.0";
+    const ver = st.version || "1.4.0";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner
@@ -998,7 +1149,7 @@
 
   function updateNavBadges() {
     const total = state.mods.length;
-    const enabled = state.mods.filter((m) => m.enabled).length;
+    const enabled = state.mods.filter((m) => m.enabled && !isSpecialNonDeployableMod(m)).length;
     $("badge-mods").textContent = `${enabled}/${total}`;
 
     // Hero Overview 3 Cards
@@ -1060,11 +1211,13 @@
       if (!query) return true;
       const npcNames = (mod.npc_items || []).map((n) => [n.display_name, n.name, n.title, n.subtitle].filter(Boolean).join(" "));
       const extraSubtypeLabels = getModExtraSubtypeMetas(mod).map((m) => m.label);
+      const specialMeta = getSpecialNonDeployableMeta(mod);
       const haystack = [
         mod.name,
         mod.summary,
         mod.author,
         getModCategoryMeta(mod).label,
+        specialMeta ? `辅助工具 ${specialMeta.statusLabel} ${specialMeta.label}` : "",
         ...extraSubtypeLabels,
         modAffectsSave(mod) ? "影响存档 配表修改" : "",
         ...npcNames,
@@ -1087,6 +1240,8 @@
 
     container.innerHTML = filtered
       .map((mod) => {
+        const specialMeta = getSpecialNonDeployableMeta(mod);
+        const isNonDeployable = Boolean(specialMeta);
         const subtypeBadgesHtml = renderModSubtypeAndSaveBadgesHtml(mod);
         const summaryLine = formatCleanModSummary(mod);
         const realIssues = getModRealIssues(mod);
@@ -1113,6 +1268,16 @@
           )
           .join("");
 
+        const manualFolderBtnHtml = isNonDeployable && mod.source_path
+          ? `<button type="button" class="pill-btn mod-companion-btn"
+               data-mod-id="${escapeHtml(mod.id)}"
+               data-act-kind="open_folder"
+               data-act-target="${escapeHtml(mod.source_path)}"
+               data-act-url="">
+               <span>打开目录</span>
+             </button>`
+          : "";
+
         const cfgBtnHtml = hasCfg
           ? `<button type="button" class="pill-btn mod-open-cfg-btn" data-mod-id="${escapeHtml(mod.id)}">
                <span>⚙ 参数配置</span>
@@ -1135,18 +1300,26 @@
           ? `<span class="badge badge-neutral">本地导入</span>`
           : "";
 
-        const dirtyBadgeHtml = mod.dirty
+        const dirtyBadgeHtml = !isNonDeployable && mod.dirty
           ? `<span class="badge badge-amber">待同步</span>`
           : "";
 
+        const leftControlHtml = isNonDeployable
+          ? renderManualSlotHtml(specialMeta)
+          : `<label class="switch switch-lg mod-switch-wrap" title="${mod.enabled ? "停用此模组" : "启用此模组"}">
+               <input type="checkbox" class="mod-toggle-input" data-mod-id="${escapeHtml(mod.id)}" ${mod.enabled ? "checked" : ""} />
+               <span class="switch-slider"></span>
+             </label>`;
+
+        const cardStateCls = isNonDeployable
+          ? `is-manual-only ${specialMeta.cardCls}`
+          : (mod.enabled ? "is-enabled" : "is-disabled");
+
         return `
-          <article class="mod-card ${mod.enabled ? "is-enabled" : "is-disabled"} ${isSelected ? "is-selected" : ""} ${isHighlighted ? "mod-highlight" : ""}"
+          <article class="mod-card ${cardStateCls} ${isSelected ? "is-selected" : ""} ${isHighlighted ? "mod-highlight" : ""}"
             data-mod-id="${escapeHtml(mod.id)}">
             <div class="mod-card-left">
-              <label class="switch switch-lg mod-switch-wrap" title="${mod.enabled ? "停用此模组" : "启用此模组"}">
-                <input type="checkbox" class="mod-toggle-input" data-mod-id="${escapeHtml(mod.id)}" ${mod.enabled ? "checked" : ""} />
-                <span class="switch-slider"></span>
-              </label>
+              ${leftControlHtml}
 
               <div class="mod-cover-box">
                 ${renderModCoverHtml(mod, 30)}
@@ -1167,6 +1340,7 @@
               ${issuePillHtml}
               ${overlapPillHtml}
               ${companionBtnsHtml}
+              ${manualFolderBtnHtml}
               ${cfgBtnHtml}
               <button type="button" class="mod-chevron-btn mod-open-drawer-btn" data-mod-id="${escapeHtml(mod.id)}" aria-label="打开详情检视器">
                 <svg viewBox="0 0 18 18" width="18" height="18" fill="none" aria-hidden="true">
@@ -1282,16 +1456,22 @@
     const mod = findModByKey(state.drawerModId);
     if (!mod) return;
 
+    const specialMeta = getSpecialNonDeployableMeta(mod);
+    const isNonDeployable = Boolean(specialMeta);
     const subtypeBadgesHtml = renderModSubtypeAndSaveBadgesHtml(mod);
     const hasCfg = Array.isArray(mod.cfg_files) && mod.cfg_files.length > 0;
     const hasNpcs = isUgcMod(mod) || (Array.isArray(mod.npc_items) && mod.npc_items.length > 0);
     const npcCount = Array.isArray(mod.npc_items) ? mod.npc_items.length : 0;
 
+    const statusBadgeHtml = isNonDeployable
+      ? `<span class="badge ${specialMeta.key === "melonloader_mod" ? "badge-rose" : "badge-neutral"}">${escapeHtml(specialMeta.statusLabel)}</span>`
+      : `<span class="badge ${mod.enabled ? "badge-emerald" : "badge-neutral"}">${mod.enabled ? "已启用" : "已停用"}</span>`;
+
     $("drawer-cover-box").innerHTML = renderModCoverHtml(mod, 30);
     $("drawer-title").textContent = mod.name || mod.id;
     $("drawer-badges-row").innerHTML = `
       ${subtypeBadgesHtml}
-      <span class="badge ${mod.enabled ? "badge-emerald" : "badge-neutral"}">${mod.enabled ? "已启用" : "已停用"}</span>
+      ${statusBadgeHtml}
       ${mod.size_bytes > 0 ? `<span class="badge badge-neutral">${formatBytes(mod.size_bytes)}</span>` : ""}
     `;
 
@@ -1302,7 +1482,7 @@
     const hasFolderAct = safeActions.some((a) => a.kind === "open_folder");
     if (!hasFolderAct && mod.source_path) {
       actionBtns.push(`
-        <button type="button" class="btn btn-sm btn-secondary drawer-tool-btn"
+        <button type="button" class="btn btn-sm ${isNonDeployable ? "btn-primary-soft" : "btn-secondary"} drawer-tool-btn"
           data-tool-action="open_folder" data-mod-id="${escapeHtml(mod.id)}" data-target="${escapeHtml(mod.source_path)}">
           打开目录
         </button>
@@ -1453,6 +1633,8 @@
   async function renderDrawerOverviewTab(mod) {
     const panel = $("dpanel-overview");
     const cleanSummary = formatCleanModSummary(mod);
+    const rawSummary = String(mod.summary || "").trim();
+    const specialMeta = getSpecialNonDeployableMeta(mod);
     const contracts = (mod.contracts || []).join(", ") || "无";
     const ports = (mod.ports || []).join(", ") || "无";
     const hotkeys = (mod.hotkeys || []).join(", ") || "无";
@@ -1460,7 +1642,42 @@
     const affectsSave = modAffectsSave(mod);
     const nativeModId = String(mod.native_mod_id || "").trim();
 
+    let guidanceHtml = "";
+    if (specialMeta) {
+      const guidanceBody = rawSummary || specialMeta.defaultSummary;
+      const pwdHint = specialMeta.key === "manual_archive" ? extractArchivePasswordHint(guidanceBody) : "";
+      const showExtraNote = Boolean(
+        specialMeta.extraNote &&
+        !guidanceBody.includes("切勿") &&
+        !guidanceBody.includes("请勿混装")
+      );
+      guidanceHtml = `
+        <div class="drawer-guidance-card guidance-${specialMeta.guidanceTone}">
+          <div class="drawer-guidance-title">${escapeHtml(specialMeta.guidanceTitle)}</div>
+          <p class="drawer-guidance-text">${escapeHtml(guidanceBody)}</p>
+          ${showExtraNote ? `<p class="drawer-guidance-note">${escapeHtml(specialMeta.extraNote)}</p>` : ""}
+          <div class="drawer-guidance-actions">
+            ${
+              mod.source_path
+                ? `<button type="button" class="btn btn-sm btn-primary-soft" data-overview-open-folder="${escapeHtml(mod.source_path)}" data-mod-id="${escapeHtml(mod.id)}">
+                     打开模组目录
+                   </button>`
+                : ""
+            }
+            ${
+              pwdHint
+                ? `<button type="button" class="btn btn-sm btn-secondary" data-copy-archive-pwd="${escapeHtml(pwdHint)}">
+                     复制密码 (${escapeHtml(pwdHint)})
+                   </button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    }
+
     panel.innerHTML = `
+      ${guidanceHtml}
       ${
         affectsSave
           ? `<div class="inline-alert inline-alert-warning" style="margin-bottom:14px;">
@@ -1468,10 +1685,18 @@
              </div>`
           : ""
       }
-      <div class="drawer-summary-box">
-        <div>${escapeHtml(cleanSummary)}</div>
-        ${mod.author ? `<div style="margin-top:6px;font-size:13.5px;color:var(--text-muted);">作者：${escapeHtml(mod.author)}</div>` : ""}
-      </div>
+      ${
+        specialMeta
+          ? (mod.author
+              ? `<div class="drawer-summary-box">
+                   <div style="font-size:14px;color:var(--text-secondary);">作者：${escapeHtml(mod.author)}${mod.size_bytes > 0 ? ` · 体积 ${formatBytes(mod.size_bytes)}` : ""}</div>
+                 </div>`
+              : "")
+          : `<div class="drawer-summary-box">
+               <div>${escapeHtml(cleanSummary)}</div>
+               ${mod.author ? `<div style="margin-top:6px;font-size:13.5px;color:var(--text-muted);">作者：${escapeHtml(mod.author)}</div>` : ""}
+             </div>`
+      }
 
       <div class="readme-card" data-readme-box>
         <div class="readme-header">
@@ -1487,6 +1712,14 @@
             <span class="tech-kv-label">内部类型</span>
             <code class="tech-kv-val">${escapeHtml(mod.mod_type || "unknown")}</code>
           </div>
+          ${
+            specialMeta
+              ? `<div class="tech-kv-row">
+                   <span class="tech-kv-label">自动部署</span>
+                   <span class="tech-kv-val">不支持（${escapeHtml(specialMeta.statusLabel)}）</span>
+                 </div>`
+              : ""
+          }
           ${
             subtypes.length
               ? `<div class="tech-kv-row">
@@ -2205,8 +2438,26 @@
     if (categoryLabel === "角色外观") {
       return { label: "角色外观", badgeCls: "badge-teal", emblemKind: "ugc" };
     }
-    if (categoryLabel === "辅助工具") {
-      return { label: "辅助工具", badgeCls: "badge-neutral", emblemKind: "tool" };
+    if (categoryLabel === "过场影像") {
+      return { label: "过场影像", badgeCls: "badge-violet", emblemKind: "video" };
+    }
+    if (categoryLabel === "配表修改") {
+      return { label: "配表修改", badgeCls: "badge-amber", emblemKind: "table" };
+    }
+    if (categoryLabel === "资源替换") {
+      return { label: "资源替换", badgeCls: "badge-sky", emblemKind: "ugc" };
+    }
+    if (categoryLabel === "MelonLoader 专属") {
+      return { label: "MelonLoader 专属", badgeCls: "badge-rose", emblemKind: "melon" };
+    }
+    if (categoryLabel === "需手动解压") {
+      return { label: "需手动解压", badgeCls: "badge-amber", emblemKind: "archive" };
+    }
+    if (categoryLabel === "素材资源包") {
+      return { label: "素材资源包", badgeCls: "badge-sky", emblemKind: "media" };
+    }
+    if (categoryLabel === "外部工具" || categoryLabel === "辅助工具") {
+      return { label: categoryLabel, badgeCls: "badge-neutral", emblemKind: "tool" };
     }
     return { label: "功能扩展", badgeCls: "badge-indigo", emblemKind: "code" };
   }
@@ -2246,10 +2497,14 @@
       : null;
 
     if (localMod) {
+      const specialMeta = getSpecialNonDeployableMeta(localMod);
       return {
         installed: true,
         modId: localMod.id,
         enabled: Boolean(localMod.enabled),
+        nonDeployable: Boolean(specialMeta),
+        specialLabel: specialMeta ? specialMeta.label : "",
+        specialBadgeCls: specialMeta ? specialMeta.badgeCls : "badge-neutral",
         hasUpdate: Boolean(item.has_remote_update),
         localMod,
       };
@@ -2259,6 +2514,9 @@
         installed: true,
         modId: String(item.local_mod_id),
         enabled: Boolean(item.local_enabled),
+        nonDeployable: false,
+        specialLabel: "",
+        specialBadgeCls: "badge-neutral",
         hasUpdate: Boolean(item.has_remote_update),
         localMod: null,
       };
@@ -2267,6 +2525,9 @@
       installed: false,
       modId: "",
       enabled: false,
+      nonDeployable: false,
+      specialLabel: "",
+      specialBadgeCls: "badge-neutral",
       hasUpdate: false,
       localMod: null,
     };
@@ -2440,7 +2701,12 @@
         const subsLabel = Number(item.subscriptions || 0) > 0 ? `订阅 ${formatCompactCount(item.subscriptions)}` : "";
 
         let actionHtml = "";
-        if (match.installed) {
+        if (match.installed && match.nonDeployable) {
+          actionHtml = `
+            <span class="badge badge-emerald">已订阅</span>
+            <span class="badge ${match.specialBadgeCls}">${escapeHtml(match.specialLabel)}</span>
+          `;
+        } else if (match.installed) {
           actionHtml = `
             <span class="badge badge-emerald">已订阅</span>
             ${match.hasUpdate ? `<span class="badge badge-amber">有更新</span>` : ""}
@@ -2579,7 +2845,17 @@
     `;
 
     // Action buttons
-    if (match.installed) {
+    if (match.installed && match.nonDeployable) {
+      $("ws-drawer-actions").innerHTML = `
+        <span class="badge ${match.specialBadgeCls}" style="margin-right:4px;">${escapeHtml(match.specialLabel)}</span>
+        <button type="button" class="btn btn-sm btn-primary-soft" data-ws-jump-local="${escapeHtml(match.modId)}">
+          查看使用指引
+        </button>
+        <button type="button" class="btn btn-sm btn-secondary" data-ws-subscribe-url="${escapeHtml(steamUrl)}">
+          Steam 工坊页
+        </button>
+      `;
+    } else if (match.installed) {
       $("ws-drawer-actions").innerHTML = `
         <label class="ws-installed-toggle" style="margin-right:6px;">
           <span class="switch">
@@ -4819,6 +5095,20 @@
     });
 
     $("dpanel-overview").addEventListener("click", (e) => {
+      const openDirBtn = e.target.closest("[data-overview-open-folder]");
+      if (openDirBtn) {
+        handleOpenToolAction({
+          action: "open_folder",
+          modId: openDirBtn.dataset.modId || "",
+          target: openDirBtn.dataset.overviewOpenFolder,
+        });
+        return;
+      }
+      const copyPwdBtn = e.target.closest("[data-copy-archive-pwd]");
+      if (copyPwdBtn) {
+        copyText(copyPwdBtn.dataset.copyArchivePwd, "解压密码");
+        return;
+      }
       const copyBtn = e.target.closest("[data-copy-path]");
       if (copyBtn) {
         copyText(copyBtn.dataset.copyPath, "源目录路径");

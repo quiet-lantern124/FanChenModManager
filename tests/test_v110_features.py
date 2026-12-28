@@ -1146,32 +1146,33 @@ Console.WriteLine("CS_LOCAL_MODS_AUTO_EXTRACT_ALL_OK");
     def test_09_v110_workshop_bbcode_no_inline_code_and_version_changenote(self) -> None:
         root_self = PROJECT_ROOT / "fanchen_manager_self.json"
         self.assertTrue(root_self.is_file(), "Root fanchen_manager_self.json missing")
-        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.3.0")
+        self.assertEqual(json.loads(root_self.read_text(encoding="utf-8"))["version"], "1.4.0")
 
         ws_self = WORKSHOP_CONTENT_DIR / "fanchen_manager_self.json"
         self.assertTrue(ws_self.is_file())
-        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.3.0")
+        self.assertEqual(json.loads(ws_self.read_text(encoding="utf-8"))["version"], "1.4.0")
 
         self.assertTrue(FULL_RELEASE_ZIP.is_file(), f"Missing {FULL_RELEASE_ZIP}")
         self.assertTrue(PLUGIN_ONLY_ZIP.is_file(), f"Missing {PLUGIN_ONLY_ZIP}")
         with zipfile.ZipFile(FULL_RELEASE_ZIP, "r") as zf:
             self_bytes = zf.read("FanChenModManager/fanchen_manager_self.json")
-            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.3.0")
+            self.assertEqual(json.loads(self_bytes.decode("utf-8"))["version"], "1.4.0")
 
         bbcode = WORKSHOP_BBCODE_FILE.read_text(encoding="utf-8")
         self.assertNotIn("[code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain inline [code] tags")
         self.assertNotIn("[/code]", bbcode.lower(), "Steam Workshop BBCode must NOT contain [/code] tags")
         self.assertNotIn('"', bbcode)
-        self.assertIn("v1.3.0", bbcode)
+        self.assertIn("v1.4.0", bbcode)
 
         changenote = DIST_DIR / "workshop_changenote.txt"
         self.assertTrue(changenote.is_file(), "Missing dist/workshop_changenote.txt")
         cn_txt = changenote.read_text(encoding="utf-8")
-        self.assertIn("v1.3.0", cn_txt)
+        self.assertIn("v1.4.0", cn_txt)
         self.assertNotIn('"', cn_txt)
         self.assertNotIn("[code]", cn_txt.lower())
 
         changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [1.4.0]", changelog)
         self.assertIn("## [1.3.0]", changelog)
         self.assertIn("## [1.2.1]", changelog)
         self.assertIn("## [1.2.0]", changelog)

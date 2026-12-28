@@ -1214,6 +1214,57 @@ code {
   opacity: 0.72;
 }
 
+.mod-card.is-manual-only {
+  background: var(--bg-surface);
+}
+
+.mod-card.is-manual-only.is-melonloader {
+  border-color: var(--rose-border);
+  background: linear-gradient(90deg, #FFF8F9 0%, #FFFFFF 18%);
+}
+
+.mod-card.is-manual-only.is-manual-archive {
+  border-color: var(--amber-border);
+  background: linear-gradient(90deg, #FFFDF5 0%, #FFFFFF 18%);
+}
+
+.mod-manual-slot {
+  width: 48px;
+  height: 30px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-card);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mod-manual-slot.slot-melon {
+  background: var(--rose-soft);
+  border-color: var(--rose-border);
+  color: var(--rose-text);
+}
+
+.mod-manual-slot.slot-archive {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber-text);
+}
+
+.mod-manual-slot.slot-media {
+  background: var(--sky-soft);
+  border-color: var(--sky-border);
+  color: var(--sky-text);
+}
+
+.mod-manual-slot.slot-tool {
+  background: var(--slate-soft);
+  border-color: var(--slate-border);
+  color: var(--slate-text);
+}
+
 .mod-card.mod-highlight {
   border-color: var(--accent);
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.18);
@@ -1281,6 +1332,21 @@ code {
 .emblem-table {
   background: linear-gradient(135deg, #FEF3C7 0%, #FDE68A 55%, #FCD34D 100%);
   color: #92400E;
+}
+
+.emblem-melon {
+  background: linear-gradient(135deg, #FFE4E6 0%, #FECDD3 55%, #FDA4AF 100%);
+  color: #9F1239;
+}
+
+.emblem-archive {
+  background: linear-gradient(135deg, #FEF3C7 0%, #FDE68A 55%, #FBBF24 100%);
+  color: #92400E;
+}
+
+.emblem-media {
+  background: linear-gradient(135deg, #E0F2FE 0%, #BAE6FD 55%, #7DD3FC 100%);
+  color: #0369A1;
 }
 
 .mod-info-col {
@@ -2918,6 +2984,65 @@ code {
   background: var(--amber-soft);
   border: 1px solid var(--amber-border);
   color: var(--amber-text);
+}
+
+/* v1.4.0 Non-Deployable Mod Guidance Callout inside Inspector Drawer */
+.drawer-guidance-card {
+  padding: 15px 16px;
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drawer-guidance-card.guidance-danger {
+  background: var(--rose-soft);
+  border-color: var(--rose-border);
+  color: var(--rose-text);
+}
+
+.drawer-guidance-card.guidance-warning {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber-text);
+}
+
+.drawer-guidance-card.guidance-info {
+  background: var(--sky-soft);
+  border-color: var(--sky-border);
+  color: var(--sky-text);
+}
+
+.drawer-guidance-title {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.drawer-guidance-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.drawer-guidance-note {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  opacity: 0.92;
+}
+
+.drawer-guidance-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
 }
 
 /* v1.3.0 Native ModRegistry Note & AI Disable-Thinking Toggle */

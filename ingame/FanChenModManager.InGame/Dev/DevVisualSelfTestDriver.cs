@@ -86,6 +86,8 @@ internal sealed class DevVisualSelfTestDriver
     private int _activeNativeAvatarCount;
     private int _overlapCharacterCount;
     private int _actionableConflictCount;
+    private int _harmonyPatchedMethods;
+    private int _harmonyCollisionCount;
     private bool _shareCodePrefixValid;
     private int _shareCodeLength;
 
@@ -354,6 +356,9 @@ internal sealed class DevVisualSelfTestDriver
                 {
                     if ((Time.unscaledTime - _stepEnterTime) < 0.25f) return;
                     _actionableConflictCount = InGameStateStore.Instance.GetActionableConflicts().Count;
+                    HarmonyRuntimeAuditSummary hAudit = NativeGameBridgeService.ScanRuntimeHarmonyCollisions();
+                    _harmonyPatchedMethods = hAudit.TotalPatchedMethods;
+                    _harmonyCollisionCount = hAudit.Collisions.Count;
                     AuditVisibleTmpTexts(host, "07_tab_diagnostics");
                     CapturePng("07_tab_diagnostics.png");
                     Advance(Step.OpenTab5AiChat, waitFrames: 12);
@@ -675,6 +680,8 @@ internal sealed class DevVisualSelfTestDriver
                 ["active_native_avatar_count"] = _activeNativeAvatarCount,
                 ["overlap_character_count"] = _overlapCharacterCount,
                 ["actionable_conflict_count"] = _actionableConflictCount,
+                ["harmony_patched_methods"] = _harmonyPatchedMethods,
+                ["harmony_collision_count"] = _harmonyCollisionCount,
                 ["share_code_prefix_valid"] = _shareCodePrefixValid,
                 ["share_code_length"] = _shareCodeLength,
                 ["total_missing_fonts"] = totalMissingFonts,
