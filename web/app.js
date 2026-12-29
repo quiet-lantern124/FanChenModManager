@@ -1,5 +1,5 @@
 /* ==========================================================================
-   凡尘模组盒子 (FanChenModManager) v1.4.1 — Desktop Frontend Application
+   凡尘模组盒子 (FanChenModManager) v1.4.2 — Desktop Frontend Application
    100% Offline Vanilla ES6, Zero External Dependencies
    ========================================================================== */
 
@@ -956,7 +956,7 @@
     const game = st.game || {};
     const gw = st.gateway || {};
 
-    const ver = st.version || "1.4.1";
+    const ver = st.version || "1.4.2";
     $("app-version").textContent = String(ver).startsWith("v") ? String(ver) : `v${ver}`;
 
     // v1.2.0 Non-Blocking Interop Cache Rebuild Reassurance Banner
@@ -3703,6 +3703,58 @@
     }
   }
 
+  async function handleUninstallIngameUi() {
+    const ok = await confirmAction({
+      title: "彻底卸载游戏内盒子",
+      message: "将关闭游戏内面板并立即彻底清理游戏目录中的盒子插件、热更器、缓存与配置文件。",
+      details: [
+        "100% 保留玩家游戏存档、BepInEx 底座与其他已安装模组",
+        "请确保游戏主程序 WorldApart.exe 已关闭，以免文件被占用导致残留",
+        "如您在 Steam 创意工坊订阅了本盒子，卸载后建议顺手在工坊页面取消订阅",
+      ],
+      confirmText: "彻底卸载",
+      danger: true,
+    });
+    if (!ok) return;
+
+    const btn = $("btn-uninstall-ingame-ui");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/ingame/uninstall", {
+        method: "POST",
+        body: {},
+      });
+      state.ingameBridge = {
+        ...(state.ingameBridge || {}),
+        enabled: res.enabled !== undefined ? Boolean(res.enabled) : false,
+        installed: res.installed !== undefined ? Boolean(res.installed) : false,
+      };
+      syncDirtyAndProfileFromPayload(res);
+      await Promise.all([
+        loadStatus().catch(() => {}),
+        loadIngameStatus().catch(() => {}),
+        loadMods().catch(() => {}),
+        loadAllConfigs().catch(() => {}),
+      ]);
+      renderHeaderStatus();
+      renderIngameBridge();
+
+      const failedList = Array.isArray(res.remaining_files)
+        ? res.remaining_files
+        : (Array.isArray(res.failed_paths) ? res.failed_paths : []);
+      if (res.ok === false || res.success === false || failedList.length > 0) {
+        const suffix = failedList.length > 0 ? `（残留 ${failedList.length} 项，请关闭游戏后重试）` : "";
+        showToast((res.message || "游戏内盒子卸载未完全完成") + suffix, "warning", 5200);
+      } else {
+        showToast(res.message || "已彻底卸载游戏内盒子（保留存档与其他模组）", "success", 4200);
+      }
+    } catch (err) {
+      showToast(`彻底卸载游戏内盒子失败：${err.message}`, "error", 4800);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function handleLaunchGame(mode = "steam") {
     $("launch-dropdown").classList.add("hidden");
     $("btn-launch-menu").setAttribute("aria-expanded", "false");
@@ -5416,6 +5468,7 @@
       const ig = resolveIngameBridgeInfo();
       openStandaloneCfgDrawer(ig.cfgFile || "com.fanchen.modmanager.ingame.cfg", "游戏内面板");
     });
+    $("btn-uninstall-ingame-ui").addEventListener("click", handleUninstallIngameUi);
     $("btn-clean-interop").addEventListener("click", handleCleanInterop);
     $("btn-rescue-vanilla").addEventListener("click", handleRescueVanilla);
     $("btn-env-rescan").addEventListener("click", () => refreshAll(true));

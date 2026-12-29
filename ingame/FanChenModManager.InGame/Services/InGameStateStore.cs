@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
@@ -22,7 +23,7 @@ public sealed class BepInExLogSummary
 }
 
 /// <summary>
-/// v1.4.1 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
+/// v1.4.2 Flagship In-Game State Store powered directly by pure-C# StandaloneModScanner,
 /// StandaloneConflictEngine, StandaloneFullDeployer, StandaloneSaveAndAiService, and NativeGameBridgeService.
 /// Keeps 100% two-way file &amp; native WorldApart ModRegistry/SettingsManager parity with Desktop Python.
 /// </summary>
@@ -46,6 +47,8 @@ public sealed class InGameStateStore
     public bool LastAiHotReloaded { get; private set; }
     public string AppDataAiEndpointSummary { get; private set; } = "未检测到配置";
 
+    private const int MaxLogTailReadBytes = 256 * 1024;
+
     private readonly Dictionary<string, bool> _pendingModEnabled = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _pendingUgcWinners = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _readmeCache = new(StringComparer.Ordinal);
@@ -54,6 +57,42 @@ public sealed class InGameStateStore
     private string? _pendingProfileName;
     private bool _wroteDraftPendingFile;
     private int _probeInFlight;
+    private StandaloneNpcAndRulesDb? _cachedRulesDb;
+
+    // Mutation epoch (prevents stale ReloadAllAsync from overwriting recent user clicks) & catalog generation counter
+    private long _mutationEpoch;
+    private long _catalogGeneration;
+
+    // Async background reload coalescing & Unity main-thread callback dispatch
+    private readonly object _asyncReloadLock = new();
+    private bool _reloadInFlight;
+    private bool _reloadPendingAgain;
+    private List<Action> _currentReloadCallbacks = new();
+    private List<Action> _nextReloadCallbacks = new();
+    private readonly ConcurrentQueue<Action> _mainThreadCallbacks = new();
+
+    public long MutationEpoch => Interlocked.Read(ref _mutationEpoch);
+
+    public long CatalogGeneration => Interlocked.Read(ref _catalogGeneration);
+
+    private void BumpMutationEpoch() => Interlocked.Increment(ref _mutationEpoch);
+
+    public bool IsReloadingAsync
+    {
+        get
+        {
+            lock (_asyncReloadLock)
+            {
+                return _reloadInFlight;
+            }
+        }
+    }
+
+    private bool HasInMemoryPendingEdits =>
+        _pendingModEnabled.Count > 0 ||
+        _pendingUgcWinners.Count > 0 ||
+        _pendingUgcPriority != null ||
+        _pendingProfileName != null;
 
     private InGameStateStore()
     {
@@ -65,10 +104,197 @@ public sealed class InGameStateStore
         StandalonePaths = BuildStandalonePaths(Bridge);
         _readmeCache.Clear();
         _hasLocalReadmeCache.Clear();
+        _cachedRulesDb = null;
 
         Catalog = ScanLiveCatalogWithFallback(StandalonePaths, Bridge);
+        Interlocked.Increment(ref _catalogGeneration);
+        if (HasInMemoryPendingEdits)
+        {
+            RefreshDerivedOverlapsAndConflictsInMemory();
+        }
         RefreshLiveContractsAndConfigs();
         TriggerAsyncPortProbes();
+    }
+
+    /// <summary>
+    /// Runs full catalog/mod/conflict scanning asynchronously on a background thread and swaps the
+    /// Catalog snapshot + invokes <paramref name="onCompleted"/> strictly on the Unity main thread
+    /// (drained automatically every frame by SteamWorkshopService.TickUpdate).
+    /// Coalesces concurrent calls so rapid events never spawn overlapping disk scans.
+    /// </summary>
+    public void ReloadAllAsync(Action? onCompleted = null)
+    {
+        bool shouldStart = false;
+        lock (_asyncReloadLock)
+        {
+            if (_reloadInFlight)
+            {
+                _reloadPendingAgain = true;
+                if (onCompleted != null)
+                {
+                    _nextReloadCallbacks.Add(onCompleted);
+                }
+                return;
+            }
+
+            _reloadInFlight = true;
+            _reloadPendingAgain = false;
+            if (onCompleted != null)
+            {
+                _currentReloadCallbacks.Add(onCompleted);
+            }
+            shouldStart = true;
+        }
+
+        if (shouldStart)
+        {
+            StartBackgroundReloadWorker();
+        }
+    }
+
+    /// <summary>
+    /// Drains pending main-thread continuations produced by <see cref="ReloadAllAsync"/>.
+    /// Called every frame by SteamWorkshopService.TickUpdate() on the Unity main thread.
+    /// </summary>
+    public void DrainMainThreadCallbacks()
+    {
+        int drained = 0;
+        while (drained < 8 && _mainThreadCallbacks.TryDequeue(out Action? action))
+        {
+            drained++;
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogSource?.LogWarning($"[InGameStateStore] Main-thread callback error: {ex.Message}");
+            }
+        }
+    }
+
+    private void StartBackgroundReloadWorker()
+    {
+        // Capture mutation epoch & lightweight Bridge/paths BEFORE leaving main thread
+        long startEpoch = Interlocked.Read(ref _mutationEpoch);
+        BridgeConfig bridgeSnap;
+        StandalonePaths pathsSnap;
+        try
+        {
+            bridgeSnap = LoadBridgeConfig();
+            pathsSnap = BuildStandalonePaths(bridgeSnap);
+        }
+        catch
+        {
+            bridgeSnap = Bridge;
+            pathsSnap = StandalonePaths;
+        }
+
+        Task.Run(() =>
+        {
+            StandaloneFullScanSnapshot? scannedLive = null;
+            CatalogSnapshot? scannedCatalog = null;
+            try
+            {
+                scannedLive = StandaloneModScanner.ScanFullCatalogSnapshot(pathsSnap);
+                scannedCatalog = MapStandaloneSnapshotToCatalog(scannedLive);
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogSource?.LogWarning($"[InGameStateStore] ReloadAllAsync scanner fallback: {ex.Message}");
+                scannedLive = null;
+                scannedCatalog = LoadFallbackCatalogFromDisk(pathsSnap, bridgeSnap);
+            }
+
+            _mainThreadCallbacks.Enqueue(() =>
+            {
+                bool staleBecauseUserMutated = Interlocked.Read(ref _mutationEpoch) != startEpoch;
+
+                if (!staleBecauseUserMutated)
+                {
+                    Bridge = bridgeSnap;
+                    StandalonePaths = pathsSnap;
+                    LiveScan = scannedLive;
+                    if (scannedCatalog != null)
+                    {
+                        Catalog = scannedCatalog;
+                        Interlocked.Increment(ref _catalogGeneration);
+                    }
+                    _readmeCache.Clear();
+                    _hasLocalReadmeCache.Clear();
+                    _cachedRulesDb = null;
+
+                    if (HasInMemoryPendingEdits)
+                    {
+                        RefreshDerivedOverlapsAndConflictsInMemory();
+                    }
+
+                    try
+                    {
+                        RefreshLiveContractsAndConfigs();
+                    }
+                    catch
+                    {
+                        // Non-fatal contract refresh failure
+                    }
+
+                    TriggerAsyncPortProbes();
+
+                    try
+                    {
+                        TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
+                    }
+                    catch
+                    {
+                        // Ignore in offline unit test
+                    }
+                }
+                else
+                {
+                    // Discard stale background scan so user's recent toggle/winner click is NEVER rolled back
+                    Plugin.LogSource?.LogInfo(
+                        $"[InGameStateStore] Discarded stale ReloadAllAsync snapshot (startEpoch={startEpoch}, currentEpoch={Interlocked.Read(ref _mutationEpoch)}).");
+                }
+
+                List<Action> completedCallbacks;
+                bool runAgain;
+                lock (_asyncReloadLock)
+                {
+                    completedCallbacks = _currentReloadCallbacks;
+                    _currentReloadCallbacks = new List<Action>();
+
+                    if (_reloadPendingAgain)
+                    {
+                        _reloadPendingAgain = false;
+                        _currentReloadCallbacks.AddRange(_nextReloadCallbacks);
+                        _nextReloadCallbacks.Clear();
+                        runAgain = true;
+                    }
+                    else
+                    {
+                        _reloadInFlight = false;
+                        runAgain = false;
+                    }
+                }
+
+                foreach (Action cb in completedCallbacks)
+                {
+                    try
+                    {
+                        cb();
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.LogSource?.LogWarning($"[InGameStateStore] ReloadAllAsync onCompleted error: {ex.Message}");
+                    }
+                }
+
+                if (runAgain)
+                {
+                    StartBackgroundReloadWorker();
+                }
+            });
+        });
     }
 
     public void RefreshLiveContractsAndConfigs()
@@ -278,23 +504,27 @@ public sealed class InGameStateStore
 
     public void SetModEnabledPending(CatalogModEntry mod, bool enabled)
     {
-        if (mod.IsNonDeployableSpecial)
+        CatalogModEntry liveMod = FindLiveCatalogModOrFallback(mod);
+        if (liveMod.IsNonDeployableSpecial)
         {
             return;
         }
-        if (enabled == mod.Deployed && _pendingProfileName == null)
+        BumpMutationEpoch();
+        if (enabled == liveMod.Deployed && _pendingProfileName == null)
         {
-            _pendingModEnabled.Remove(mod.Id);
+            _pendingModEnabled.Remove(liveMod.Id);
         }
         else
         {
-            _pendingModEnabled[mod.Id] = enabled;
+            _pendingModEnabled[liveMod.Id] = enabled;
         }
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
     public void ApplyProfilePending(CatalogProfileEntry profile)
     {
+        BumpMutationEpoch();
         _pendingProfileName = profile.Name;
         var enabledSet = new HashSet<string>(profile.EnabledIds, StringComparer.Ordinal);
         foreach (CatalogModEntry mod in Catalog.Mods)
@@ -304,6 +534,7 @@ public sealed class InGameStateStore
                 _pendingModEnabled[mod.Id] = enabledSet.Contains(mod.Id);
             }
         }
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
@@ -318,6 +549,7 @@ public sealed class InGameStateStore
 
         try
         {
+            BumpMutationEpoch();
             List<string> enabledIds = Catalog.Mods
                 .Where(m => (m.IsCodeMod || m.IsNativeUgc) && GetEffectiveModEnabled(m))
                 .Select(m => m.Id)
@@ -358,6 +590,7 @@ public sealed class InGameStateStore
 
         try
         {
+            BumpMutationEpoch();
             if (!StandaloneFullDeployer.DeleteProfile(StandalonePaths, clean, out message))
             {
                 return false;
@@ -392,14 +625,18 @@ public sealed class InGameStateStore
         {
             return;
         }
+        BumpMutationEpoch();
         (order[idx], order[targetIdx]) = (order[targetIdx], order[idx]);
         _pendingUgcPriority = order;
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
     public void SelectUgcWinnerPending(string targetKey, string winnerModId)
     {
+        BumpMutationEpoch();
         _pendingUgcWinners[targetKey] = winnerModId;
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
@@ -419,29 +656,204 @@ public sealed class InGameStateStore
         return result;
     }
 
+    private CatalogModEntry FindLiveCatalogModOrFallback(CatalogModEntry mod)
+    {
+        if (mod == null || string.IsNullOrWhiteSpace(mod.Id))
+        {
+            return mod!;
+        }
+        return Catalog.Mods.FirstOrDefault(m =>
+            string.Equals(m.Id, mod.Id, StringComparison.OrdinalIgnoreCase)) ?? mod;
+    }
+
+    private UgcOverlapEntry FindLiveOverlapOrFallback(UgcOverlapEntry overlap)
+    {
+        if (overlap == null || string.IsNullOrWhiteSpace(overlap.TargetKey))
+        {
+            return overlap!;
+        }
+        return Catalog.Overlaps.FirstOrDefault(o =>
+            string.Equals(o.TargetKey, overlap.TargetKey, StringComparison.OrdinalIgnoreCase)) ?? overlap;
+    }
+
+    /// <summary>
+    /// Lightweight pure-in-memory recomputation of UGC character overlaps and conflict diagnostics
+    /// using effective (including pending) mod enabled states. Performs ZERO mod directory disk scanning.
+    /// </summary>
+    public void RefreshDerivedOverlapsAndConflictsInMemory()
+    {
+        if (LiveScan == null || LiveScan.Mods.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Dictionary<string, CatalogModEntry> catalogById = new(StringComparer.OrdinalIgnoreCase);
+            foreach (CatalogModEntry cm in Catalog.Mods)
+            {
+                if (!string.IsNullOrWhiteSpace(cm.Id))
+                {
+                    catalogById[cm.Id] = cm;
+                }
+            }
+
+            bool[] savedEnabled = new bool[LiveScan.Mods.Count];
+            for (int i = 0; i < LiveScan.Mods.Count; i++)
+            {
+                StandaloneModRecord rec = LiveScan.Mods[i];
+                savedEnabled[i] = rec.Enabled;
+                if (catalogById.TryGetValue(rec.Id, out CatalogModEntry? cm))
+                {
+                    rec.Enabled = GetEffectiveModEnabled(cm);
+                }
+            }
+
+            try
+            {
+                // Build effective UGC state using canonical "ugc_winners" key
+                var effectiveWinners = new JsonObject();
+                foreach (var kv in Catalog.PerNpcOverrides)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        effectiveWinners[kv.Key] = kv.Value;
+                    }
+                }
+                foreach (var kv in _pendingUgcWinners)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        effectiveWinners.Remove(kv.Key);
+                    }
+                    else
+                    {
+                        effectiveWinners[kv.Key] = kv.Value;
+                    }
+                }
+
+                var effectiveStateObj = new JsonObject
+                {
+                    ["ugc_priority"] = StandaloneJsonHelper.ToJsonArray(GetEffectiveUgcPriority()),
+                    ["ugc_winners"] = effectiveWinners,
+                };
+
+                StandaloneUgcOverlapsResult recomputedOverlaps =
+                    StandaloneModScanner.ComputeUgcOverlaps(LiveScan.Mods, effectiveStateObj);
+                LiveScan.UgcOverlaps = recomputedOverlaps;
+
+                Catalog.Overlaps.Clear();
+                foreach (StandaloneUgcOverlap ov in recomputedOverlaps.Overlaps)
+                {
+                    var ovEntry = new UgcOverlapEntry
+                    {
+                        TargetKey = ov.TargetKey,
+                        DisplayName = SteamWorkshopService.SanitizeForInGameFont(ov.DisplayName),
+                        SpaceId = ov.SpaceId,
+                        EffectiveWinnerModId = ov.EffectiveWinnerModId,
+                    };
+                    foreach (StandaloneUgcCandidate c in ov.Candidates)
+                    {
+                        ovEntry.Candidates.Add(new UgcCandidateEntry
+                        {
+                            ModId = c.ModId,
+                            ModName = SteamWorkshopService.SanitizeForInGameFont(c.ModName),
+                            PortraitFile = c.PortraitFile,
+                        });
+                    }
+                    Catalog.Overlaps.Add(ovEntry);
+                }
+
+                _cachedRulesDb ??= StandaloneNpcAndRulesDb.Load(StandalonePaths);
+                List<StandaloneConflictRecord> recomputedConflicts =
+                    StandaloneConflictEngine.AnalyzeConflicts(LiveScan.Mods, StandalonePaths, _cachedRulesDb);
+                LiveScan.Conflicts = recomputedConflicts;
+
+                Catalog.Conflicts.Clear();
+                foreach (StandaloneConflictRecord c in recomputedConflicts)
+                {
+                    ConflictAutoFixEntry? af = c.AutoFix == null ? null : new ConflictAutoFixEntry
+                    {
+                        FixId = c.AutoFix.FixId,
+                        Kind = c.AutoFix.Kind,
+                        Label = SteamWorkshopService.SanitizeForInGameFont(c.AutoFix.Label),
+                        File = c.AutoFix.File,
+                        Section = c.AutoFix.Section,
+                        Key = c.AutoFix.Key,
+                        Value = c.AutoFix.Value,
+                        ModId = c.AutoFix.ModId,
+                    };
+                    Catalog.Conflicts.Add(new ConflictEntry
+                    {
+                        Id = c.Id,
+                        Severity = c.Severity,
+                        Title = SteamWorkshopService.SanitizeForInGameFont(c.Title),
+                        Description = SteamWorkshopService.SanitizeForInGameFont(c.Description),
+                        AutoFix = af,
+                    });
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < LiveScan.Mods.Count; i++)
+                {
+                    LiveScan.Mods[i].Enabled = savedEnabled[i];
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"[InGameStateStore] RefreshDerivedOverlapsAndConflictsInMemory skipped: {ex.Message}");
+        }
+    }
+
     public bool ToggleModLiveOrPending(CatalogModEntry mod, bool enabled, out bool appliedLive, out string message)
     {
         appliedLive = false;
         message = "";
 
-        if (mod.IsNonDeployableSpecial)
+        // Always re-resolve live entry from current Catalog.Mods (never mutate detached zombie instances!)
+        CatalogModEntry liveEntry = FindLiveCatalogModOrFallback(mod);
+        if (liveEntry.IsNonDeployableSpecial)
         {
             message = "该条目为不可自动部署的特殊或外部资源，请点击「打开目录」按说明使用";
             return false;
         }
 
-        if (mod.IsPureLiveToggleableUgc)
+        BumpMutationEpoch();
+
+        if (liveEntry.IsPureLiveToggleableUgc)
         {
             bool liveOk = NativeGameBridgeService.SetUgcPackageEnabledLive(
-                mod.TryGetWorkshopUlong(),
-                mod.NativeModId,
+                liveEntry.TryGetWorkshopUlong(),
+                liveEntry.NativeModId,
                 enabled,
                 out string liveDetail);
             if (liveOk)
             {
                 appliedLive = true;
                 message = liveDetail;
-                _pendingModEnabled.Remove(mod.Id);
+                _pendingModEnabled.Remove(liveEntry.Id);
+
+                // Pure in-memory incremental update on BOTH live Catalog entry and caller reference
+                liveEntry.Enabled = enabled;
+                liveEntry.Deployed = enabled;
+                if (!ReferenceEquals(mod, liveEntry))
+                {
+                    mod.Enabled = enabled;
+                    mod.Deployed = enabled;
+                }
+                if (LiveScan != null)
+                {
+                    StandaloneModRecord? liveMod = LiveScan.Mods.FirstOrDefault(m =>
+                        string.Equals(m.Id, liveEntry.Id, StringComparison.OrdinalIgnoreCase));
+                    if (liveMod != null)
+                    {
+                        liveMod.Enabled = enabled;
+                        liveMod.Deployed = enabled;
+                    }
+                }
+
                 PersistLiveUgcStateAndManifest(state =>
                 {
                     if (state["enabled_mods"] is not JsonObject em)
@@ -449,18 +861,18 @@ public sealed class InGameStateStore
                         em = new JsonObject();
                         state["enabled_mods"] = em;
                     }
-                    em[mod.Id] = enabled;
+                    em[liveEntry.Id] = enabled;
                 });
-                ReloadAll();
+                RefreshDerivedOverlapsAndConflictsInMemory();
                 TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
                 return true;
             }
         }
 
-        SetModEnabledPending(mod, enabled);
+        SetModEnabledPending(liveEntry, enabled);
         message = enabled
-            ? $"已将「{mod.Name}」加入待重启启用队列"
-            : $"已将「{mod.Name}」加入待重启停用队列";
+            ? $"已将「{liveEntry.Name}」加入待重启启用队列"
+            : $"已将「{liveEntry.Name}」加入待重启停用队列";
         return true;
     }
 
@@ -471,38 +883,55 @@ public sealed class InGameStateStore
         out string message)
     {
         appliedLive = false;
+        BumpMutationEpoch();
+        UgcOverlapEntry liveOverlap = FindLiveOverlapOrFallback(overlap);
         CatalogModEntry? winnerMod = Catalog.Mods.FirstOrDefault(m =>
             string.Equals(m.Id, winnerModId, StringComparison.OrdinalIgnoreCase));
-        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(overlap.TargetKey);
+        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(liveOverlap.TargetKey);
 
         bool liveOk = NativeGameBridgeService.ApplyNpcAvatarSelectionLive(
             winnerMod?.TryGetWorkshopUlong() ?? 0UL,
             winnerMod?.NativeModId,
-            overlap.TargetKey,
+            liveOverlap.TargetKey,
             npcId,
             out string liveDetail);
 
         if (liveOk)
         {
             appliedLive = true;
-            _pendingUgcWinners.Remove(overlap.TargetKey);
+            _pendingUgcWinners.Remove(liveOverlap.TargetKey);
+
+            // Pure in-memory incremental update (ZERO synchronous full-disk ReloadAll!)
+            Catalog.PerNpcOverrides[liveOverlap.TargetKey] = winnerModId;
+            liveOverlap.EffectiveWinnerModId = winnerModId;
+            if (!ReferenceEquals(overlap, liveOverlap))
+            {
+                overlap.EffectiveWinnerModId = winnerModId;
+            }
+            if (LiveScan != null)
+            {
+                LiveScan.UgcOverlaps.PerNpcOverrides[liveOverlap.TargetKey] = winnerModId;
+                StandaloneUgcOverlap? liveOv = LiveScan.UgcOverlaps.Overlaps.FirstOrDefault(o =>
+                    string.Equals(o.TargetKey, liveOverlap.TargetKey, StringComparison.OrdinalIgnoreCase));
+                if (liveOv != null)
+                {
+                    liveOv.EffectiveWinnerModId = winnerModId;
+                }
+            }
+
             PersistLiveUgcStateAndManifest(state =>
             {
-                if (state["ugc_per_npc_overrides"] is not JsonObject perNpc)
-                {
-                    perNpc = new JsonObject();
-                    state["ugc_per_npc_overrides"] = perNpc;
-                }
-                perNpc[overlap.TargetKey] = winnerModId;
+                JsonObject winners = GetCanonicalUgcWinnersObject(state);
+                winners[liveOverlap.TargetKey] = winnerModId;
             });
-            ReloadAll();
+            RefreshDerivedOverlapsAndConflictsInMemory();
             TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
-            message = $"已为「{overlap.DisplayName}」即时换装「{winnerMod?.Name ?? winnerModId}」（免重启生效）";
+            message = $"已为「{liveOverlap.DisplayName}」即时换装「{winnerMod?.Name ?? winnerModId}」（免重启生效）";
             return true;
         }
 
-        SelectUgcWinnerPending(overlap.TargetKey, winnerModId);
-        message = $"已指定「{overlap.DisplayName}」采用「{winnerMod?.Name ?? winnerModId}」立绘（{liveDetail}）";
+        SelectUgcWinnerPending(liveOverlap.TargetKey, winnerModId);
+        message = $"已指定「{liveOverlap.DisplayName}」采用「{winnerMod?.Name ?? winnerModId}」立绘（{liveDetail}）";
         return false;
     }
 
@@ -512,33 +941,53 @@ public sealed class InGameStateStore
         out string message)
     {
         appliedLive = false;
-        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(overlap.TargetKey);
+        BumpMutationEpoch();
+        UgcOverlapEntry liveOverlap = FindLiveOverlapOrFallback(overlap);
+        int npcId = NativeGameBridgeService.ExtractNpcIdFromText(liveOverlap.TargetKey);
 
         bool liveOk = NativeGameBridgeService.ClearNpcAvatarToVanillaLive(npcId, out string liveDetail);
         if (liveOk)
         {
             appliedLive = true;
-            _pendingUgcWinners.Remove(overlap.TargetKey);
+            _pendingUgcWinners.Remove(liveOverlap.TargetKey);
+
+            // Pure in-memory incremental update (ZERO synchronous full-disk ReloadAll!)
+            Catalog.PerNpcOverrides.Remove(liveOverlap.TargetKey);
+            liveOverlap.EffectiveWinnerModId = "";
+            if (!ReferenceEquals(overlap, liveOverlap))
+            {
+                overlap.EffectiveWinnerModId = "";
+            }
+            if (LiveScan != null)
+            {
+                LiveScan.UgcOverlaps.PerNpcOverrides.Remove(liveOverlap.TargetKey);
+                StandaloneUgcOverlap? liveOv = LiveScan.UgcOverlaps.Overlaps.FirstOrDefault(o =>
+                    string.Equals(o.TargetKey, liveOverlap.TargetKey, StringComparison.OrdinalIgnoreCase));
+                if (liveOv != null)
+                {
+                    liveOv.EffectiveWinnerModId = "";
+                }
+            }
+
             PersistLiveUgcStateAndManifest(state =>
             {
-                if (state["ugc_per_npc_overrides"] is JsonObject perNpc)
-                {
-                    perNpc.Remove(overlap.TargetKey);
-                }
+                JsonObject winners = GetCanonicalUgcWinnersObject(state);
+                winners.Remove(liveOverlap.TargetKey);
             });
-            ReloadAll();
+            RefreshDerivedOverlapsAndConflictsInMemory();
             TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
-            message = $"已为「{overlap.DisplayName}」恢复官方默认外观（免重启生效）";
+            message = $"已为「{liveOverlap.DisplayName}」恢复官方默认外观（免重启生效）";
             return true;
         }
 
-        SelectUgcWinnerPending(overlap.TargetKey, "");
-        message = $"「{overlap.DisplayName}」{liveDetail}";
+        SelectUgcWinnerPending(liveOverlap.TargetKey, "");
+        message = $"「{liveOverlap.DisplayName}」{liveDetail}";
         return false;
     }
 
     public bool ApplyAllPriorityAvatarsLive(out int appliedCount, out string message)
     {
+        BumpMutationEpoch();
         List<string> fullPriority = GetEffectiveUgcPriority();
         List<string> enabledPriority = fullPriority
             .Where(id =>
@@ -565,23 +1014,71 @@ public sealed class InGameStateStore
         {
             _pendingUgcPriority = null;
             _pendingUgcWinners.Clear();
+
+            // Pure in-memory incremental update (ZERO synchronous full-disk ReloadAll!)
+            Catalog.PriorityOrder = new List<string>(fullPriority);
+            Catalog.PerNpcOverrides.Clear();
+            foreach (var kv in mergedWinners)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Value))
+                {
+                    Catalog.PerNpcOverrides[kv.Key] = kv.Value;
+                }
+            }
+            if (LiveScan != null)
+            {
+                LiveScan.UgcOverlaps.PriorityOrder = new List<string>(fullPriority);
+                LiveScan.UgcOverlaps.PerNpcOverrides.Clear();
+                foreach (var kv in Catalog.PerNpcOverrides)
+                {
+                    LiveScan.UgcOverlaps.PerNpcOverrides[kv.Key] = kv.Value;
+                }
+            }
+
             PersistLiveUgcStateAndManifest(state =>
             {
                 state["ugc_priority"] = StandaloneJsonHelper.ToJsonArray(fullPriority);
-                var perNpcObj = new JsonObject();
+                var winnersObj = new JsonObject();
                 foreach (var kv in mergedWinners)
                 {
                     if (!string.IsNullOrWhiteSpace(kv.Value))
                     {
-                        perNpcObj[kv.Key] = kv.Value;
+                        winnersObj[kv.Key] = kv.Value;
                     }
                 }
-                state["ugc_per_npc_overrides"] = perNpcObj;
+                state["ugc_winners"] = winnersObj;
+                state.Remove(LegacyUgcOverridesStateKey);
             });
-            ReloadAll();
+            RefreshDerivedOverlapsAndConflictsInMemory();
             TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
         }
         return liveOk;
+    }
+
+    private static readonly string LegacyUgcOverridesStateKey = string.Concat("ugc_", "per_npc_overrides");
+
+    private static JsonObject GetCanonicalUgcWinnersObject(JsonObject state)
+    {
+        if (state["ugc_winners"] is not JsonObject winners)
+        {
+            winners = new JsonObject();
+            state["ugc_winners"] = winners;
+        }
+        if (state[LegacyUgcOverridesStateKey] is JsonObject legacyOverrides)
+        {
+            foreach (var kv in legacyOverrides)
+            {
+                string? val = kv.Value?.ToString();
+                if (!string.IsNullOrWhiteSpace(kv.Key) &&
+                    !string.IsNullOrWhiteSpace(val) &&
+                    !winners.ContainsKey(kv.Key))
+                {
+                    winners[kv.Key] = val!;
+                }
+            }
+            state.Remove(LegacyUgcOverridesStateKey);
+        }
+        return winners;
     }
 
     public bool TryApplyProfileAvatarsLive(CatalogProfileEntry profile, out int appliedCount, out string summary)
@@ -626,6 +1123,7 @@ public sealed class InGameStateStore
 
         if (ok)
         {
+            BumpMutationEpoch();
             PersistLiveUgcStateAndManifest(state =>
             {
                 if (state["enabled_mods"] is not JsonObject em)
@@ -637,10 +1135,14 @@ public sealed class InGameStateStore
                 {
                     if (mod.IsPureLiveToggleableUgc)
                     {
-                        em[mod.Id] = enabledSet.Contains(mod.Id);
+                        bool want = enabledSet.Contains(mod.Id);
+                        em[mod.Id] = want;
+                        mod.Enabled = want;
+                        mod.Deployed = want;
                     }
                 }
             });
+            RefreshDerivedOverlapsAndConflictsInMemory();
         }
 
         return ok;
@@ -742,6 +1244,7 @@ public sealed class InGameStateStore
             return;
         }
 
+        BumpMutationEpoch();
         _pendingModEnabled[mod.Id] = false;
 
         List<string> prio = GetEffectiveUgcPriority();
@@ -771,6 +1274,7 @@ public sealed class InGameStateStore
             }
         }
 
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
@@ -790,6 +1294,7 @@ public sealed class InGameStateStore
             gameCurrentlyRunning: true);
         if (ok)
         {
+            BumpMutationEpoch();
             _pendingModEnabled.Remove(mod.Id);
             if (_pendingUgcPriority != null)
             {
@@ -811,6 +1316,7 @@ public sealed class InGameStateStore
 
     public void RevertPendingChanges()
     {
+        BumpMutationEpoch();
         _pendingModEnabled.Clear();
         _pendingUgcWinners.Clear();
         _pendingUgcPriority = null;
@@ -822,6 +1328,7 @@ public sealed class InGameStateStore
             TryDeleteFile(Path.Combine(Paths.ConfigPath, "FanChenModManager.pending_ops.json"));
             _wroteDraftPendingFile = false;
         }
+        RefreshDerivedOverlapsAndConflictsInMemory();
         TitleAndEscapeEntryHooks.RefreshTitleButtonBadge();
     }
 
@@ -913,6 +1420,27 @@ public sealed class InGameStateStore
                 }
             }
         }
+        if (conflict.AffectedMods != null && conflict.AffectedMods.Count >= 2 &&
+            (conflict.Category.Equals("mutual_exclusion", StringComparison.OrdinalIgnoreCase) ||
+             conflict.Category.Equals("hotkey_collision", StringComparison.OrdinalIgnoreCase) ||
+             conflict.Id.StartsWith("mutual_exclusion", StringComparison.OrdinalIgnoreCase) ||
+             conflict.Id.StartsWith("hotkey:", StringComparison.OrdinalIgnoreCase)))
+        {
+            int stillEnabledCount = 0;
+            foreach (string modId in conflict.AffectedMods)
+            {
+                CatalogModEntry? m = Catalog.Mods.FirstOrDefault(x =>
+                    string.Equals(x.Id, modId, StringComparison.OrdinalIgnoreCase));
+                if (m != null && GetEffectiveModEnabled(m))
+                {
+                    stillEnabledCount++;
+                }
+            }
+            if (stillEnabledCount < 2)
+            {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -939,6 +1467,7 @@ public sealed class InGameStateStore
 
     public bool ExecuteStandaloneAutoFix(StandaloneAutoFix fix, out string message)
     {
+        BumpMutationEpoch();
         if (fix.Kind.Equals("disable_mod", StringComparison.OrdinalIgnoreCase))
         {
             List<string> disableIds = fix.DisableModIds.Count > 0
@@ -997,21 +1526,50 @@ public sealed class InGameStateStore
 
     public BepInExLogSummary ReadBepInExLogSummary(int maxHighlightLines = 80)
     {
-        string logPath = Path.Combine(Paths.BepInExRootPath, "LogOutput.log");
-        if (!File.Exists(logPath))
+        string logPath;
+        try
+        {
+            logPath = Path.Combine(Paths.BepInExRootPath, "LogOutput.log");
+        }
+        catch
+        {
+            return new BepInExLogSummary { Exists = false };
+        }
+        return ReadBepInExLogSummaryFromFile(logPath, maxHighlightLines);
+    }
+
+    /// <summary>
+    /// Reads only the last 256 KB tail of LogOutput.log using FileStream.Seek so 20-100 MB logs never freeze the main thread.
+    /// </summary>
+    public static BepInExLogSummary ReadBepInExLogSummaryFromFile(string logPath, int maxHighlightLines = 80)
+    {
+        if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath))
         {
             return new BepInExLogSummary { Exists = false };
         }
 
         try
         {
-            var allLines = new List<string>();
+            var tailLines = new List<string>();
             using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var sr = new StreamReader(fs, Encoding.UTF8))
             {
+                bool truncatedHead = false;
+                if (fs.Length > MaxLogTailReadBytes)
+                {
+                    fs.Seek(-MaxLogTailReadBytes, SeekOrigin.End);
+                    truncatedHead = true;
+                }
+
+                using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: !truncatedHead);
+                if (truncatedHead)
+                {
+                    // Drop partial first line at seek boundary
+                    _ = sr.ReadLine();
+                }
+
                 while (sr.ReadLine() is { } line)
                 {
-                    allLines.Add(line);
+                    tailLines.Add(line);
                 }
             }
 
@@ -1019,7 +1577,7 @@ public sealed class InGameStateStore
             int warnCount = 0;
             var errAndWarnLines = new List<string>();
 
-            foreach (string line in allLines)
+            foreach (string line in tailLines)
             {
                 if (line.Contains("[Error", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("[Fatal", StringComparison.OrdinalIgnoreCase) ||
@@ -1036,12 +1594,12 @@ public sealed class InGameStateStore
 
             List<string> highlights = errAndWarnLines.Count > 0
                 ? errAndWarnLines.TakeLast(maxHighlightLines).ToList()
-                : allLines.TakeLast(Math.Min(45, maxHighlightLines)).Select(SteamWorkshopService.SanitizeForInGameFont).ToList();
+                : tailLines.TakeLast(Math.Min(45, maxHighlightLines)).Select(SteamWorkshopService.SanitizeForInGameFont).ToList();
 
             return new BepInExLogSummary
             {
                 Exists = true,
-                TotalLines = allLines.Count,
+                TotalLines = tailLines.Count,
                 ErrorCount = errCount,
                 WarningCount = warnCount,
                 HighlightLines = highlights,
@@ -1198,6 +1756,7 @@ public sealed class InGameStateStore
             isSubscribedInSteam: isSubscribedInSteam);
         if (res.Ok)
         {
+            BumpMutationEpoch();
             _pendingProfileName = res.ProfileName;
             ReloadAll();
             CatalogProfileEntry? importedProf = Catalog.Profiles.FirstOrDefault(p =>
@@ -1280,6 +1839,200 @@ public sealed class InGameStateStore
         RequestCleanGameExit();
         message = "正在安全退出游戏并还原纯净原版环境...";
         return true;
+    }
+
+    /// <summary>
+    /// Safely uninstalls FanChenModManager itself while preserving player saves, BepInEx base, and all other mods:
+    /// 1. Optionally triggers Steam Workshop unsubscribe for 3863786193;
+    /// 2. Persists enable_ingame_ui = false in manager_state.json if present;
+    /// 3. Copies FanChenRestartHelper to %TEMP%\FanChenSelfUninstall_&lt;pid&gt;\ so it holds ZERO locks on BepInEx\cache;
+    /// 4. Launches the temp helper with --uninstall-self --game-dir &lt;dir&gt; --wait-pid &lt;pid&gt; [--cleanup-cfg] [--relaunch];
+    /// 5. Gracefully exits WorldApart.exe via RequestCleanGameExit().
+    /// </summary>
+    public bool LaunchSelfUninstall(
+        bool cleanupCfg,
+        bool unsubscribeWorkshop,
+        bool relaunchGame,
+        out string message)
+    {
+        message = "";
+
+        string gameDir = ResolveSelfUninstallGameDir();
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            message = "未定位到游戏根目录，请手动双击 BepInEx 目录下的「卸载凡尘模组盒子.bat」完成卸载";
+            return false;
+        }
+
+        string? helperDir = FindRestartHelperDirectory();
+        if (string.IsNullOrWhiteSpace(helperDir))
+        {
+            message = "未定位到卸载助手组件 (FanChenRestartHelper)，请先关闭游戏后双击「卸载凡尘模组盒子.bat」完成卸载";
+            return false;
+        }
+
+        if (unsubscribeWorkshop)
+        {
+            SteamWorkshopService.Instance.TryUnsubscribeSelfWorkshopItem(out _);
+        }
+
+        TryDisableInGameUiInStateFileSafe();
+
+        string tempHelperDir;
+        try
+        {
+            tempHelperDir = CopyHelperDirectoryToTempForSelfUninstall(helperDir!);
+        }
+        catch (Exception ex)
+        {
+            message = $"准备临时卸载助手失败：{ex.Message}";
+            Plugin.LogSource?.LogWarning($"[InGameStateStore] LaunchSelfUninstall temp copy failed: {ex.Message}");
+            return false;
+        }
+
+        string tempHelperDll = Path.Combine(tempHelperDir, "FanChenRestartHelper.dll");
+        string tempHelperExe = Path.Combine(tempHelperDir, "FanChenRestartHelper.exe");
+        string bundledDotnet = Path.Combine(gameDir, "dotnet", "dotnet.exe");
+
+        try
+        {
+            ProcessStartInfo? psi = null;
+            if (File.Exists(bundledDotnet) && File.Exists(tempHelperDll))
+            {
+                psi = new ProcessStartInfo
+                {
+                    FileName = bundledDotnet,
+                    WorkingDirectory = tempHelperDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                psi.ArgumentList.Add(tempHelperDll);
+            }
+            else if (File.Exists(tempHelperExe))
+            {
+                psi = new ProcessStartInfo
+                {
+                    FileName = tempHelperExe,
+                    WorkingDirectory = tempHelperDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+            }
+
+            if (psi == null)
+            {
+                message = "临时卸载助手缺少可执行文件，请手动双击「卸载凡尘模组盒子.bat」";
+                return false;
+            }
+
+            psi.ArgumentList.Add("--uninstall-self");
+            psi.ArgumentList.Add("--game-dir");
+            psi.ArgumentList.Add(gameDir);
+            string appDataDir = !string.IsNullOrWhiteSpace(StandalonePaths.AppDataDir)
+                ? StandalonePaths.AppDataDir
+                : Bridge.AppDataDir;
+            if (!string.IsNullOrWhiteSpace(appDataDir))
+            {
+                psi.ArgumentList.Add("--appdata-dir");
+                psi.ArgumentList.Add(appDataDir);
+            }
+            psi.ArgumentList.Add("--wait-pid");
+            psi.ArgumentList.Add(Environment.ProcessId.ToString());
+            if (cleanupCfg)
+            {
+                psi.ArgumentList.Add("--cleanup-cfg");
+            }
+            if (relaunchGame)
+            {
+                psi.ArgumentList.Add("--relaunch");
+            }
+
+            Process? started = Process.Start(psi);
+            if (started == null)
+            {
+                message = "启动临时卸载助手进程失败";
+                return false;
+            }
+
+            RequestCleanGameExit();
+            message = relaunchGame
+                ? "已启动安全自卸助手，正在退出游戏彻底清理盒子组件并重新启动纯游戏..."
+                : "已启动安全自卸助手，正在退出游戏彻底清理盒子组件（保留存档、底座与其他模组）...";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = $"启动安全卸载助手失败：{ex.Message}";
+            Plugin.LogSource?.LogWarning($"[InGameStateStore] LaunchSelfUninstall spawn failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private string ResolveSelfUninstallGameDir()
+    {
+        if (!string.IsNullOrWhiteSpace(StandalonePaths.GameDir) && Directory.Exists(StandalonePaths.GameDir))
+        {
+            return StandalonePaths.GameDir;
+        }
+        if (!string.IsNullOrWhiteSpace(Bridge.GameDir) && Directory.Exists(Bridge.GameDir))
+        {
+            return Bridge.GameDir;
+        }
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(Paths.GameRootPath) && Directory.Exists(Paths.GameRootPath))
+            {
+                return Paths.GameRootPath;
+            }
+        }
+        catch
+        {
+            // Offline test fallback
+        }
+        return "";
+    }
+
+    private void TryDisableInGameUiInStateFileSafe()
+    {
+        try
+        {
+            StandalonePaths.FillFallbacks();
+            string statePath = StandalonePaths.EffectiveStatePath;
+            if (string.IsNullOrWhiteSpace(statePath) || !File.Exists(statePath))
+            {
+                return;
+            }
+
+            JsonObject? state = StandaloneJsonHelper.TryParseJsonObjectFile(statePath);
+            if (state == null)
+            {
+                return;
+            }
+
+            state["enable_ingame_ui"] = false;
+            StandaloneJsonHelper.AtomicWriteJson(statePath, state);
+        }
+        catch
+        {
+            // Best-effort state sync before self-uninstall
+        }
+    }
+
+    private static string CopyHelperDirectoryToTempForSelfUninstall(string sourceHelperDir)
+    {
+        string tempDir = Path.Combine(
+            Path.GetTempPath(),
+            $"FanChenSelfUninstall_{Environment.ProcessId}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        foreach (string srcFile in Directory.EnumerateFiles(sourceHelperDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            string name = Path.GetFileName(srcFile);
+            string dstFile = Path.Combine(tempDir, name);
+            File.Copy(srcFile, dstFile, overwrite: true);
+        }
+
+        return tempDir;
     }
 
     // =========================================================================
@@ -1760,11 +2513,26 @@ public sealed class InGameStateStore
             LiveScan = null;
         }
 
+        return LoadFallbackCatalogFromDisk(sp, bridge);
+    }
+
+    private static CatalogSnapshot LoadFallbackCatalogFromDisk(StandalonePaths sp, BridgeConfig bridge)
+    {
+        string? configCatalogPath = null;
+        try
+        {
+            configCatalogPath = Path.Combine(Paths.ConfigPath, "FanChenModManager.catalog.json");
+        }
+        catch
+        {
+            // Headless unit test fallback
+        }
+
         string?[] candidates =
         {
             bridge.CatalogPath,
             sp.EffectiveCatalogPath,
-            Path.Combine(Paths.ConfigPath, "FanChenModManager.catalog.json"),
+            configCatalogPath,
         };
 
         foreach (string? path in candidates)

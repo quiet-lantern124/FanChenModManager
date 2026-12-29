@@ -98,6 +98,28 @@ public static class UiMotionKit
     private static readonly ScrollerSlot[] Scrollers = new ScrollerSlot[MaxScrollers];
     private static int _scrollerCount;
 
+    // Hover/press idle dirty-checking + per-frame ClipViewport hit cache (0ms when pointer is stationary)
+    private static Vector2 _lastHoverPointerPos;
+    private static bool _lastHoverPointerValid;
+    private static bool _lastHoverLeftHeld;
+    private static bool _lastHoverOverlayActive;
+    private static bool _hoverStateInitialized;
+    private static bool _hoverDirtyForced = true;
+
+    private static Vector2 _lastScrollerPointerPos;
+    private static bool _lastScrollerPointerValid;
+    private static bool _scrollerPointerInitialized;
+
+    private const int MaxClipCache = 16;
+    private static readonly int[] ClipCacheIds = new int[MaxClipCache];
+    private static readonly bool[] ClipCacheHits = new bool[MaxClipCache];
+    private static int _clipCacheCount;
+
+    public static void MarkHoverDirty()
+    {
+        _hoverDirtyForced = true;
+    }
+
     public static int ActiveTweenCount => _tweenCount;
 
     public static int RegisteredWidgetCount
@@ -126,6 +148,7 @@ public static class UiMotionKit
         PruneDeadTweens();
         PruneDeadWidgets();
         PruneDeadScrollers();
+        _hoverDirtyForced = true;
     }
 
     /// <summary>
@@ -140,8 +163,8 @@ public static class UiMotionKit
         bool isOverlayActive)
     {
         float dt = Mathf.Clamp(rawUnscaledDeltaTime, 0.0001f, 0.0333f);
-        TickHoverPress(pointerScreenPos, pointerValid, leftMouseHeld, isOverlayActive);
-        TickScrollers(dt, pointerScreenPos, pointerValid, leftMouseHeld, wheelDeltaY, isOverlayActive);
+        bool anyScrollerMoved = TickScrollers(dt, pointerScreenPos, pointerValid, leftMouseHeld, wheelDeltaY, isOverlayActive);
+        TickHoverPress(pointerScreenPos, pointerValid, leftMouseHeld, isOverlayActive, anyScrollerMoved);
         TickTweens(dt);
     }
 
@@ -563,6 +586,7 @@ public static class UiMotionKit
             IsPressed = false,
             IsSelected = isSelected,
         };
+        _hoverDirtyForced = true;
     }
 
     public static void UpdateInteractiveColors(
@@ -606,8 +630,32 @@ public static class UiMotionKit
         }
     }
 
-    private static void TickHoverPress(Vector2 pointerPos, bool pointerValid, bool leftHeld, bool isOverlayActive)
+    private static void TickHoverPress(
+        Vector2 pointerPos,
+        bool pointerValid,
+        bool leftHeld,
+        bool isOverlayActive,
+        bool anyScrollerMoved)
     {
+        bool pointerChanged = !_hoverStateInitialized ||
+                              pointerValid != _lastHoverPointerValid ||
+                              leftHeld != _lastHoverLeftHeld ||
+                              isOverlayActive != _lastHoverOverlayActive ||
+                              (pointerPos - _lastHoverPointerPos).sqrMagnitude > 0.25f;
+
+        if (!pointerChanged && !anyScrollerMoved && !_hoverDirtyForced)
+        {
+            return;
+        }
+
+        _hoverStateInitialized = true;
+        _lastHoverPointerPos = pointerPos;
+        _lastHoverPointerValid = pointerValid;
+        _lastHoverLeftHeld = leftHeld;
+        _lastHoverOverlayActive = isOverlayActive;
+        _hoverDirtyForced = false;
+        _clipCacheCount = 0;
+
         for (int i = _widgetCount - 1; i >= 0; i--)
         {
             ref InteractiveWidget w = ref Widgets[i];
@@ -638,7 +686,7 @@ public static class UiMotionKit
             if (interactable && pointerValid)
             {
                 bool clipOk = !IsAlive(w.ClipViewport) ||
-                              RectTransformUtility.RectangleContainsScreenPoint(w.ClipViewport!, pointerPos, null);
+                              CheckClipViewportContainsCached(w.ClipViewport!, pointerPos);
                 if (clipOk)
                 {
                     nowHovered = RectTransformUtility.RectangleContainsScreenPoint(w.HitRect, pointerPos, null);
@@ -667,6 +715,27 @@ public static class UiMotionKit
                 }
             }
         }
+    }
+
+    private static bool CheckClipViewportContainsCached(RectTransform clipViewport, Vector2 pointerPos)
+    {
+        int vpId = clipViewport.GetInstanceID();
+        for (int c = 0; c < _clipCacheCount; c++)
+        {
+            if (ClipCacheIds[c] == vpId)
+            {
+                return ClipCacheHits[c];
+            }
+        }
+
+        bool hit = RectTransformUtility.RectangleContainsScreenPoint(clipViewport, pointerPos, null);
+        if (_clipCacheCount < MaxClipCache)
+        {
+            ClipCacheIds[_clipCacheCount] = vpId;
+            ClipCacheHits[_clipCacheCount] = hit;
+            _clipCacheCount++;
+        }
+        return hit;
     }
 
     private static RectTransform? FindAncestorScrollViewport(Transform child)
@@ -801,7 +870,7 @@ public static class UiMotionKit
         }
     }
 
-    private static void TickScrollers(
+    private static bool TickScrollers(
         float dt,
         Vector2 pointerPos,
         bool pointerValid,
@@ -812,6 +881,12 @@ public static class UiMotionKit
         float now = Time.unscaledTime;
         float notch = Mathf.Abs(wheelDeltaY) > 10f ? (wheelDeltaY / 120f) : wheelDeltaY;
         bool hasWheelInput = !isOverlayActive && pointerValid && Mathf.Abs(notch) > 0.001f;
+        bool pointerMoved = !_scrollerPointerInitialized ||
+                            pointerValid != _lastScrollerPointerValid ||
+                            (pointerPos - _lastScrollerPointerPos).sqrMagnitude > 0.25f;
+        _scrollerPointerInitialized = true;
+        _lastScrollerPointerPos = pointerPos;
+        _lastScrollerPointerValid = pointerValid;
 
         // Pick topmost active ScrollRect under pointer for wheel input
         int wheelTargetIdx = -1;
@@ -833,6 +908,8 @@ public static class UiMotionKit
             }
         }
 
+        bool anyMoved = false;
+
         for (int i = _scrollerCount - 1; i >= 0; i--)
         {
             ref ScrollerSlot s = ref Scrollers[i];
@@ -848,15 +925,26 @@ public static class UiMotionKit
                 continue;
             }
 
+            // Fast idle skip: when pointer is stationary, no wheel/drag/target, and scrollbar fade settled,
+            // avoid per-frame IL2CPP rect + RectangleContainsScreenPoint calls.
+            bool settledIdle = !hasWheelInput && !leftHeld && !pointerMoved &&
+                               !s.HasActiveTarget && !s.IsDragging &&
+                               (now - s.LastActivityTime) >= 1.15f &&
+                               (s.ScrollbarTargetAlpha <= 0.19f);
+            if (settledIdle)
+            {
+                continue;
+            }
+
             float maxScrollY = Mathf.Max(0f, s.Content!.rect.height - s.Viewport!.rect.height);
             float curY = s.Content.anchoredPosition.y;
 
-            bool pointerInScroll = !isOverlayActive && pointerValid &&
-                                   (RectTransformUtility.RectangleContainsScreenPoint(s.Viewport, pointerPos, null) ||
-                                    (IsAlive(s.ScrollbarRect) && RectTransformUtility.RectangleContainsScreenPoint(s.ScrollbarRect!, pointerPos, null)));
             bool pointerOnScrollbar = !isOverlayActive && pointerValid &&
                                       IsAlive(s.ScrollbarRect) &&
                                       RectTransformUtility.RectangleContainsScreenPoint(s.ScrollbarRect!, pointerPos, null);
+            bool pointerInScroll = pointerOnScrollbar ||
+                                   (!isOverlayActive && pointerValid &&
+                                    RectTransformUtility.RectangleContainsScreenPoint(s.Viewport, pointerPos, null));
 
             // Drag / Scrollbar handoff: never fight manual pointer drags
             if (leftHeld && (pointerInScroll || s.IsDragging))
@@ -866,6 +954,7 @@ public static class UiMotionKit
                 s.TargetY = curY;
                 s.Combo = 0;
                 s.LastActivityTime = now;
+                anyMoved = true;
             }
             else
             {
@@ -913,10 +1002,12 @@ public static class UiMotionKit
                 s.Content.anchoredPosition = new Vector2(s.Content.anchoredPosition.x, nextY);
                 s.Scroll.velocity = Vector2.zero;
                 s.LastActivityTime = now;
+                anyMoved = true;
             }
             else if (s.Scroll.velocity.sqrMagnitude > 4f)
             {
                 s.LastActivityTime = now;
+                anyMoved = true;
             }
 
             // Scrollbar idle fade (zero clutter when idle or non-scrollable)
@@ -947,6 +1038,8 @@ public static class UiMotionKit
                 }
             }
         }
+
+        return anyMoved;
     }
 
     private static void PruneDeadScrollers()

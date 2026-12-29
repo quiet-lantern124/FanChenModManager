@@ -59,7 +59,7 @@ from .scanner import (
 )
 
 _DEFAULT_BEPINEX_VERSION = "6.0.0-be.788"
-_DEFAULT_SELF_RELEASE_VERSION = "1.4.1"
+_DEFAULT_SELF_RELEASE_VERSION = "1.4.2"
 
 # Verified 《不问凡尘》 (WorldApart) Unity PlayerPrefs Registry Sync constants (Windows HKCU REG_BINARY)
 NATIVE_REGISTRY_SUBKEY = r"Software\Nuverse\WorldApart"
@@ -1004,18 +1004,375 @@ def export_ingame_catalog(
     _atomic_write_json(catalog_path, catalog_payload)
 
     if paths.game_dir is not None and paths.game_dir.is_dir():
+        ingame_ui_enabled = bool(resolved_state.get("enable_ingame_ui", True))
         with _scoped_game_dir(paths.game_dir):
             running = is_game_running()
-        if sync_to_game_dir:
+        if sync_to_game_dir and ingame_ui_enabled:
             game_cfg_dir = paths.game_dir / "BepInEx" / "config"
             if game_cfg_dir.is_dir() or not running:
                 _atomic_write_json(game_cfg_dir / "FanChenModManager.catalog.json", catalog_payload)
                 write_bridge_config(paths)
                 mirror_workshop_meta_cache_to_game_dir(paths)
-        elif not running:
+        elif not running and ingame_ui_enabled:
             mirror_workshop_meta_cache_to_game_dir(paths)
 
     return catalog_path
+
+
+STANDALONE_UNINSTALLER_BAT_NAME = "卸载凡尘模组盒子.bat"
+
+_STANDALONE_UNINSTALLER_BAT_LINES = (
+    "@echo off",
+    "chcp 65001 >nul",
+    "setlocal EnableExtensions",
+    "title FanChenModManager - Uninstall",
+    "",
+    'set "SCRIPT_PATH=%~f0"',
+    'set "SCRIPT_DIR=%~dp0"',
+    'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"',
+    'set "AUTO_YES=0"',
+    'set "KEEP_SELF=0"',
+    'set "CUSTOM_GAME_DIR="',
+    'set "CUSTOM_APPDATA="',
+    "",
+    ":parse_args",
+    'if "%~1"=="" goto after_args',
+    'if /I "%~1"=="--yes" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+    'if /I "%~1"=="-y" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+    'if /I "%~1"=="/y" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+    'if /I "%~1"=="--keep-self" (set "KEEP_SELF=1" & shift /1 & goto parse_args)',
+    'if /I "%~1"=="--game-dir" (set "CUSTOM_GAME_DIR=%~2" & shift /1 & shift /1 & goto parse_args)',
+    'if /I "%~1"=="--appdata" (set "CUSTOM_APPDATA=%~2" & shift /1 & shift /1 & goto parse_args)',
+    "shift /1",
+    "goto parse_args",
+    "",
+    ":after_args",
+    "",
+    'set "GAME_DIR="',
+    'if defined CUSTOM_GAME_DIR set "GAME_DIR=%CUSTOM_GAME_DIR%"',
+    'if not defined GAME_DIR if exist "%SCRIPT_DIR%\\WorldApart.exe" set "GAME_DIR=%SCRIPT_DIR%"',
+    'if not defined GAME_DIR if exist "%SCRIPT_DIR%\\A1.exe" set "GAME_DIR=%SCRIPT_DIR%"',
+    'if not defined GAME_DIR if exist "%SCRIPT_DIR%\\BepInEx" set "GAME_DIR=%SCRIPT_DIR%"',
+    "if not defined GAME_DIR (",
+    '    for %%I in ("%SCRIPT_DIR%\\..") do (',
+    '        if exist "%%~fI\\WorldApart.exe" set "GAME_DIR=%%~fI"',
+    '        if not defined GAME_DIR if exist "%%~fI\\A1.exe" set "GAME_DIR=%%~fI"',
+    '        if not defined GAME_DIR if exist "%%~fI\\BepInEx" set "GAME_DIR=%%~fI"',
+    "    )",
+    ")",
+    "",
+    "if not defined GAME_DIR goto err_no_game",
+    'for %%I in ("%GAME_DIR%") do set "GAME_DIR=%%~fI"',
+    'if "%GAME_DIR:~-1%"=="\\" set "GAME_DIR=%GAME_DIR:~0,-1%"',
+    'if not exist "%GAME_DIR%\\BepInEx" goto err_no_bepinex',
+    "",
+    'set "APPDATA_GAME="',
+    'if defined CUSTOM_APPDATA set "APPDATA_GAME=%CUSTOM_APPDATA%"',
+    "if not defined APPDATA_GAME call :resolve_default_appdata",
+    "",
+    "echo.",
+    "echo ==============================================================",
+    "echo   凡尘模组盒子 (FanChenModManager) - 独立防丢卸载器",
+    "echo ==============================================================",
+    "echo   目标游戏目录: %GAME_DIR%",
+    "echo   说明: 仅卸载凡尘模组盒子自身组件，完整保留游戏存档、BepInEx 底座与其他模组。",
+    "echo.",
+    "",
+    'if "%AUTO_YES%"=="1" goto do_check_running',
+    'set "CONFIRM_ANS="',
+    'set /p "CONFIRM_ANS=确认彻底卸载游戏内的凡尘模组盒子？输入 Y 回车继续，其他键取消: "',
+    'if /I not "%CONFIRM_ANS%"=="Y" goto cancelled',
+    "",
+    ":do_check_running",
+    'set "PS_EXE=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    'if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"',
+    (
+        '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command '
+        '"$g=[System.IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd(\'\\\'); '
+        "$hit=$false; "
+        "foreach($n in @('WorldApart','A1','FanChenRestartHelper')){"
+        " foreach($p in (Get-Process -Name $n -ErrorAction SilentlyContinue)){"
+        " try{ $fp=$p.MainModule.FileName; "
+        "if($fp -and $fp.StartsWith($g + '\\',[System.StringComparison]::OrdinalIgnoreCase)){ $hit=$true } "
+        "}catch{} } }; "
+        "foreach($rel in @("
+        "'BepInEx\\patchers\\FanChenModManager.Patcher\\FanChenModManager.Patcher.dll',"
+        "'BepInEx\\plugins\\FanChenModManager.InGame\\FanChenModManager.InGame.dll')){"
+        " $f=Join-Path $g $rel; "
+        "if(Test-Path -LiteralPath $f -PathType Leaf){"
+        " try{ $fs=[System.IO.File]::Open($f,'Open','ReadWrite','None'); $fs.Close() }"
+        "catch{ $hit=$true } } }; "
+        'if($hit){ exit 2 } else { exit 0 }"'
+    ),
+    "if errorlevel 2 goto err_running",
+    "",
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.Patcher"',
+    'call :rm_glob "%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.*.dll*"',
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.InGame"',
+    'call :rm_glob "%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.*.dll*"',
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\cache\\FanChenRestartHelper"',
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\cache\\FanChenModManager"',
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\cache\\FanChenModManagerData"',
+    'call :rm_dir "%GAME_DIR%\\BepInEx\\config\\FanChenModManager"',
+    'call :rm_file "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.bridge.json"',
+    'call :rm_file "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.catalog.json"',
+    'call :rm_file "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.pending_ops.json"',
+    'call :rm_file "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.rules.json"',
+    'call :rm_file "%GAME_DIR%\\BepInEx\\config\\com.fanchen.modmanager.ingame.cfg"',
+    "",
+    "if not defined APPDATA_GAME goto skip_appdata_rm",
+    'call :rm_dir "%APPDATA_GAME%\\FanChenModManagerData"',
+    'call :rm_dir "%APPDATA_GAME%\\Mods\\_fanchen_override"',
+    'call :rm_dir "%APPDATA_GAME%\\Mods\\__FanChenMergedOverride"',
+    ":skip_appdata_rm",
+    "",
+    'if /I not "%SCRIPT_PATH%"=="%GAME_DIR%\\BepInEx\\卸载凡尘模组盒子.bat" call :rm_file "%GAME_DIR%\\BepInEx\\卸载凡尘模组盒子.bat"',
+    'if /I not "%SCRIPT_PATH%"=="%GAME_DIR%\\卸载凡尘模组盒子.bat" call :rm_file "%GAME_DIR%\\卸载凡尘模组盒子.bat"',
+    "",
+    'set "REMAINING=0"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.Patcher"',
+    'call :verify_glob_gone "%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.*.dll*"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.InGame"',
+    'call :verify_glob_gone "%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.*.dll*"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\cache\\FanChenRestartHelper"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\cache\\FanChenModManager"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\cache\\FanChenModManagerData"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\FanChenModManager"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.bridge.json"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.catalog.json"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.pending_ops.json"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\FanChenModManager.rules.json"',
+    'call :verify_gone "%GAME_DIR%\\BepInEx\\config\\com.fanchen.modmanager.ingame.cfg"',
+    "if not defined APPDATA_GAME goto skip_appdata_verify",
+    'call :verify_gone "%APPDATA_GAME%\\FanChenModManagerData"',
+    'call :verify_gone "%APPDATA_GAME%\\Mods\\_fanchen_override"',
+    'call :verify_gone "%APPDATA_GAME%\\Mods\\__FanChenMergedOverride"',
+    ":skip_appdata_verify",
+    "",
+    'if not "%REMAINING%"=="0" goto err_remnants',
+    "",
+    "echo.",
+    "echo [完成] 已彻底卸载游戏内的凡尘模组盒子！",
+    "echo        您的游戏存档、BepInEx 运行底座及其他模组均已完好保留。",
+    "echo [提醒] 如您在 Steam 创意工坊订阅了本盒子 (3863786193)，建议顺手在工坊页面点击取消订阅。",
+    "echo.",
+    'if not "%AUTO_YES%"=="1" pause',
+    'if "%KEEP_SELF%"=="1" exit /b 0',
+    '(goto) 2>nul & del /f /q "%SCRIPT_PATH%" >nul 2>nul',
+    "",
+    ":resolve_default_appdata",
+    'set "TMP_CHECK=%TEMP%"',
+    "if not defined TMP_CHECK goto use_default_appdata",
+    'if "%TMP_CHECK:~-1%"=="\\" set "TMP_CHECK=%TMP_CHECK:~0,-1%"',
+    'echo "%GAME_DIR%" | findstr /I /C:"%TMP_CHECK%" >nul 2>nul',
+    "if not errorlevel 1 exit /b 0",
+    ":use_default_appdata",
+    'set "APPDATA_GAME=%USERPROFILE%\\AppData\\LocalLow\\Nuverse\\WorldApart"',
+    "exit /b 0",
+    "",
+    ":rm_dir",
+    'if exist "%~1" rmdir /s /q "%~1" >nul 2>nul',
+    "exit /b 0",
+    "",
+    ":rm_file",
+    'if exist "%~1" del /f /q "%~1" >nul 2>nul',
+    "exit /b 0",
+    "",
+    ":rm_glob",
+    'for %%F in ("%~1") do call :rm_file "%%~fF"',
+    "exit /b 0",
+    "",
+    ":verify_gone",
+    'if not exist "%~1" exit /b 0',
+    "echo [残留] 仍存在: %~1",
+    "set /a REMAINING+=1",
+    "exit /b 0",
+    "",
+    ":verify_glob_gone",
+    'for %%F in ("%~1") do call :verify_gone "%%~fF"',
+    "exit /b 0",
+    "",
+    ":cancelled",
+    "echo 已取消卸载，未改动任何文件。",
+    'if not "%AUTO_YES%"=="1" pause',
+    "exit /b 0",
+    "",
+    ":err_no_game",
+    "echo [错误] 未能定位《不问凡尘》游戏根目录，请确认本脚本位于游戏根目录或 BepInEx 目录内。",
+    'if not "%AUTO_YES%"=="1" pause',
+    "exit /b 1",
+    "",
+    ":err_no_bepinex",
+    "echo [错误] 在目标目录中未找到 BepInEx 文件夹: %GAME_DIR%",
+    'if not "%AUTO_YES%"=="1" pause',
+    "exit /b 1",
+    "",
+    ":err_running",
+    "echo [错误] 检测到游戏进程或盒子组件正被占用，请先彻底退出《不问凡尘》后再重试卸载。",
+    'if not "%AUTO_YES%"=="1" pause',
+    "exit /b 1",
+    "",
+    ":err_remnants",
+    "echo.",
+    "echo [失败] 卸载未完全完成，仍有 %REMAINING% 项残留（请关闭游戏或以管理员身份重试）。",
+    'if not "%AUTO_YES%"=="1" pause',
+    "exit /b 1",
+    "",
+)
+
+
+def render_standalone_uninstaller_bat_bytes() -> bytes:
+    """Return strict UTF-8 (NO BOM) + Windows CRLF bytes for the self-contained uninstaller .bat."""
+    return "\r\n".join(_STANDALONE_UNINSTALLER_BAT_LINES).encode("utf-8")
+
+
+def write_standalone_uninstaller_bat(game_dir: Optional[Path]) -> Optional[Path]:
+    """Write <GameDir>/BepInEx/卸载凡尘模组盒子.bat (UTF-8 no BOM, strict CRLF)."""
+    if game_dir is None or not game_dir.is_dir():
+        return None
+    bep_dir = game_dir / "BepInEx"
+    bep_dir.mkdir(parents=True, exist_ok=True)
+    bat_path = bep_dir / STANDALONE_UNINSTALLER_BAT_NAME
+    tmp_path = bat_path.with_suffix(".bat.tmp")
+    tmp_path.write_bytes(render_standalone_uninstaller_bat_bytes())
+    os.replace(tmp_path, bat_path)
+    return bat_path
+
+
+def _is_bridge_files_locked(game_dir: Optional[Path]) -> bool:
+    """Return True if Patcher.dll or InGame.dll in game_dir is exclusively locked by another process."""
+    if game_dir is None or not game_dir.is_dir() or os.name != "nt":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    invalid_handle = ctypes.c_void_p(-1).value
+    generic_rw = 0x80000000 | 0x40000000
+    open_existing = 3
+    file_attr_normal = 0x80
+
+    candidates = (
+        game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll",
+        game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll",
+    )
+    for dll_path in candidates:
+        if not dll_path.is_file():
+            continue
+        handle = kernel32.CreateFileW(
+            str(dll_path),
+            generic_rw,
+            0,  # dwShareMode = 0 (exclusive lock probe)
+            None,
+            open_existing,
+            file_attr_normal,
+            None,
+        )
+        if handle == invalid_handle:
+            return True
+        kernel32.CloseHandle(handle)
+    return False
+
+
+def _remove_ingame_bridge_artifacts(
+    paths: AppPaths,
+    *,
+    remove_config: bool = True,
+    remove_appdata: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
+    """Remove all managed in-game bridge binaries, caches, configs, and optional AppData artifacts.
+
+    Strict order: Patcher FIRST to guarantee zero zombie resurrection, then InGame, Helper, caches,
+    configs, stray DLLs, standalone uninstaller, and optional AppData manager directories.
+    Returns (removed_paths, remaining_paths, errors).
+    """
+    removed: list[str] = []
+    remaining: list[str] = []
+    errors: list[str] = []
+
+    if paths.game_dir is None or not paths.game_dir.is_dir():
+        return removed, remaining, errors
+
+    bep = paths.game_dir / "BepInEx"
+    patchers_root = bep / "patchers"
+    plugins_root = bep / "plugins"
+    cfg_dir = bep / "config"
+
+    dir_targets: list[Path] = [
+        patchers_root / "FanChenModManager.Patcher",
+        plugins_root / "FanChenModManager.InGame",
+        bep / "cache" / "FanChenRestartHelper",
+        bep / "cache" / "FanChenModManager",
+        bep / "cache" / "FanChenModManagerData",
+        cfg_dir / "FanChenModManager",
+    ]
+    if remove_appdata and paths.appdata_dir is not None:
+        dir_targets.extend([
+            paths.appdata_dir / "FanChenModManagerData",
+            paths.appdata_dir / "Mods" / "_fanchen_override",
+            paths.appdata_dir / "Mods" / "__FanChenMergedOverride",
+        ])
+
+    file_targets: list[Path] = [
+        cfg_dir / "FanChenModManager.bridge.json",
+        cfg_dir / "FanChenModManager.catalog.json",
+        cfg_dir / "FanChenModManager.pending_ops.json",
+        cfg_dir / "FanChenModManager.rules.json",
+        bep / STANDALONE_UNINSTALLER_BAT_NAME,
+        paths.game_dir / STANDALONE_UNINSTALLER_BAT_NAME,
+    ]
+    if remove_config:
+        file_targets.append(cfg_dir / "com.fanchen.modmanager.ingame.cfg")
+
+    def _delete_dir(target: Path) -> None:
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target)
+            removed.append(str(target))
+        except OSError as exc:
+            errors.append(f"{target}: {exc}")
+
+    def _delete_file(target: Path) -> None:
+        if not target.exists():
+            return
+        try:
+            target.unlink()
+            removed.append(str(target))
+        except OSError as exc:
+            errors.append(f"{target}: {exc}")
+
+    # 1. Patcher dir + stray top-level Patcher DLLs FIRST
+    _delete_dir(dir_targets[0])
+    if patchers_root.is_dir():
+        for stray in sorted(patchers_root.glob("FanChenModManager.*.dll*")):
+            if stray.is_file():
+                _delete_file(stray)
+
+    # 2. Remaining directories (InGame, Helper, caches, config dir, optional AppData)
+    for d in dir_targets[1:]:
+        _delete_dir(d)
+
+    # 3. Stray top-level plugin DLLs
+    if plugins_root.is_dir():
+        for stray in sorted(plugins_root.glob("FanChenModManager.*.dll*")):
+            if stray.is_file():
+                _delete_file(stray)
+
+    # 4. Config/bridge files & standalone uninstaller
+    for f in file_targets:
+        _delete_file(f)
+
+    # 5. Per-path post-verification
+    for target in (*dir_targets, *file_targets):
+        if target.exists():
+            remaining.append(str(target))
+    for scan_dir in (patchers_root, plugins_root):
+        if scan_dir.is_dir():
+            for stray in sorted(scan_dir.glob("FanChenModManager.*.dll*")):
+                if stray.exists():
+                    remaining.append(str(stray))
+
+    return removed, remaining, errors
 
 
 def _sync_ingame_bridge_binaries(
@@ -1037,11 +1394,7 @@ def _sync_ingame_bridge_binaries(
     installed_ver_file = self_cache_dir / "installed_self_version.txt"
 
     if not enable_ingame_ui:
-        for d in (patcher_target_dir, ingame_target_dir, helper_target_dir):
-            if d.is_dir():
-                shutil.rmtree(d)
-        if installed_ver_file.is_file():
-            installed_ver_file.unlink(missing_ok=True)
+        _remove_ingame_bridge_artifacts(paths, remove_config=True, remove_appdata=False)
         return False
 
     src_patcher = base_prebuilt / PREBUILT_PATCHER_REL
@@ -1087,10 +1440,114 @@ def _sync_ingame_bridge_binaries(
             rules_src = ws_rules_path if (ws_rules_path is not None and ws_rules_path.is_file()) else DEFAULT_RULES_PATH
             if rules_src.is_file():
                 shutil.copy2(rules_src, self_cache_dir / "rules.json")
+            write_standalone_uninstaller_bat(paths.game_dir)
         except OSError:
             pass
 
     return is_ready_in_game
+
+
+def uninstall_ingame_bridge(
+    paths: AppPaths,
+    *,
+    remove_config: bool = True,
+    remove_appdata: bool = True,
+) -> dict[str, Any]:
+    """Thoroughly uninstall the in-game bridge from game_dir without touching saves, BepInEx baseline, or other mods."""
+    if paths.game_dir is None or not paths.game_dir.is_dir():
+        return {
+            "ok": False,
+            "success": False,
+            "enabled": False,
+            "installed": False,
+            "game_running": False,
+            "removed_paths": [],
+            "remaining_files": [],
+            "remaining_paths": [],
+            "failed_paths": [],
+            "errors": ["未检测到有效游戏目录"],
+            "message": "未检测到有效游戏目录，无法卸载游戏内盒子。",
+        }
+
+    with _scoped_game_dir(paths.game_dir):
+        game_busy = (
+            is_game_running()
+            or is_process_running("A1.exe", game_dir=paths.game_dir)
+            or is_process_running("FanChenRestartHelper.exe", game_dir=paths.game_dir)
+        )
+    if game_busy or _is_bridge_files_locked(paths.game_dir):
+        return {
+            "ok": False,
+            "success": False,
+            "enabled": bool(load_state(paths).get("enable_ingame_ui", True)),
+            "installed": bool(get_game_status(paths).get("ingame_bridge_installed")),
+            "game_running": True,
+            "removed_paths": [],
+            "remaining_files": [],
+            "remaining_paths": [],
+            "failed_paths": [],
+            "errors": ["游戏进程或盒子组件正被占用"],
+            "message": "检测到《不问凡尘》正在运行或盒子 DLL 正被占用，请先彻底退出游戏后再执行卸载。",
+        }
+
+    with _acquire_deploy_lock(paths, timeout_sec=10.0):
+        state = load_state(paths)
+        state["enable_ingame_ui"] = False
+        state["ingame_ui_configured"] = True
+        save_state(paths, state)
+
+        removed, remaining, errors = _remove_ingame_bridge_artifacts(
+            paths,
+            remove_config=remove_config,
+            remove_appdata=remove_appdata,
+        )
+
+        game_st = get_game_status(paths)
+        still_installed = bool(game_st.get("ingame_bridge_installed"))
+
+        manifest = load_manifest(paths)
+        manifest["ingame_bridge_state"] = {
+            "enabled": False,
+            "installed": still_installed,
+        }
+        save_manifest(paths, manifest)
+
+        try:
+            rules = load_rules(paths=paths)
+            mods = scan_all_mods(paths, state=state, rules=rules)
+            export_ingame_catalog(
+                paths,
+                mods=mods,
+                state=state,
+                rules=rules,
+                sync_to_game_dir=False,
+            )
+        except OSError:
+            pass
+
+    all_clean = (len(remaining) == 0) and (not still_installed)
+    if all_clean:
+        msg = (
+            f"已彻底卸载游戏内盒子（共清理 {len(removed)} 项组件；"
+            "游戏存档、BepInEx 底座与其他模组均已完好保留）。"
+            "如您在 Steam 创意工坊订阅了本盒子 (3863786193)，建议顺手取消订阅。"
+        )
+    else:
+        msg = f"游戏内盒子卸载未完全完成，仍有 {len(remaining)} 项残留，请关闭游戏或以管理员身份重试。"
+
+    return {
+        "ok": all_clean,
+        "success": all_clean,
+        "enabled": False,
+        "installed": still_installed,
+        "game_running": False,
+        "removed_paths": removed,
+        "remaining_files": remaining,
+        "remaining_paths": remaining,
+        "failed_paths": remaining,
+        "errors": errors,
+        "message": msg,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3102,15 +3559,17 @@ def deploy_mods(
             pending_candidate.unlink(missing_ok=True)
 
     # Write FanChenModManager.bridge.json & export fresh ingame_catalog.json
+    # Strictly avoid rewriting game_dir bridge/catalog files when enable_ingame_ui is False!
     try:
-        write_bridge_config(paths)
+        if want_ingame_ui:
+            write_bridge_config(paths)
         fresh_mods = scan_all_mods(paths, state=state, rules=rules)
         export_ingame_catalog(
             paths,
             mods=fresh_mods,
             state=state,
             rules=rules,
-            sync_to_game_dir=True,
+            sync_to_game_dir=want_ingame_ui,
         )
     except OSError:
         pass
@@ -3606,7 +4065,13 @@ def apply_pending_operations(paths: AppPaths) -> dict[str, Any]:
             for pf in pending_files:
                 pf.unlink(missing_ok=True)
             mods = scan_all_mods(paths, state=state, rules=rules)
-            export_ingame_catalog(paths, mods=mods, state=state, rules=rules, sync_to_game_dir=True)
+            export_ingame_catalog(
+                paths,
+                mods=mods,
+                state=state,
+                rules=rules,
+                sync_to_game_dir=bool(state.get("enable_ingame_ui", True)),
+            )
             return {
                 "ok": True,
                 "success": True,
@@ -3697,7 +4162,13 @@ def apply_pending_operations(paths: AppPaths) -> dict[str, Any]:
                 pf.unlink(missing_ok=True)
 
         fresh_mods = scan_all_mods(paths, state=state, rules=rules)
-        export_ingame_catalog(paths, mods=fresh_mods, state=state, rules=rules, sync_to_game_dir=True)
+        export_ingame_catalog(
+            paths,
+            mods=fresh_mods,
+            state=state,
+            rules=rules,
+            sync_to_game_dir=bool(state.get("enable_ingame_ui", True)),
+        )
 
         return {
             "ok": bool(dres.success),

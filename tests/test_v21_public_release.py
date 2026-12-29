@@ -64,8 +64,8 @@ from tests.test_v2_workshop_and_standalone import (
 )
 
 DIST_DIR = PROJECT_ROOT / "dist"
-FULL_RELEASE_ZIP = DIST_DIR / "FanChenModManager_v1.4.1_完整版.zip"
-PLUGIN_ONLY_ZIP = DIST_DIR / "FanChenModManager_v1.4.1_BepInEx纯插件包.zip"
+FULL_RELEASE_ZIP = DIST_DIR / "FanChenModManager_v1.4.2_完整版.zip"
+PLUGIN_ONLY_ZIP = DIST_DIR / "FanChenModManager_v1.4.2_BepInEx纯插件包.zip"
 WORKSHOP_CONTENT_DIR = DIST_DIR / "workshop_content"
 WORKSHOP_BBCODE_FILE = DIST_DIR / "workshop_description_bbcode.txt"
 WORKSHOP_PREVIEW_JPG = DIST_DIR / "workshop_preview.jpg"
@@ -171,7 +171,7 @@ class TestV21FirstPublicRelease(unittest.TestCase):
     # 1. 4th Mod Archetype `bepinex_payload` (`3837637669` 言灵) Across Python & Pure C#
     # ------------------------------------------------------------------
     def test_python_and_csharp_bepinex_payload_3837637669_end_to_end(self) -> None:
-        self.assertEqual(fanchen_mm.__version__, "1.4.1")
+        self.assertEqual(fanchen_mm.__version__, "1.4.2")
         helper_dll = PREBUILT_DIR / "helper" / "FanChenRestartHelper.dll"
 
         # Part A: Python scanner, Payload/Framework donor extraction, clean deploy, config preservation, & zip import
@@ -770,7 +770,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
                         for word in FORBIDDEN_AUDIENCE_WORDS:
                             self.assertNotIn(word, decoded_txt, f"[{zpath.name}] Forbidden audience word `{word}` in `{norm}`")
 
-        # Verify plugin-only zip contains exact direct-overlay BepInEx structure
+        # Verify plugin-only zip contains exact direct-overlay BepInEx structure + standalone uninstaller
         with zipfile.ZipFile(PLUGIN_ONLY_ZIP, "r") as zf_plug:
             plug_entries = {i.filename.replace("\\", "/") for i in zf_plug.infolist() if not i.is_dir()}
             for expected_arc in (
@@ -780,10 +780,20 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
                 "BepInEx/cache/FanChenRestartHelper/FanChenRestartHelper.exe",
                 "BepInEx/cache/FanChenRestartHelper/FanChenRestartHelper.runtimeconfig.json",
                 "BepInEx/cache/FanChenModManager/rules.json",
+                "卸载凡尘模组盒子.bat",
+                "BepInEx/卸载凡尘模组盒子.bat",
                 "安装说明.txt",
                 "README.md",
             ):
                 self.assertIn(expected_arc, plug_entries)
+            plug_note = zf_plug.read("安装说明.txt").decode("utf-8")
+            self.assertIn("BepInEx\\patchers\\FanChenModManager.Patcher", plug_note)
+            self.assertIn("卸载凡尘模组盒子.bat", plug_note)
+
+        # Verify full release zip also contains root wrapper uninstaller
+        with zipfile.ZipFile(FULL_RELEASE_ZIP, "r") as zf_full_chk:
+            full_entries = {i.filename.replace("\\", "/") for i in zf_full_chk.infolist() if not i.is_dir()}
+            self.assertIn("FanChenModManager/卸载凡尘模组盒子.bat", full_entries)
 
         # 5c. Extract `首发完整版.zip` into a clean temp dir and execute real `cmd.exe /c 一键安装到游戏.bat`
         # against a ZERO-MOD fresh game directory (Install -> Check -> Uninstall)!
@@ -839,7 +849,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
             self.assertTrue((clean_game / "BepInEx" / "cache" / "FanChenModManager" / "rules.json").is_file())
             installed_ver_file = clean_game / "BepInEx" / "cache" / "FanChenModManager" / "installed_self_version.txt"
             self.assertTrue(installed_ver_file.is_file(), "install_ingame.ps1 must write installed_self_version.txt")
-            self.assertEqual(installed_ver_file.read_text(encoding="utf-8-sig").strip(), "1.4.1")
+            self.assertEqual(installed_ver_file.read_text(encoding="utf-8-sig").strip(), "1.4.2")
             installed_bridge = json.loads(
                 (clean_game / "BepInEx" / "config" / "FanChenModManager.bridge.json").read_text(encoding="utf-8")
             )
@@ -1000,9 +1010,10 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
         marker_data = json.loads(self_marker.read_text(encoding="utf-8"))
         self.assertTrue(marker_data.get("self_package"))
         self.assertEqual(marker_data.get("app"), "FanChenModManager")
-        self.assertEqual(marker_data.get("version"), "1.4.1")
+        self.assertEqual(marker_data.get("version"), "1.4.2")
         self.assertTrue((WORKSHOP_CONTENT_DIR / "使用说明.txt").is_file())
         self.assertTrue((WORKSHOP_CONTENT_DIR / "一键安装到游戏.bat").is_file())
+        self.assertTrue((WORKSHOP_CONTENT_DIR / "卸载凡尘模组盒子.bat").is_file())
         self.assertTrue((WORKSHOP_CONTENT_DIR / "启动凡尘模组盒子.bat").is_file())
         self.assertTrue(
             (WORKSHOP_CONTENT_DIR / "fanchen_mm" / "prebuilt" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").is_file()
@@ -1119,7 +1130,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
 
             ver_stamp = ws.game_dir / "BepInEx" / "cache" / "FanChenModManager" / "installed_self_version.txt"
             self.assertTrue(ver_stamp.is_file(), "Python deploy_mods must write installed_self_version.txt")
-            self.assertEqual(ver_stamp.read_text(encoding="utf-8-sig").strip(), "1.4.1")
+            self.assertEqual(ver_stamp.read_text(encoding="utf-8-sig").strip(), "1.4.2")
 
             # Seed FanChenModManager's own subscribed Steam Workshop folder (`3899999999`) + local/appdata decoys!
             # Include decoy `mod.json` + `spaces/` + `.dll` inside `3899999999` to prove `fanchen_manager_self.json`
@@ -1160,7 +1171,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
                 ws.appdata_dir / "Mods" / "fanchen_self_appdata",
             ):
                 extra_self.mkdir(parents=True, exist_ok=True)
-                (extra_self / "fanchen_manager_self.json").write_text('{"self_package":true,"version":"1.4.1"}', encoding="utf-8")
+                (extra_self / "fanchen_manager_self.json").write_text('{"self_package":true,"version":"1.4.2"}', encoding="utf-8")
                 (extra_self / "mod.json").write_text('{"name":"DECOY_SELF"}', encoding="utf-8")
 
             # 1) Python scan_all_mods MUST completely skip 3899999999 & local/appdata self packages!
@@ -1181,7 +1192,7 @@ Console.WriteLine("V21_CSHARP_UX_AND_CACHE_ALL_OK");
             dst_patcher.write_bytes(b"MZ-OLD-V1_4_0-PATCHER")
             dst_helper.write_bytes(b"MZ-OLD-V1_4_0-HELPER")
             dst_rules.write_text('{"schema_version":1}', encoding="utf-8")
-            ver_stamp.write_text("1.4.1\n", encoding="utf-8")
+            ver_stamp.write_text("1.4.2\n", encoding="utf-8")
             write_bridge_config(paths)
             # Ensure NO pending_ops.json exists — Preloader self-update MUST run on every normal game boot!
             (ws.manager_data_dir / "pending_ops.json").unlink(missing_ok=True)
@@ -1243,13 +1254,13 @@ string dstPatcherPath = Path.Combine(gameDir, "BepInEx", "patchers", "FanChenMod
 string pendingPatcherPath = Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager", "pending_patcher_upgrade.txt");
 byte[] origV150InGame = File.ReadAllBytes(srcInGamePath);
 
-// A1. #150 Regression: same-version (1.4.1) STALE older Workshop copy must NEVER roll back a newer local 1.4.1 InGame.dll!
+// A1. #150 Regression: same-version (1.4.2) STALE older Workshop copy must NEVER roll back a newer local 1.4.2 InGame.dll!
 try
 {
     DateTime nowUtc = DateTime.UtcNow;
-    File.WriteAllText(selfMarker, "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"1.4.1\"}");
-    byte[] freshLocalBytes = System.Text.Encoding.UTF8.GetBytes("MZ-FRESH-LOCAL-GITHUB-1_4_1-INGAME");
-    byte[] staleWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-STALE-OLD-WORKSHOP-1_4_1-INGAME");
+    File.WriteAllText(selfMarker, "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"1.4.2\"}");
+    byte[] freshLocalBytes = System.Text.Encoding.UTF8.GetBytes("MZ-FRESH-LOCAL-GITHUB-1_4_2-INGAME");
+    byte[] staleWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-STALE-OLD-WORKSHOP-1_4_2-INGAME");
     File.WriteAllBytes(dstInGamePath, freshLocalBytes);
     File.WriteAllBytes(srcInGamePath, staleWsBytes);
     File.SetLastWriteTimeUtc(dstInGamePath, nowUtc);
@@ -1260,18 +1271,18 @@ try
     }
 
     var staleBootRes = PendingOpsApplier.ApplyIfPending(gameDir);
-    Assert(staleBootRes.Ok, "PendingOpsApplier failed during stale 1.4.1 check");
+    Assert(staleBootRes.Ok, "PendingOpsApplier failed during stale 1.4.2 check");
     Assert(File.ReadAllBytes(dstInGamePath).SequenceEqual(freshLocalBytes),
-        "REGRESSION #150: Stale older 1.4.1 Workshop package rolled back newer local 1.4.1 InGame.dll!");
+        "REGRESSION #150: Stale older 1.4.2 Workshop package rolled back newer local 1.4.2 InGame.dll!");
 
-    // A2. Same-version (1.4.1) strictly NEWER (+60s) Workshop hotfix DOES update InGame.dll
-    byte[] hotfixWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-HOTFIX-NEWER-WORKSHOP-1_4_1-INGAME");
+    // A2. Same-version (1.4.2) strictly NEWER (+60s) Workshop hotfix DOES update InGame.dll
+    byte[] hotfixWsBytes = System.Text.Encoding.UTF8.GetBytes("MZ-HOTFIX-NEWER-WORKSHOP-1_4_2-INGAME");
     File.WriteAllBytes(srcInGamePath, hotfixWsBytes);
     File.SetLastWriteTimeUtc(srcInGamePath, nowUtc.AddSeconds(60));
     var hotfixBootRes = PendingOpsApplier.ApplyIfPending(gameDir);
-    Assert(hotfixBootRes.Ok, "PendingOpsApplier failed during newer 1.4.1 hotfix check");
+    Assert(hotfixBootRes.Ok, "PendingOpsApplier failed during newer 1.4.2 hotfix check");
     Assert(File.ReadAllBytes(dstInGamePath).SequenceEqual(hotfixWsBytes),
-        "Newer (+60s) 1.4.1 Workshop hotfix failed to update InGame.dll!");
+        "Newer (+60s) 1.4.2 Workshop hotfix failed to update InGame.dll!");
 }
 finally
 {
@@ -1369,15 +1380,15 @@ Console.WriteLine("WORKSHOP_SELF_SKIP_AND_AUTOUPDATE_CSHARP_OK");
     def test_v100_unified_version_and_hotkey_conflict_cfg_pinning_python_csharp_ui(self) -> None:
         from fanchen_mm.server import APP_VERSION
 
-        # 8a. Unified 1.4.1 / v1.4.1 version strings across Python, C# .csproj, Plugin.cs, ModManagerModalHost.cs, Web, & README
-        self.assertEqual(fanchen_mm.__version__, "1.4.1")
-        self.assertEqual(APP_VERSION, "1.4.1")
+        # 8a. Unified 1.4.2 / v1.4.2 version strings across Python, C# .csproj, Plugin.cs, ModManagerModalHost.cs, Web, & README
+        self.assertEqual(fanchen_mm.__version__, "1.4.2")
+        self.assertEqual(APP_VERSION, "1.4.2")
 
         plugin_cs = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "Plugin.cs").read_text(encoding="utf-8")
-        self.assertIn('PluginVersion = "1.4.1"', plugin_cs)
+        self.assertIn('PluginVersion = "1.4.2"', plugin_cs)
 
         modal_cs = (INGAME_SRC_DIR / "FanChenModManager.InGame" / "UI" / "ModManagerModalHost.cs").read_text(encoding="utf-8")
-        self.assertIn('"凡尘模组盒子 v1.4.1"', modal_cs)
+        self.assertIn('"凡尘模组盒子 v1.4.2"', modal_cs)
         self.assertNotIn("凡尘模组盒子 v2.0", modal_cs)
         self.assertNotIn("v2.0.0", modal_cs)
 
@@ -1387,15 +1398,15 @@ Console.WriteLine("WORKSHOP_SELF_SKIP_AND_AUTOUPDATE_CSHARP_OK");
             "FanChenRestartHelper/FanChenRestartHelper.csproj",
         ):
             csproj_txt = (INGAME_SRC_DIR / csproj_rel).read_text(encoding="utf-8")
-            self.assertIn("<Version>1.4.1</Version>", csproj_txt, f"{csproj_rel} must declare <Version>1.4.1</Version>")
+            self.assertIn("<Version>1.4.2</Version>", csproj_txt, f"{csproj_rel} must declare <Version>1.4.2</Version>")
 
         index_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("v1.4.1", index_html)
+        self.assertIn("v1.4.2", index_html)
         self.assertNotIn("v2.0.0", index_html)
         self.assertNotIn("v2.1.0", index_html)
 
         readme_md = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("v1.4.1", readme_md.splitlines()[0])
+        self.assertIn("v1.4.2", readme_md.splitlines()[0])
         self.assertNotIn("v2.0", readme_md)
         self.assertNotIn("2.0.0", readme_md)
         self.assertNotIn("2.1.0", readme_md)
@@ -1565,6 +1576,1672 @@ Console.WriteLine("CSHARP_HOTKEY_CFG_PIN_AND_CLEAR_OK");
                 any(c.get("id") == "hotkey:F8" for c in py_after_none),
                 f"Python conflicts.py should clear hotkey:F8 after setting ToggleHotkey = None: {py_after_none}",
             )
+
+    def test_hotkey_conflict_without_configurable_cfg_omits_open_cfg_hotkey_autofix(self) -> None:
+        """When conflicting mods hardcode a hotkey with no .cfg entry, omit misleading open_cfg_hotkey auto_fix."""
+        from fanchen_mm.models import ModInfo
+
+        with SyntheticWorkspace() as ws:
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+            cfg_dir = ws.game_dir / "BepInEx" / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            # Write a .cfg that intentionally exposes NO hotkey key (only non-hotkey settings)
+            (cfg_dir / "com.yanling.mod.cfg").write_text(
+                "[General]\nEnableDialog = true\nTimeoutSeconds = 30\n",
+                encoding="utf-8",
+            )
+
+            rules = load_rules(paths=paths)
+            mod_yanling = ModInfo(
+                id="3837637669",
+                name="言灵 · 重生怎能没系统",
+                source="workshop",
+                workshop_id="3837637669",
+                mod_type="bepinex_payload",
+                enabled=True,
+                deployed=True,
+                rule_id="3837637669",
+                plugin_dirs=["YanLing"],
+                dll_files=["YanLing.dll"],
+                cfg_files=["com.yanling.mod.cfg"],
+                hotkeys=["F8"],
+            )
+            mod_xiange = ModInfo(
+                id="3860456011",
+                name="[贤哥]修改器",
+                source="workshop",
+                workshop_id="3860456011",
+                mod_type="bepinex_zip",
+                enabled=True,
+                deployed=True,
+                rule_id="XianGeTrainer",
+                plugin_dirs=["WorldApartTrainer"],
+                dll_files=["WorldApartTrainer.dll"],
+                cfg_files=[],
+                hotkeys=["F8"],
+            )
+
+            # 1. Hardcoded F8 (neither .cfg exposes any hotkey key) -> NO open_cfg_hotkey auto_fix!
+            conflicts = [c.to_dict() for c in analyze_conflicts([mod_yanling, mod_xiange], paths, rules)]
+            hk = next((c for c in conflicts if c.get("id") == "hotkey:F8"), None)
+            self.assertIsNotNone(hk, f"Expected hotkey:F8 conflict, got: {conflicts}")
+            assert hk is not None
+            self.assertIsNone(hk.get("auto_fix"), f"Hardcoded hotkey must NOT emit open_cfg_hotkey auto_fix: {hk}")
+            self.assertEqual(hk.get("auto_fixes"), [])
+            self.assertEqual(hk.get("auto_fix_options"), [])
+            self.assertIn("共用 F8 且未开放改键", hk.get("description", ""))
+            self.assertIn("插件未提供 F8 改键配置", hk.get("remediation", ""))
+            self.assertIn("停用其一", hk.get("remediation", ""))
+            self.assertNotIn("点击「修改快捷键」", hk.get("remediation", ""))
+
+            # 2. Once a real configurable hotkey key IS present in .cfg, open_cfg_hotkey auto_fix MUST return!
+            (cfg_dir / "com.yanling.mod.cfg").write_text(
+                "[General]\nEnableDialog = true\nFeedbackHotkey = F8\n",
+                encoding="utf-8",
+            )
+            conflicts2 = [c.to_dict() for c in analyze_conflicts([mod_yanling, mod_xiange], paths, rules)]
+            hk2 = next((c for c in conflicts2 if c.get("id") == "hotkey:F8"), None)
+            self.assertIsNotNone(hk2)
+            assert hk2 is not None
+            fix2 = hk2.get("auto_fix") or {}
+            self.assertEqual(fix2.get("kind"), "open_cfg_hotkey")
+            self.assertEqual((fix2.get("params") or {}).get("cfg_file"), "com.yanling.mod.cfg")
+            self.assertEqual((fix2.get("params") or {}).get("cfg_section"), "General")
+            self.assertEqual((fix2.get("params") or {}).get("cfg_key"), "FeedbackHotkey")
+
+    # ------------------------------------------------------------------
+    # 9. Complete Uninstall Hygiene, Anti-Loss Standalone .bat, Desktop API, & C# Anti-Resurrection / 4KB PE Fast-Reject (#524)
+    # ------------------------------------------------------------------
+    def _seed_full_manager_remnants_and_user_data(self, game_dir: Path, appdata_dir: Path) -> dict[str, Path]:
+        """Seed all FanChenModManager artifacts + user saves, BepInEx baseline, and another mod."""
+        (game_dir / "WorldApart.exe").write_bytes(b"MZ-WORLDAPART-EXE")
+        (game_dir / "GameAssembly.dll").write_bytes(b"MZ-GAMEASSEMBLY-DLL" * 64)
+        (game_dir / "winhttp.dll").write_bytes(b"MZ-WINHTTP-BASELINE")
+        (game_dir / "doorstop_config.ini").write_text("[General]\r\nenabled = true\r\n", encoding="utf-8")
+        (game_dir / "dotnet").mkdir(parents=True, exist_ok=True)
+        (game_dir / "dotnet" / "coreclr.dll").write_bytes(b"MZ-CORECLR")
+        (game_dir / "BepInEx" / "core").mkdir(parents=True, exist_ok=True)
+        (game_dir / "BepInEx" / "core" / "BepInEx.Unity.IL2CPP.dll").write_bytes(b"MZ-BEPINEX-CORE")
+
+        # Preserved user data & third-party mod
+        other_mod = game_dir / "BepInEx" / "plugins" / "YanLing" / "YanLing.dll"
+        other_mod.parent.mkdir(parents=True, exist_ok=True)
+        other_mod.write_bytes(b"MZ-THIRD-PARTY-MOD-MUST-SURVIVE")
+
+        user_save = appdata_dir / "StorageV1" / "slot_01.sav"
+        user_save.parent.mkdir(parents=True, exist_ok=True)
+        user_save.write_bytes(b"PLAYER-SAVE-DATA-MUST-SURVIVE")
+
+        # Manager remnants to be 100% wiped
+        remnants: dict[str, Path] = {
+            "patcher_dir": game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher",
+            "stray_patcher": game_dir / "BepInEx" / "patchers" / "FanChenModManager.OldPatcher.dll.disabled",
+            "ingame_dir": game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame",
+            "stray_plugin": game_dir / "BepInEx" / "plugins" / "FanChenModManager.Legacy.dll",
+            "helper_dir": game_dir / "BepInEx" / "cache" / "FanChenRestartHelper",
+            "cache_mgr": game_dir / "BepInEx" / "cache" / "FanChenModManager",
+            "cache_data": game_dir / "BepInEx" / "cache" / "FanChenModManagerData",
+            "cfg_dir": game_dir / "BepInEx" / "config" / "FanChenModManager",
+            "bridge_json": game_dir / "BepInEx" / "config" / "FanChenModManager.bridge.json",
+            "catalog_json": game_dir / "BepInEx" / "config" / "FanChenModManager.catalog.json",
+            "pending_json": game_dir / "BepInEx" / "config" / "FanChenModManager.pending_ops.json",
+            "rules_json": game_dir / "BepInEx" / "config" / "FanChenModManager.rules.json",
+            "ingame_cfg": game_dir / "BepInEx" / "config" / "com.fanchen.modmanager.ingame.cfg",
+            "appdata_mgr": appdata_dir / "FanChenModManagerData",
+            "appdata_override": appdata_dir / "Mods" / "_fanchen_override",
+            "appdata_merged": appdata_dir / "Mods" / "__FanChenMergedOverride",
+        }
+        (remnants["patcher_dir"] / "FanChenModManager.Patcher.dll").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["patcher_dir"] / "FanChenModManager.Patcher.dll").write_bytes(b"MZ-PATCHER")
+        remnants["stray_patcher"].write_bytes(b"MZ-STRAY-PATCHER")
+        (remnants["ingame_dir"] / "FanChenModManager.InGame.dll").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["ingame_dir"] / "FanChenModManager.InGame.dll").write_bytes(b"MZ-INGAME")
+        remnants["stray_plugin"].write_bytes(b"MZ-STRAY-PLUGIN")
+        (remnants["helper_dir"] / "FanChenRestartHelper.dll").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["helper_dir"] / "FanChenRestartHelper.dll").write_bytes(b"MZ-HELPER")
+        (remnants["cache_mgr"] / "rules.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["cache_mgr"] / "rules.json").write_text("{}", encoding="utf-8")
+        (remnants["cache_data"] / "state.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["cache_data"] / "state.json").write_text("{}", encoding="utf-8")
+        (remnants["cfg_dir"] / "extra.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["cfg_dir"] / "extra.json").write_text("{}", encoding="utf-8")
+        remnants["bridge_json"].write_text("{}", encoding="utf-8")
+        remnants["catalog_json"].write_text("{}", encoding="utf-8")
+        remnants["pending_json"].write_text("{}", encoding="utf-8")
+        remnants["rules_json"].write_text("{}", encoding="utf-8")
+        remnants["ingame_cfg"].write_text("[General]\nHotkey = F9\n", encoding="utf-8")
+        (remnants["appdata_mgr"] / "manager_state.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["appdata_mgr"] / "manager_state.json").write_text("{}", encoding="utf-8")
+        (remnants["appdata_override"] / "mod.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["appdata_override"] / "mod.json").write_text("{}", encoding="utf-8")
+        (remnants["appdata_merged"] / "mod.json").parent.mkdir(parents=True, exist_ok=True)
+        (remnants["appdata_merged"] / "mod.json").write_text("{}", encoding="utf-8")
+
+        return {
+            **remnants,
+            "_preserved_mod": other_mod,
+            "_preserved_save": user_save,
+            "_preserved_bep": game_dir / "BepInEx" / "core" / "BepInEx.Unity.IL2CPP.dll",
+            "_preserved_winhttp": game_dir / "winhttp.dll",
+        }
+
+    def test_install_ingame_ps1_uninstall_full_wipe_and_standalone_bat_generation(self) -> None:
+        ps_script = PROJECT_ROOT / "tools" / "install_ingame.ps1"
+        ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        self.assertTrue(ps_script.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="fanchen_ps1_uninst_") as tmp_str:
+            tmp_root = Path(tmp_str)
+            game_dir = tmp_root / "A1"
+            appdata_dir = tmp_root / "AppData"
+            game_dir.mkdir(parents=True, exist_ok=True)
+            appdata_dir.mkdir(parents=True, exist_ok=True)
+
+            seeded = self._seed_full_manager_remnants_and_user_data(game_dir, appdata_dir)
+
+            # 1) Install via install_ingame.ps1 -> must write BepInEx\卸载凡尘模组盒子.bat
+            proc_inst = subprocess.run(
+                [
+                    str(ps_exe),
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps_script),
+                    "-Mode",
+                    "Install",
+                    "-GameRoot",
+                    str(game_dir),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc_inst.returncode, 0, f"Install failed:\n{proc_inst.stdout}\n{proc_inst.stderr}")
+            standalone_bat = game_dir / "BepInEx" / "卸载凡尘模组盒子.bat"
+            self.assertTrue(standalone_bat.is_file(), "install_ingame.ps1 -Mode Install must write BepInEx\\卸载凡尘模组盒子.bat")
+
+            # Verify strict UTF-8 no-BOM + CRLF + ASCII top + pause on generated standalone bat
+            raw_bat = standalone_bat.read_bytes()
+            self.assertFalse(raw_bat.startswith(b"\xef\xbb\xbf"), "Standalone bat must NOT have UTF-8 BOM")
+            self.assertIn(b"\r\n", raw_bat, "Standalone bat must use CRLF")
+            self.assertEqual(raw_bat.replace(b"\r\n", b"").count(b"\n"), 0, "Standalone bat must have zero stray LF")
+            bat_text = raw_bat.decode("utf-8")
+            top3 = "\n".join(bat_text.splitlines()[:3])
+            self.assertTrue(top3.isascii(), f"Top 3 lines must be pure ASCII: {top3!r}")
+            self.assertIn("pause", bat_text.lower())
+            self.assertNotIn("workshop\\content\\4209920", bat_text.lower())
+
+            # 2) Uninstall via install_ingame.ps1 -Mode Uninstall -GameRoot ... -AppDataRoot ...
+            proc_uninst = subprocess.run(
+                [
+                    str(ps_exe),
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ps_script),
+                    "-Mode",
+                    "Uninstall",
+                    "-GameRoot",
+                    str(game_dir),
+                    "-AppDataRoot",
+                    str(appdata_dir),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc_uninst.returncode, 0, f"Uninstall failed:\n{proc_uninst.stdout}\n{proc_uninst.stderr}")
+            self.assertIn("3863786193", proc_uninst.stdout, "Uninstall must remind user to unsubscribe on Steam Workshop")
+
+            for key, path_obj in seeded.items():
+                if key.startswith("_preserved_"):
+                    self.assertTrue(path_obj.exists(), f"Uninstall damaged preserved user artifact `{key}`: {path_obj}")
+                else:
+                    self.assertFalse(path_obj.exists(), f"Uninstall left remnant `{key}` behind: {path_obj}")
+            self.assertFalse(standalone_bat.exists(), "install_ingame.ps1 Uninstall must also remove BepInEx\\卸载凡尘模组盒子.bat")
+
+    def test_standalone_uninstaller_bat_real_cmd_execution_and_self_delete(self) -> None:
+        from fanchen_mm.deployer import render_standalone_uninstaller_bat_bytes, write_standalone_uninstaller_bat
+
+        raw = render_standalone_uninstaller_bat_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "render_standalone_uninstaller_bat_bytes must NOT include BOM")
+        self.assertIn(b"\r\n", raw)
+        self.assertEqual(raw.replace(b"\r\n", b"").count(b"\n"), 0, "Standalone bat contains lone LF")
+        bat_txt = raw.decode("utf-8")
+        self.assertTrue("\n".join(bat_txt.splitlines()[:3]).isascii())
+        for word in FORBIDDEN_AUDIENCE_WORDS:
+            self.assertNotIn(word, bat_txt)
+
+        # Execute real cmd.exe /d /c against an isolated temp game dir with ZERO Workshop folder
+        with tempfile.TemporaryDirectory(prefix="fanchen_cmd_uninst_") as tmp_str:
+            tmp_root = Path(tmp_str)
+            game_dir = tmp_root / "A1"
+            appdata_dir = tmp_root / "AppData"
+            game_dir.mkdir(parents=True, exist_ok=True)
+            appdata_dir.mkdir(parents=True, exist_ok=True)
+
+            seeded = self._seed_full_manager_remnants_and_user_data(game_dir, appdata_dir)
+            bat_path = write_standalone_uninstaller_bat(game_dir)
+            self.assertIsNotNone(bat_path)
+            assert bat_path is not None
+            self.assertTrue(bat_path.is_file())
+
+            proc = subprocess.run(
+                ["cmd.exe", "/d", "/c", str(bat_path), "--yes", "--appdata", str(appdata_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Standalone bat failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("已彻底卸载", proc.stdout)
+            self.assertIn("3863786193", proc.stdout)
+            self.assertFalse(bat_path.exists(), "Standalone uninstaller must cleanly self-delete on success")
+
+            for key, path_obj in seeded.items():
+                if key.startswith("_preserved_"):
+                    self.assertTrue(path_obj.exists(), f"Standalone bat damaged preserved artifact `{key}`: {path_obj}")
+                else:
+                    self.assertFalse(path_obj.exists(), f"Standalone bat left remnant `{key}`: {path_obj}")
+
+    def test_desktop_api_ingame_uninstall_and_disabled_deploy_never_rewrites_bridge_or_catalog(self) -> None:
+        import threading
+        import urllib.request
+        from fanchen_mm.server import create_app
+
+        with SyntheticWorkspace() as ws:
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+            seeded = self._seed_full_manager_remnants_and_user_data(ws.game_dir, ws.appdata_dir)
+            # Deploy first with enable_ingame_ui=True -> must land BepInEx\卸载凡尘模组盒子.bat
+            init_state = load_state(paths)
+            init_state["enable_ingame_ui"] = True
+            save_state(paths, init_state)
+            dep_on = deploy_mods(paths, scan_all_mods(paths, state=init_state, rules=load_rules(paths=paths)), init_state)
+            self.assertTrue(dep_on.success, dep_on.to_dict())
+            self.assertTrue((ws.game_dir / "BepInEx" / "卸载凡尘模组盒子.bat").is_file())
+
+            # Call real HTTP POST /api/ingame/uninstall on an ephemeral local port
+            httpd = create_app(paths=paths, host="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/ingame/uninstall",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=5)
+
+            self.assertTrue(payload.get("ok"), f"/api/ingame/uninstall failed: {payload}")
+            self.assertTrue(payload.get("success"))
+            self.assertFalse(payload.get("enabled"))
+            self.assertFalse(payload.get("installed"))
+            self.assertEqual(payload.get("remaining_files"), [])
+            self.assertEqual(payload.get("failed_paths"), [])
+
+            for key, path_obj in seeded.items():
+                if key.startswith("_preserved_"):
+                    self.assertTrue(path_obj.exists(), f"/api/ingame/uninstall damaged `{key}`: {path_obj}")
+                else:
+                    self.assertFalse(path_obj.exists(), f"/api/ingame/uninstall left remnant `{key}`: {path_obj}")
+            self.assertFalse((ws.game_dir / "BepInEx" / "卸载凡尘模组盒子.bat").exists())
+
+            # Subsequent deploy_mods with enable_ingame_ui=False MUST NOT rewrite bridge.json, catalog.json, or cache/FanChenModManager!
+            state_off = load_state(paths)
+            self.assertFalse(state_off.get("enable_ingame_ui"))
+            dep_off = deploy_mods(paths, scan_all_mods(paths, state=state_off, rules=load_rules(paths=paths)), state_off)
+            self.assertTrue(dep_off.success, dep_off.to_dict())
+            self.assertFalse((ws.game_dir / "BepInEx" / "config" / "FanChenModManager.bridge.json").exists())
+            self.assertFalse((ws.game_dir / "BepInEx" / "config" / "FanChenModManager.catalog.json").exists())
+            self.assertFalse((ws.game_dir / "BepInEx" / "cache" / "FanChenModManager").exists())
+            self.assertFalse((ws.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame").exists())
+            self.assertFalse((ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher").exists())
+
+    def test_csharp_anti_resurrection_and_pe_4kb_clr_fast_reject(self) -> None:
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_524_cs_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "Goal524CSharpHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            program_cs = r"""using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("GOAL524_HARNESS ASSERT FAILED: " + msg);
+}
+
+string gameDir = args[0];
+string workshopDir = args[1];
+string appDataDir = args[2];
+string dataDir = args[3];
+
+// 1) Anti-Resurrection: seed Workshop self-package (v1.5.0) while dstInGame does NOT exist!
+string selfWs = Path.Combine(workshopDir, "3863786193");
+string srcInGameDir = Path.Combine(selfWs, "fanchen_mm", "prebuilt", "plugins", "FanChenModManager.InGame");
+string srcPatcherDir = Path.Combine(selfWs, "fanchen_mm", "prebuilt", "patchers", "FanChenModManager.Patcher");
+Directory.CreateDirectory(srcInGameDir);
+Directory.CreateDirectory(srcPatcherDir);
+File.WriteAllText(Path.Combine(selfWs, "fanchen_manager_self.json"), "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"1.5.0\"}");
+File.WriteAllBytes(Path.Combine(srcInGameDir, "FanChenModManager.InGame.dll"), Encoding.UTF8.GetBytes("MZ-WS-V150-INGAME"));
+File.WriteAllBytes(Path.Combine(srcPatcherDir, "FanChenModManager.Patcher.dll"), Encoding.UTF8.GetBytes("MZ-WS-V150-PATCHER"));
+
+// Ensure installed InGame.dll is ABSENT (user uninstalled it), while old Patcher.dll & version stamp remain
+string dstInGame = Path.Combine(gameDir, "BepInEx", "plugins", "FanChenModManager.InGame", "FanChenModManager.InGame.dll");
+string dstPatcher = Path.Combine(gameDir, "BepInEx", "patchers", "FanChenModManager.Patcher", "FanChenModManager.Patcher.dll");
+string verFile = Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager", "installed_self_version.txt");
+Directory.CreateDirectory(Path.GetDirectoryName(dstPatcher)!);
+Directory.CreateDirectory(Path.GetDirectoryName(verFile)!);
+File.WriteAllBytes(dstPatcher, Encoding.UTF8.GetBytes("MZ-OLD-PATCHER"));
+File.WriteAllText(verFile, "1.4.2\n");
+if (File.Exists(dstInGame)) File.Delete(dstInGame);
+
+var sp = StandalonePaths.FromGameRoot(gameDir, appDataDir, workshopDir, null, dataDir);
+var resHigher = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: true);
+Assert(!File.Exists(dstInGame), "REGRESSION: WorkshopSelfAutoUpdater resurrected deleted InGame.dll on higher version!");
+
+// Same-version check (1.4.2 == 1.4.2) must also NEVER resurrect deleted InGame.dll
+File.WriteAllText(Path.Combine(selfWs, "fanchen_manager_self.json"), "{\"self_package\":true,\"app\":\"FanChenModManager\",\"version\":\"1.4.2\"}");
+var resSame = WorkshopSelfAutoUpdater.TryAutoUpdateFromWorkshop(sp, isInProcessPreloader: true);
+Assert(!File.Exists(dstInGame), "REGRESSION: WorkshopSelfAutoUpdater resurrected deleted InGame.dll on same version!");
+
+// 2) PE 4KB CLR Header Fast-Reject: craft a valid 6MB native PE32+ DLL (CLR DataDirectory[14] == 0)
+//    with a decoy "BepInEx.Unity.IL2CPP" ASCII string buried at offset 2MB.
+//    Because CLR header is 0, 4KB fast-reject MUST immediately classify it as Native/non-BepInEx!
+string nativeModDir = Path.Combine(workshopDir, "3999000001");
+Directory.CreateDirectory(nativeModDir);
+string nativeDllPath = Path.Combine(nativeModDir, "huge_native_cuda_runtime.dll");
+byte[] peBuf = new byte[6 * 1024 * 1024];
+peBuf[0] = (byte)'M'; peBuf[1] = (byte)'Z';
+int peOff = 0x80;
+BitConverter.GetBytes(peOff).CopyTo(peBuf, 0x3C);
+peBuf[peOff + 0] = (byte)'P'; peBuf[peOff + 1] = (byte)'E'; peBuf[peOff + 2] = 0; peBuf[peOff + 3] = 0;
+// COFF header (20 bytes): Machine = AMD64 (0x8664), SizeOfOptionalHeader = 0xF0
+BitConverter.GetBytes((ushort)0x8664).CopyTo(peBuf, peOff + 4);
+BitConverter.GetBytes((ushort)0x00F0).CopyTo(peBuf, peOff + 20);
+// Optional header PE32+ magic = 0x020B; NumberOfRvaAndSizes = 16 at optOff + 108; DataDirectory[14] (CLR) at optOff + 112 + 14*8 = optOff + 224 (all zeros!)
+int optOff = peOff + 24;
+BitConverter.GetBytes((ushort)0x020B).CopyTo(peBuf, optOff);
+BitConverter.GetBytes((uint)16).CopyTo(peBuf, optOff + 108);
+// Plant decoy marker at 2MB — if scanner didn't fast-reject on 4KB CLR header, it would misclassify!
+Encoding.ASCII.GetBytes("BepInEx.Unity.IL2CPP.BasePlugin").CopyTo(peBuf, 2 * 1024 * 1024);
+File.WriteAllBytes(nativeDllPath, peBuf);
+
+DllPeClassification peKind = StandaloneModScanner.ClassifyDllPeFile(nativeDllPath);
+Assert(peKind == DllPeClassification.NonBepInExRuntime,
+    "4KB PE CLR fast-reject failed: native PE32+ DLL without CLR header was misclassified as " + peKind);
+
+Console.WriteLine("GOAL524_CSHARP_ANTI_RESURRECTION_AND_PE4KB_OK");
+"""
+            (tmp_dir / "Program.cs").write_text(program_cs, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "Goal524CSharpHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(ws.game_dir),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Goal524 C# harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("GOAL524_CSHARP_ANTI_RESURRECTION_AND_PE4KB_OK", proc.stdout)
+
+    # ------------------------------------------------------------------
+    # 10. Red-Team #539/#541 Regression Guards:
+    #     (1) C# WriteStandaloneUninstallBat real cmd.exe under Spaces + Chinese path + self-delete
+    #     (2) InGameStateStore canonical "ugc_winners" persistence (zero "ugc_per_npc_overrides" writes) & rescan round-trip
+    #     (3) IsManagedOrSyntheticPeHeader signed-int overflow guard (e_lfanew = 0x7FFFFFF0 / 0x7FFFFFE6 / 0x7FFFFFFF / -1)
+    # ------------------------------------------------------------------
+    def test_csharp_standalone_uninstaller_bat_spaces_chinese_path_real_cmd_self_delete(self) -> None:
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="fanchen_541_sp_") as tmp_str:
+            tmp_root = Path(tmp_str)
+            game_dir = tmp_root / "Program Files (x86)" / "中文 游戏"
+            appdata_dir = tmp_root / "AppData 中文"
+            game_dir.mkdir(parents=True, exist_ok=True)
+            appdata_dir.mkdir(parents=True, exist_ok=True)
+
+            seeded = self._seed_full_manager_remnants_and_user_data(game_dir, appdata_dir)
+
+            # Generate BepInEx\卸载凡尘模组盒子.bat via C# StandaloneFullDeployer.WriteStandaloneUninstallBat
+            harness_dir = tmp_root / "cs_bat_harness"
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (harness_dir / "CsBatGenHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (harness_dir / "Program.cs").write_text(
+                r"""using System;
+using FanChenModManager.Shared;
+
+string batPath = StandaloneFullDeployer.WriteStandaloneUninstallBat(args[0]);
+Console.WriteLine("BAT_GENERATED=" + batPath);
+""",
+                encoding="utf-8",
+            )
+            gen_proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(harness_dir / "CsBatGenHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(game_dir),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(gen_proc.returncode, 0, f"C# WriteStandaloneUninstallBat failed:\n{gen_proc.stdout}\n{gen_proc.stderr}")
+
+            bat_path = game_dir / "BepInEx" / "卸载凡尘模组盒子.bat"
+            self.assertTrue(bat_path.is_file(), f"C# WriteStandaloneUninstallBat did not create {bat_path}")
+
+            # Verify UTF-8 no BOM, strict CRLF, pure ASCII top 3 lines, pause on error
+            raw = bat_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "C# standalone .bat must NOT have UTF-8 BOM")
+            self.assertIn(b"\r\n", raw, "C# standalone .bat must use Windows CRLF")
+            self.assertEqual(raw.replace(b"\r\n", b"").count(b"\n"), 0, "C# standalone .bat contains lone LF")
+            bat_text = raw.decode("utf-8")
+            self.assertTrue("\n".join(bat_text.splitlines()[:3]).isascii(), "Top 3 lines of C# .bat must be pure ASCII")
+            self.assertIn("pause", bat_text.lower())
+
+            # Execute real cmd.exe /d /c against Program Files (x86)\中文 游戏\BepInEx\卸载凡尘模组盒子.bat
+            cmd_line = f'cmd.exe /d /c ""{bat_path}" --yes --appdata "{appdata_dir}""'
+            proc = subprocess.run(
+                cmd_line,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"C# standalone bat failed under spaces+Chinese path:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+
+            # Wait briefly in case self-delete runs via detached helper
+            deadline = time.monotonic() + 5.0
+            while bat_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+            self.assertFalse(bat_path.exists(), f"BAT_STILL_EXISTS=True under spaces+Chinese path: {bat_path}")
+            for key, path_obj in seeded.items():
+                if key.startswith("_preserved_"):
+                    self.assertTrue(path_obj.exists(), f"C# standalone bat damaged preserved artifact `{key}`: {path_obj}")
+                else:
+                    self.assertFalse(path_obj.exists(), f"C# standalone bat left remnant `{key}` behind: {path_obj}")
+
+    def test_ingame_state_store_live_avatar_winner_uses_canonical_ugc_winners_key(self) -> None:
+        from fanchen_mm.scanner import get_ugc_overlaps
+
+        store_cs_path = INGAME_SRC_DIR / "FanChenModManager.InGame" / "Services" / "InGameStateStore.cs"
+        self.assertTrue(store_cs_path.is_file())
+        store_cs = store_cs_path.read_text(encoding="utf-8")
+
+        # 1. Static source guard: canonical "ugc_winners" MUST be written, and ZERO WRITES to ghost key "ugc_per_npc_overrides"
+        #    (allows legacy one-way migration read + state.Remove("ugc_per_npc_overrides") cleanup)
+        self.assertIn('"ugc_winners"', store_cs, 'InGameStateStore.cs must write canonical "ugc_winners" key')
+        ghost_write_hits = re.findall(r'\[\s*"ugc_per_npc_overrides"\s*\]\s*=', store_cs) + re.findall(
+            r'\.Add\(\s*"ugc_per_npc_overrides"', store_cs
+        )
+        self.assertEqual(
+            ghost_write_hits,
+            [],
+            f'InGameStateStore.cs must NEVER write ghost key "ugc_per_npc_overrides": {ghost_write_hits}',
+        )
+        # Verify helper GetCanonicalUgcWinnersObject binds canonical "ugc_winners", and all 3 live avatar methods use it
+        helper_idx = store_cs.find("GetCanonicalUgcWinnersObject")
+        if helper_idx >= 0:
+            helper_def_idx = store_cs.find("private static JsonObject GetCanonicalUgcWinnersObject")
+            if helper_def_idx >= 0:
+                self.assertIn('"ugc_winners"', store_cs[helper_def_idx : helper_def_idx + 800])
+        for method_name in (
+            "SelectUgcWinnerLiveOrPersist",
+            "ClearNpcAvatarToVanillaLiveOrPersist",
+            "ApplyAllPriorityAvatarsLive",
+        ):
+            idx = store_cs.find(method_name)
+            self.assertGreater(idx, 0, f"Missing method {method_name} in InGameStateStore.cs")
+            snippet = store_cs[idx : idx + 2800]
+            self.assertTrue(
+                ('"ugc_winners"' in snippet) or ("GetCanonicalUgcWinnersObject" in snippet),
+                f'{method_name} must persist via canonical "ugc_winners" / GetCanonicalUgcWinnersObject',
+            )
+
+        # 2. Runtime C# + Python rescan round-trip: canonical "ugc_winners" survives full rescan on BOTH engines
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_541_ugc_") as tmp_str:
+            # Seed two overlapping native_ugc mods touching spaces/10005/npc_100000
+            for mod_id, title in (("3900000001", "立绘包甲"), ("3900000002", "立绘包乙")):
+                mdir = ws.workshop_dir / mod_id
+                npc_dir = mdir / "spaces" / "10005" / "npc_100000"
+                npc_dir.mkdir(parents=True, exist_ok=True)
+                (mdir / "mod.json").write_text(
+                    json.dumps({"schemaVersion": 1, "modId": f"ugc_{mod_id}", "name": title, "version": "1.0.0"}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (npc_dir / "portrait.png").write_bytes(b"\x89PNG\r\n\x1a\nMOCK")
+
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+            state = load_state(paths)
+            state["enabled_mods"]["3900000001"] = True
+            state["enabled_mods"]["3900000002"] = True
+            state["ugc_priority"] = ["3900000001", "3900000002"]
+            state["ugc_winners"] = {"spaces/10005/npc_100000": "3900000002"}
+            save_state(paths, state)
+
+            # Verify manager_state.json uses canonical "ugc_winners" and NOT "ugc_per_npc_overrides"
+            state_disk = json.loads((ws.manager_data_dir / "manager_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_disk.get("ugc_winners", {}).get("spaces/10005/npc_100000"), "3900000002")
+            self.assertNotIn("ugc_per_npc_overrides", state_disk)
+
+            # Python rescan preserves winner 3900000002 despite priority order putting 3900000001 first
+            py_rules = load_rules(paths=paths)
+            py_mods = scan_all_mods(paths, state=load_state(paths), rules=py_rules)
+            py_ov = get_ugc_overlaps(py_mods, load_state(paths), py_rules)
+            target_ov = next((o for o in py_ov.get("overlaps", []) if o.get("target_key") == "spaces/10005/npc_100000"), None)
+            self.assertIsNotNone(target_ov, f"Python scanner missed overlap: {py_ov}")
+            assert target_ov is not None
+            self.assertEqual(target_ov.get("effective_winner_mod_id"), "3900000002")
+
+            # C# StandaloneModScanner.ScanFullCatalogSnapshot rescan ALSO preserves winner 3900000002
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "UgcWinnersRoundtripHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.Linq;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("UGC_WINNERS_HARNESS FAILED: " + msg);
+}
+
+var sp = StandalonePaths.FromGameRoot(args[0], args[2], args[1], null, args[3]);
+var snap = StandaloneModScanner.ScanFullCatalogSnapshot(sp);
+var ov = snap.UgcOverlaps.Overlaps.FirstOrDefault(o => o.TargetKey == "spaces/10005/npc_100000");
+Assert(ov != null, "Expected spaces/10005/npc_100000 overlap in C# rescan");
+Assert(ov!.EffectiveWinnerModId == "3900000002", "Expected canonical ugc_winners winner 3900000002, got: " + ov.EffectiveWinnerModId);
+Assert(snap.UgcOverlaps.PerNpcOverrides.TryGetValue("spaces/10005/npc_100000", out string? w) && w == "3900000002",
+    "Expected PerNpcOverrides['spaces/10005/npc_100000'] == 3900000002");
+Console.WriteLine("CSHARP_UGC_WINNERS_CANONICAL_ROUNDTRIP_OK");
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "UgcWinnersRoundtripHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(ws.game_dir),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"UgcWinnersRoundtripHarness failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("CSHARP_UGC_WINNERS_CANONICAL_ROUNDTRIP_OK", proc.stdout)
+
+    def test_pe_4kb_clr_header_signed_int_overflow_e_lfanew_safe_false(self) -> None:
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="fanchen_541_pe_ovf_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "PeOverflowHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.IO;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("PE_OVERFLOW_HARNESS FAILED: " + msg);
+}
+
+int[] hostileOffsets = new[] { 0x7FFFFFF0, 0x7FFFFFE6, 0x7FFFFFFF, unchecked((int)0xFFFFFFFF), int.MinValue };
+foreach (int badLfa in hostileOffsets)
+{
+    byte[] buf = new byte[8192];
+    buf[0] = (byte)'M';
+    buf[1] = (byte)'Z';
+    BitConverter.GetBytes(badLfa).CopyTo(buf, 0x3C);
+
+    bool isManaged = StandaloneModScanner.IsManagedOrSyntheticPeHeader(buf);
+    Assert(!isManaged, $"IsManagedOrSyntheticPeHeader must return false safely for e_lfanew=0x{badLfa:X8}");
+
+    string fpath = Path.Combine(args[0], $"hostile_{badLfa:X8}.dll");
+    File.WriteAllBytes(fpath, buf);
+    DllPeClassification cls = StandaloneModScanner.ClassifyDllPeFile(fpath);
+    Assert(cls == DllPeClassification.NonBepInExRuntime,
+        $"ClassifyDllPeFile must return NonBepInExRuntime for e_lfanew=0x{badLfa:X8}, got {cls}");
+}
+
+Console.WriteLine("PE_OVERFLOW_E_LFANEW_SAFE_FALSE_OK");
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "PeOverflowHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(tmp_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"PeOverflowHarness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("PE_OVERFLOW_E_LFANEW_SAFE_FALSE_OK", proc.stdout)
+
+    # ------------------------------------------------------------------
+    # 11. Option B (#555/#558): Preloader Initial Code-Mod Deployment Fallback,
+    #     v1.4.1 Stuck-State Self-Heal + Anti-Resurrection + Same-Dir Collision Guard,
+    #     and Missing Workshop Source Graceful Fallback
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_valid_bepinex_il2cpp_pe_bytes(marker_tag: bytes) -> bytes:
+        """Build a valid PE32+ DLL with non-zero CLR DataDirectory[14] and BepInEx.Unity.IL2CPP marker."""
+        buf = bytearray(8192)
+        buf[0:2] = b"MZ"
+        pe_off = 0x80
+        buf[0x3C:0x40] = pe_off.to_bytes(4, "little")
+        buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+        buf[pe_off + 4 : pe_off + 6] = (0x8664).to_bytes(2, "little")  # AMD64
+        buf[pe_off + 20 : pe_off + 22] = (0x00F0).to_bytes(2, "little")  # SizeOfOptionalHeader
+        opt_off = pe_off + 24
+        buf[opt_off : opt_off + 2] = (0x020B).to_bytes(2, "little")  # PE32+
+        buf[opt_off + 108 : opt_off + 112] = (16).to_bytes(4, "little")  # NumberOfRvaAndSizes
+        # DataDirectory[14] (CLR runtime header) at opt_off + 112 + 14*8 = opt_off + 224
+        clr_off = opt_off + 224
+        buf[clr_off : clr_off + 4] = (0x2008).to_bytes(4, "little")  # VirtualAddress != 0
+        buf[clr_off + 4 : clr_off + 8] = (0x0048).to_bytes(4, "little")  # Size != 0
+        payload = b"BepInEx.Unity.IL2CPP.BasePlugin\x00" + marker_tag
+        buf[0x400 : 0x400 + len(payload)] = payload
+        return bytes(buf)
+
+    def _populate_trainer_3849124280_direct_with_bundled_bepinex(self, workshop_dir: Path) -> Path:
+        """Create realistic 3849124280 (bepinex_direct) carrying duplicate BepInEx files & root clutter."""
+        mod_dir = workshop_dir / "3849124280"
+        plugin_dir = mod_dir / "BepInEx" / "plugins" / "WorldApartTrainer"
+        core_dir = mod_dir / "BepInEx" / "core"
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        core_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "WorldApartTrainer.dll").write_bytes(
+            self._build_valid_bepinex_il2cpp_pe_bytes(b"WORLDAPART_TRAINER_3849124280")
+        )
+        # Bundled duplicate BepInEx files & root clutter that MUST be stripped!
+        (mod_dir / "winhttp.dll").write_bytes(b"MZ-MOD-BUNDLED-WINHTTP-MUST-BE-STRIPPED")
+        (mod_dir / "doorstop_config.ini").write_text("[General]\nenabled = false\n", encoding="utf-8")
+        (core_dir / "0Harmony.dll").write_bytes(b"MZ-MOD-BUNDLED-0HARMONY-MUST-BE-STRIPPED")
+        (mod_dir / "安装说明.txt").write_text("请勿复制到游戏根目录\n", encoding="utf-8")
+        return mod_dir
+
+    def test_preloader_initial_code_mod_deploy_xiaoqiang_3849124280_e2e(self) -> None:
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_558_xiaoqiang_") as tmp_str:
+            self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+            paths = AppPaths(
+                steam_root=ws.steam_root,
+                game_dir=ws.game_dir,
+                workshop_dir=ws.workshop_dir,
+                appdata_dir=ws.appdata_dir,
+                manager_data_dir=ws.manager_data_dir,
+            )
+
+            # Seed pristine baseline winhttp.dll & doorstop_config.ini (NO FanChenRestartHelper run!)
+            orig_winhttp = b"MZ-PRISTINE-BASELINE-WINHTTP"
+            orig_doorstop = b"[General]\r\nenabled = true\r\n"
+            (ws.game_dir / "winhttp.dll").write_bytes(orig_winhttp)
+            (ws.game_dir / "doorstop_config.ini").write_bytes(orig_doorstop)
+            (ws.game_dir / "BepInEx" / "core").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+            write_bridge_config(paths)
+
+            # Write ONLY manager_state.json (3849124280 not enabled yet) + pending_ops.json (set_mod_enabled true)
+            state = load_state(paths)
+            state["enabled_mods"]["3849124280"] = False
+            save_state(paths, state)
+            pending_path = ws.manager_data_dir / "pending_ops.json"
+            pending_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operations": [{"op": "set_mod_enabled", "mod_id": "3849124280", "enabled": True}],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            catalog_path = ws.manager_data_dir / "ingame_catalog.json"
+
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "OptionBXiaoQiangHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.IO;
+using System.Linq;
+using FanChenModManager.Patcher;
+using FanChenModManager.Shared;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("OPTIONB_XIAOQIANG FAILED: " + msg);
+}
+
+string pendingPath = args[0];
+string gameDir = args[1];
+string statePath = args[2];
+string catalogPath = args[3];
+string workshopDir = args[4];
+string appDataDir = args[5];
+string dataDir = args[6];
+
+var res = PendingOpsApplier.ApplyPendingFile(
+    pendingOpsPath: pendingPath,
+    gameDir: gameDir,
+    statePath: statePath,
+    catalogPath: catalogPath,
+    workshopDir: workshopDir,
+    appdataDir: appDataDir,
+    managerDataDir: dataDir);
+
+Assert(res.Ok, "ApplyPendingFile failed: " + string.Join("; ", res.Warnings));
+Assert(res.AppliedCount >= 1, $"Expected AppliedCount >= 1, got {res.AppliedCount}");
+Assert(res.PreservedCount == 0, $"Expected PreservedCount == 0, got {res.PreservedCount}");
+Assert(!File.Exists(pendingPath), "pending_ops.json must be cleaned up after Preloader initial deploy");
+
+var sp = StandalonePaths.FromGameRoot(gameDir, appDataDir, workshopDir, null, dataDir);
+var snap = StandaloneModScanner.ScanFullCatalogSnapshot(sp);
+var trainer = snap.Mods.FirstOrDefault(m => m.Id == "3849124280");
+Assert(trainer != null, "3849124280 missing from C# rescan");
+Assert(trainer!.Enabled, "3849124280 expected Enabled=true after Preloader deploy");
+Assert(trainer.Deployed, "3849124280 expected Deployed=true after Preloader deploy");
+Assert(!trainer.Dirty, "3849124280 expected Dirty=false after Preloader deploy");
+Assert(!snap.IsDirty, "snap.IsDirty must be false after Preloader initial deploy");
+
+Console.WriteLine("OPTIONB_XIAOQIANG_E2E_OK");
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "OptionBXiaoQiangHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(pending_path),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(catalog_path),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"OptionB XiaoQiang harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("OPTIONB_XIAOQIANG_E2E_OK", proc.stdout)
+
+            # Verify disk files, baseline stripping, manifest source_fingerprint, and Python scanner parity
+            deployed_dll = ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll"
+            self.assertTrue(deployed_dll.is_file(), "WorldApartTrainer.dll must be deployed into BepInEx/plugins/")
+            self.assertEqual((ws.game_dir / "winhttp.dll").read_bytes(), orig_winhttp, "Bundled winhttp.dll MUST be stripped!")
+            self.assertEqual((ws.game_dir / "doorstop_config.ini").read_bytes(), orig_doorstop)
+            self.assertFalse((ws.game_dir / "BepInEx" / "core" / "0Harmony.dll").exists(), "Bundled 0Harmony.dll MUST be stripped!")
+            self.assertFalse((ws.game_dir / "安装说明.txt").exists(), "Root clutter 安装说明.txt MUST be stripped!")
+            self.assertFalse(pending_path.exists())
+
+            manifest_file = ws.manager_data_dir / "deploy_manifest.json"
+            self.assertTrue(manifest_file.is_file(), "deploy_manifest.json must be written")
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+            rec = (manifest.get("deployed_mods") or {}).get("3849124280")
+            self.assertIsInstance(rec, dict, f"3849124280 missing in deploy_manifest.json: {manifest}")
+            assert isinstance(rec, dict)
+            self.assertTrue(str(rec.get("source_fingerprint") or "").strip(), f"source_fingerprint missing: {rec}")
+
+            py_state = load_state(paths)
+            py_mods = scan_all_mods(paths, state=py_state, rules=load_rules(paths=paths))
+            py_trainer = next(m for m in py_mods if m.id == "3849124280")
+            self.assertTrue(py_trainer.enabled)
+            self.assertTrue(py_trainer.deployed)
+            py_dirty = compute_dirty_state(paths, py_mods, py_state)
+            self.assertNotIn("3849124280", py_dirty.get("pending_enable", []))
+            self.assertNotIn("3849124280", py_dirty.get("pending_disable", []))
+
+    def test_preloader_v141_stuck_state_self_heal_anti_resurrection_and_dir_collision_guard(self) -> None:
+        import shutil
+
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="fanchen_558_selfheal_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "OptionBSelfHealHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.IO;
+using FanChenModManager.Patcher;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("OPTIONB_SELFHEAL FAILED: " + msg);
+}
+
+var res = PendingOpsApplier.ApplyForGameRoot(args[0]);
+Assert(res.Ok, "ApplyForGameRoot failed: " + string.Join("; ", res.Warnings));
+Console.WriteLine("APPLY_FOR_GAME_ROOT_OK");
+""",
+                encoding="utf-8",
+            )
+
+            # Build once so all 4 sub-cases execute quickly via --no-build!
+            build_proc = subprocess.run(
+                [str(DOTNET_EXE), "build", str(tmp_dir / "OptionBSelfHealHarness.csproj"), "-c", "Release", "--nologo"],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(build_proc.returncode, 0, f"Build failed:\n{build_proc.stdout}\n{build_proc.stderr}")
+
+            def _run_apply_for_game_root(game_dir: Path) -> None:
+                p = subprocess.run(
+                    [
+                        str(DOTNET_EXE),
+                        "run",
+                        "--no-build",
+                        "--project",
+                        str(tmp_dir / "OptionBSelfHealHarness.csproj"),
+                        "-c",
+                        "Release",
+                        "--",
+                        str(game_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, f"ApplyForGameRoot failed:\n{p.stdout}\n{p.stderr}")
+                self.assertIn("APPLY_FOR_GAME_ROOT_OK", p.stdout)
+
+            # (a) Self-heal: NO pending_ops.json AND NO deploy_manifest.json, state["enabled_mods"]["3849124280"] = true
+            with SyntheticWorkspace() as ws:
+                self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                (ws.game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+                st = load_state(paths)
+                st["enabled_mods"]["3849124280"] = True
+                save_state(paths, st)
+                (ws.manager_data_dir / "deploy_manifest.json").unlink(missing_ok=True)
+                (ws.manager_data_dir / "pending_ops.json").unlink(missing_ok=True)
+
+                _run_apply_for_game_root(ws.game_dir)
+
+                deployed_dll = ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll"
+                self.assertTrue(deployed_dll.is_file(), "(a) v1.4.1 self-heal must deploy 3849124280 on first boot")
+                manifest_path = ws.manager_data_dir / "deploy_manifest.json"
+                self.assertTrue(manifest_path.is_file(), "(a) self-heal must persist deploy_manifest.json")
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                self.assertIn("3849124280", manifest.get("deployed_mods") or {})
+
+                # (b1) Anti-resurrection: registered in deploy_manifest.json, user manually deletes plugin folder -> MUST NOT resurrect!
+                shutil.rmtree(ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer")
+                _run_apply_for_game_root(ws.game_dir)
+                self.assertFalse(deployed_dll.exists(), "(b1) MUST NOT resurrect mod manually deleted by user after manifest registration!")
+
+            # (b2) Anti-resurrection: disabled on disk as .dll.disabled (even with NO deploy_manifest.json!) -> MUST NOT resurrect!
+            with SyntheticWorkspace() as ws:
+                self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                disabled_dll = ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll.disabled"
+                disabled_dll.parent.mkdir(parents=True, exist_ok=True)
+                disabled_dll.write_bytes(self._build_valid_bepinex_il2cpp_pe_bytes(b"DISABLED_BY_USER"))
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+                st = load_state(paths)
+                st["enabled_mods"]["3849124280"] = True
+                save_state(paths, st)
+                (ws.manager_data_dir / "deploy_manifest.json").unlink(missing_ok=True)
+
+                _run_apply_for_game_root(ws.game_dir)
+                self.assertTrue(disabled_dll.is_file(), "(b2) .dll.disabled file must remain disabled")
+                self.assertFalse(
+                    (ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll").exists(),
+                    "(b2) MUST NOT resurrect/re-enable .dll.disabled plugin during self-heal!",
+                )
+
+            # (c) Same-plugin-dir collision guard: WorldApartTrainer/ already occupied by another active DLL -> skip without clobbering!
+            with SyntheticWorkspace() as ws:
+                self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                rival_bytes = self._build_valid_bepinex_il2cpp_pe_bytes(b"XIANGE_TRAINER_3860456011")
+                rival_dll = ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "XianGeTrainer.dll"
+                rival_dll.parent.mkdir(parents=True, exist_ok=True)
+                rival_dll.write_bytes(rival_bytes)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+                st = load_state(paths)
+                st["enabled_mods"]["3849124280"] = True
+                save_state(paths, st)
+                (ws.manager_data_dir / "deploy_manifest.json").unlink(missing_ok=True)
+
+                _run_apply_for_game_root(ws.game_dir)
+                self.assertEqual(rival_dll.read_bytes(), rival_bytes, "(c) Rival active DLL must remain intact")
+                self.assertFalse(
+                    (ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll").exists(),
+                    "(c) Self-heal MUST skip when target plugin directory is already occupied by another active DLL!",
+                )
+
+    def test_preloader_initial_deploy_missing_workshop_source_preserves_pending_op_safely(self) -> None:
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with SyntheticWorkspace() as ws, tempfile.TemporaryDirectory(prefix="fanchen_558_missing_") as tmp_str:
+            paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+            (ws.game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+            (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+            write_bridge_config(paths)
+
+            # Request enabling 3999888877 whose Workshop folder does NOT exist on disk yet!
+            state = load_state(paths)
+            save_state(paths, state)
+            pending_path = ws.manager_data_dir / "pending_ops.json"
+            pending_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "operations": [{"op": "set_mod_enabled", "mod_id": "3999888877", "enabled": True}],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "OptionBMissingSrcHarness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.IO;
+using FanChenModManager.Patcher;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("OPTIONB_MISSING_SRC FAILED: " + msg);
+}
+
+var res = PendingOpsApplier.ApplyPendingFile(
+    pendingOpsPath: args[0],
+    gameDir: args[1],
+    statePath: args[2],
+    catalogPath: args[3],
+    workshopDir: args[4],
+    appdataDir: args[5],
+    managerDataDir: args[6]);
+
+Assert(res.Ok, "ApplyPendingFile must not crash when Workshop source is missing: " + string.Join("; ", res.Warnings));
+Assert(res.PreservedCount == 1, $"Expected PreservedCount == 1 for missing Workshop source, got {res.PreservedCount}");
+Assert(File.Exists(args[0]), "pending_ops.json must remain preserved for next-launch retry");
+string rawPending = File.ReadAllText(args[0]);
+Assert(rawPending.Contains("3999888877"), "Preserved pending_ops.json must still contain 3999888877");
+Console.WriteLine("OPTIONB_MISSING_SRC_PRESERVED_OK");
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    str(DOTNET_EXE),
+                    "run",
+                    "--project",
+                    str(tmp_dir / "OptionBMissingSrcHarness.csproj"),
+                    "-c",
+                    "Release",
+                    "--",
+                    str(pending_path),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(ws.manager_data_dir / "ingame_catalog.json"),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"OptionB missing-src harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("OPTIONB_MISSING_SRC_PRESERVED_OK", proc.stdout)
+
+    def test_preloader_redteam_560_adversarial_state_lock_profile_and_shared_dir_switch(self) -> None:
+        """Adversarial regression suite for #560 (Blocker #1/#2 + High #3/#4) against prebuilt Patcher.dll."""
+        patcher_dll = PREBUILT_DIR / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll"
+        ref_cache = INGAME_SRC_DIR / ".ref_cache"
+        self.assertTrue(patcher_dll.is_file())
+
+        with tempfile.TemporaryDirectory(prefix="fanchen_560_adv_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            bep_refs_xml = "\n".join(
+                f'    <Reference Include="{dll.stem}"><HintPath>{dll}</HintPath></Reference>'
+                for dll in sorted(ref_cache.rglob("*.dll"))
+            )
+            csproj_xml = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net6.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FanChenModManager.Patcher">
+      <HintPath>{patcher_dll}</HintPath>
+    </Reference>
+{bep_refs_xml}
+  </ItemGroup>
+</Project>
+"""
+            (tmp_dir / "RedTeam560Harness.csproj").write_text(csproj_xml, encoding="utf-8")
+            (tmp_dir / "Program.cs").write_text(
+                r"""using System;
+using System.IO;
+using FanChenModManager.Patcher;
+
+static void Assert(bool cond, string msg)
+{
+    if (!cond) throw new Exception("REDTEAM_560 FAILED: " + msg);
+}
+
+string mode = args[0];
+if (mode == "for_game_root")
+{
+    var res = PendingOpsApplier.ApplyForGameRoot(args[1]);
+    Assert(res.Ok, "ApplyForGameRoot failed: " + string.Join("; ", res.Warnings));
+    Assert(res.PreservedCount == 0, $"Expected PreservedCount==0, got {res.PreservedCount}");
+    Console.WriteLine("MODE_FOR_GAME_ROOT_OK");
+}
+else if (mode == "locked_patcher")
+{
+    string pendingPath = args[1];
+    string gameDir = args[2];
+    string statePath = args[3];
+    string catalogPath = args[4];
+    string workshopDir = args[5];
+    string appDataDir = args[6];
+    string dataDir = args[7];
+    string patcherToLock = Path.Combine(gameDir, "BepInEx", "patchers", "FanChenModManager.Patcher", "FanChenModManager.Patcher.dll");
+
+    // Hold exclusive FileShare.None lock simulating live Preloader process!
+    using var fsLock = File.Open(patcherToLock, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    var res = PendingOpsApplier.ApplyPendingFile(
+        pendingOpsPath: pendingPath,
+        gameDir: gameDir,
+        statePath: statePath,
+        catalogPath: catalogPath,
+        workshopDir: workshopDir,
+        appdataDir: appDataDir,
+        managerDataDir: dataDir);
+    Assert(res.Ok, "Locked Patcher deploy failed: " + string.Join("; ", res.Warnings));
+    Assert(res.PreservedCount == 0, $"Expected PreservedCount==0 under locked Patcher, got {res.PreservedCount}");
+    Console.WriteLine("MODE_LOCKED_PATCHER_OK");
+}
+else if (mode == "apply_pending")
+{
+    int expectPreserved = int.Parse(args[8]);
+    var res = PendingOpsApplier.ApplyPendingFile(
+        pendingOpsPath: args[1],
+        gameDir: args[2],
+        statePath: args[3],
+        catalogPath: args[4],
+        workshopDir: args[5],
+        appdataDir: args[6],
+        managerDataDir: args[7]);
+    Assert(res.Ok, "ApplyPendingFile failed: " + string.Join("; ", res.Warnings));
+    Assert(res.PreservedCount == expectPreserved, $"Expected PreservedCount=={expectPreserved}, got {res.PreservedCount}");
+    Console.WriteLine("MODE_APPLY_PENDING_OK");
+}
+else
+{
+    throw new Exception("Unknown mode: " + mode);
+}
+""",
+                encoding="utf-8",
+            )
+            build_p = subprocess.run(
+                [str(DOTNET_EXE), "build", str(tmp_dir / "RedTeam560Harness.csproj"), "-c", "Release", "--nologo"],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(build_p.returncode, 0, f"RedTeam560 build failed:\n{build_p.stdout}\n{build_p.stderr}")
+
+            def _run_harness(*hargs: str) -> str:
+                p = subprocess.run(
+                    [
+                        str(DOTNET_EXE),
+                        "run",
+                        "--no-build",
+                        "--project",
+                        str(tmp_dir / "RedTeam560Harness.csproj"),
+                        "-c",
+                        "Release",
+                        "--",
+                        *hargs,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, f"RedTeam560({hargs[0]}) failed:\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+                return p.stdout
+
+            # 1) Blocker #1: NO bridge.json -> ApplyForGameRoot MUST preserve existing manager_state.json (profiles, ugc_winners, enabled_mods)
+            with SyntheticWorkspace() as ws:
+                self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+                (ws.game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                (ws.game_dir / "BepInEx" / "config" / "FanChenModManager.bridge.json").unlink(missing_ok=True)
+
+                cache_data_dir = ws.game_dir / "BepInEx" / "cache" / "FanChenModManagerData"
+                cache_data_dir.mkdir(parents=True, exist_ok=True)
+                state_file = cache_data_dir / "manager_state.json"
+                state_file.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "active_profile": "日常套",
+                            "profiles": {"日常套": ["3817030666"]},
+                            "ugc_winners": {"spaces/10005/npc_100000": "3900000002"},
+                            "enabled_mods": {"3817030666": True},
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                game_pending = ws.game_dir / "BepInEx" / "config" / "FanChenModManager.pending_ops.json"
+                game_pending.write_text(
+                    json.dumps(
+                        {"schema_version": 1, "operations": [{"op": "set_mod_enabled", "mod_id": "3849124280", "enabled": True}]},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                out1 = _run_harness("for_game_root", str(ws.game_dir))
+                self.assertIn("MODE_FOR_GAME_ROOT_OK", out1)
+                after_state = json.loads(state_file.read_text(encoding="utf-8-sig"))
+                self.assertEqual(after_state.get("profiles", {}).get("日常套"), ["3817030666"], f"Blocker #1: profiles wiped! {after_state}")
+                self.assertEqual(
+                    after_state.get("ugc_winners", {}).get("spaces/10005/npc_100000"),
+                    "3900000002",
+                    f"Blocker #1: ugc_winners wiped! {after_state}",
+                )
+                self.assertTrue(after_state.get("enabled_mods", {}).get("3817030666"))
+                self.assertTrue(after_state.get("enabled_mods", {}).get("3849124280"))
+                self.assertTrue((ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll").is_file())
+
+            # 2) Blocker #2: Exclusive lock on Patcher.dll + dirty mod bundling interop/Game.dll & FanChenModManager.*
+            with SyntheticWorkspace() as ws:
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                orig_interop = b"PRISTINE_GAME_INTEROP_BYTES"
+                orig_patcher = b"PRISTINE_LOCKED_PATCHER_BYTES"
+                orig_ingame = b"PRISTINE_INGAME_PLUGIN_BYTES"
+                (ws.game_dir / "BepInEx" / "interop" / "Game.dll").parent.mkdir(parents=True, exist_ok=True)
+                (ws.game_dir / "BepInEx" / "interop" / "Game.dll").write_bytes(orig_interop)
+                (ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").parent.mkdir(
+                    parents=True, exist_ok=True
+                )
+                (ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").write_bytes(orig_patcher)
+                (ws.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").parent.mkdir(
+                    parents=True, exist_ok=True
+                )
+                (ws.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").write_bytes(orig_ingame)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+
+                dirty_mod = ws.workshop_dir / "3999000002"
+                (dirty_mod / "BepInEx" / "plugins" / "MyCoolMod").mkdir(parents=True, exist_ok=True)
+                (dirty_mod / "BepInEx" / "plugins" / "MyCoolMod" / "MyCoolMod.dll").write_bytes(
+                    self._build_valid_bepinex_il2cpp_pe_bytes(b"MY_COOL_MOD_CLEAN_PAYLOAD")
+                )
+                (dirty_mod / "BepInEx" / "interop").mkdir(parents=True, exist_ok=True)
+                (dirty_mod / "BepInEx" / "interop" / "Game.dll").write_bytes(b"CORRUPT_MOD_INTEROP")
+                (dirty_mod / "BepInEx" / "patchers" / "FanChenModManager.Patcher").mkdir(parents=True, exist_ok=True)
+                (dirty_mod / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").write_bytes(
+                    b"CORRUPT_PATCHER"
+                )
+                (dirty_mod / "BepInEx" / "plugins" / "FanChenModManager.InGame").mkdir(parents=True, exist_ok=True)
+                (dirty_mod / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").write_bytes(
+                    b"CORRUPT_INGAME"
+                )
+
+                save_state(paths, load_state(paths))
+                p_file = ws.manager_data_dir / "pending_ops.json"
+                p_file.write_text(
+                    json.dumps({"schema_version": 1, "operations": [{"op": "set_mod_enabled", "mod_id": "3999000002", "enabled": True}]}),
+                    encoding="utf-8",
+                )
+                out2 = _run_harness(
+                    "locked_patcher",
+                    str(p_file),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(ws.manager_data_dir / "ingame_catalog.json"),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                )
+                self.assertIn("MODE_LOCKED_PATCHER_OK", out2)
+                self.assertTrue((ws.game_dir / "BepInEx" / "plugins" / "MyCoolMod" / "MyCoolMod.dll").is_file())
+                self.assertEqual((ws.game_dir / "BepInEx" / "interop" / "Game.dll").read_bytes(), orig_interop)
+                self.assertEqual(
+                    (ws.game_dir / "BepInEx" / "patchers" / "FanChenModManager.Patcher" / "FanChenModManager.Patcher.dll").read_bytes(),
+                    orig_patcher,
+                )
+                self.assertEqual(
+                    (ws.game_dir / "BepInEx" / "plugins" / "FanChenModManager.InGame" / "FanChenModManager.InGame.dll").read_bytes(),
+                    orig_ingame,
+                )
+
+            # 3) High #3: apply_profile uncataloged/missing mod preserves cleanly & never lies deployed=true;
+            #    enable-then-disable cancels earlier preserved enable!
+            with SyntheticWorkspace() as ws:
+                from fanchen_mm.deployer import save_profile
+
+                self._populate_trainer_3849124280_direct_with_bundled_bepinex(ws.workshop_dir)
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                (ws.game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+                save_state(paths, load_state(paths))
+                save_profile(paths, "新分享方案", ["99998888", "99997777"])
+                cat_path = ws.manager_data_dir / "ingame_catalog.json"
+                cat_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 2,
+                            "active_profile": "默认方案",
+                            "dirty_state": {"is_dirty": False, "pending_count": 0, "reasons": []},
+                            "mods": [
+                                {"id": "99998888", "enabled": False, "deployed": False, "dirty": False, "mod_type": "bepinex_direct"}
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                p3a = ws.manager_data_dir / "pending_ops.json"
+                p3a.write_text(
+                    json.dumps({"schema_version": 1, "operations": [{"op": "apply_profile", "profile_name": "新分享方案"}]}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                out3a = _run_harness(
+                    "apply_pending",
+                    str(p3a),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(cat_path),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                    "2",
+                )
+                self.assertIn("MODE_APPLY_PENDING_OK", out3a)
+                cat_after = json.loads(cat_path.read_text(encoding="utf-8-sig"))
+                m_missing = next(m for m in cat_after["mods"] if m["id"] == "99998888")
+                self.assertFalse(m_missing.get("deployed"), f"High #3a: undownloaded mod falsely marked deployed=true: {m_missing}")
+                self.assertTrue(m_missing.get("dirty"), f"High #3a: undownloaded mod should stay dirty=true: {m_missing}")
+                self.assertTrue((cat_after.get("dirty_state") or {}).get("is_dirty"))
+                p3a_rem = p3a.read_text(encoding="utf-8-sig")
+                self.assertIn("99998888", p3a_rem)
+                self.assertIn("99997777", p3a_rem, "High #3b: uncataloged profile mod 99997777 must also be preserved!")
+
+                # (3b) Enable then disable in same pending queue MUST cancel earlier preserved enable!
+                p3b = ws.manager_data_dir / "pending_ops.json"
+                p3b.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "operations": [
+                                {"op": "set_mod_enabled", "mod_id": "3849124280", "enabled": True},
+                                {"op": "set_mod_enabled", "mod_id": "3849124280", "enabled": False},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out3b = _run_harness(
+                    "apply_pending",
+                    str(p3b),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(cat_path),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                    "0",
+                )
+                self.assertIn("MODE_APPLY_PENDING_OK", out3b)
+                self.assertFalse((ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll").exists())
+                st_3b = load_state(paths)
+                self.assertFalse(st_3b.get("enabled_mods", {}).get("3849124280"))
+
+            # 4) High #4: Shared PluginDir switch (disable 3860456011 [贤哥] -> enable 3849124280 全能减负) MUST land 3849124280 bytes, NOT revive 3860456011!
+            with SyntheticWorkspace() as ws:
+                paths = AppPaths(ws.steam_root, ws.game_dir, ws.workshop_dir, ws.appdata_dir, ws.manager_data_dir)
+                xiange_bytes = self._build_valid_bepinex_il2cpp_pe_bytes(b"XIANGE_3860456011_UNIQUE_BYTES")
+                allinone_bytes = self._build_valid_bepinex_il2cpp_pe_bytes(b"ALLINONE_3849124280_UNIQUE_BYTES")
+
+                xiange_ws = ws.workshop_dir / "3860456011" / "BepInEx" / "plugins" / "WorldApartTrainer"
+                xiange_ws.mkdir(parents=True, exist_ok=True)
+                (xiange_ws / "WorldApartTrainer.dll").write_bytes(xiange_bytes)
+
+                allinone_ws = ws.workshop_dir / "3849124280" / "BepInEx" / "plugins" / "WorldApartTrainer"
+                allinone_ws.mkdir(parents=True, exist_ok=True)
+                (allinone_ws / "WorldApartTrainer.dll").write_bytes(allinone_bytes)
+
+                # Seed 3860456011 currently deployed & registered in deploy_manifest.json
+                active_trainer = ws.game_dir / "BepInEx" / "plugins" / "WorldApartTrainer" / "WorldApartTrainer.dll"
+                active_trainer.parent.mkdir(parents=True, exist_ok=True)
+                active_trainer.write_bytes(xiange_bytes)
+                (ws.game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+                write_bridge_config(paths)
+
+                st4 = load_state(paths)
+                st4["enabled_mods"]["3860456011"] = True
+                st4["enabled_mods"]["3849124280"] = False
+                save_state(paths, st4)
+                (ws.manager_data_dir / "deploy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "deployed_mods": {
+                                "3860456011": {
+                                    "mod_type": "bepinex_direct",
+                                    "plugin_dirs": ["WorldApartTrainer"],
+                                    "files": ["BepInEx/plugins/WorldApartTrainer/WorldApartTrainer.dll"],
+                                }
+                            },
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                p4 = ws.manager_data_dir / "pending_ops.json"
+                p4.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "operations": [
+                                {"op": "set_mod_enabled", "mod_id": "3860456011", "enabled": False},
+                                {"op": "set_mod_enabled", "mod_id": "3849124280", "enabled": True, "requires_full_deploy": True},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out4 = _run_harness(
+                    "apply_pending",
+                    str(p4),
+                    str(ws.game_dir),
+                    str(ws.manager_data_dir / "manager_state.json"),
+                    str(ws.manager_data_dir / "ingame_catalog.json"),
+                    str(ws.workshop_dir),
+                    str(ws.appdata_dir),
+                    str(ws.manager_data_dir),
+                    "0",
+                )
+                self.assertIn("MODE_APPLY_PENDING_OK", out4)
+                landed = active_trainer.read_bytes()
+                self.assertIn(b"ALLINONE_3849124280_UNIQUE_BYTES", landed, "High #4: failed to deploy 3849124280 binary!")
+                self.assertNotIn(b"XIANGE_3860456011_UNIQUE_BYTES", landed, "High #4: wrongly revived 3860456011 binary!")
+                self.assertFalse((active_trainer.parent / "WorldApartTrainer.dll.disabled").exists())
+                manifest_after = json.loads((ws.manager_data_dir / "deploy_manifest.json").read_text(encoding="utf-8-sig"))
+                dm_after = manifest_after.get("deployed_mods") or {}
+                self.assertIn("3849124280", dm_after)
+                self.assertNotIn("3860456011", dm_after)
 
 
 if __name__ == "__main__":

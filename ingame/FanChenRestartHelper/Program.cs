@@ -17,13 +17,17 @@ internal static class Program
 
         int waitPid = 0;
         string? bridgePath = null;
+        string? explicitGameDir = null;
         string? relaunchAppId = null;
         string? restoreBackupTarget = null;
         string? explicitAppDataDir = null;
         string? explicitDataDir = null;
         bool noRelaunch = false;
+        bool explicitRelaunch = false;
         bool forceCsharpDeploy = false;
         bool rescueVanilla = false;
+        bool uninstallSelf = false;
+        bool cleanupCfg = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -40,6 +44,12 @@ internal static class Program
                     if (i + 1 < args.Length)
                     {
                         bridgePath = args[++i];
+                    }
+                    break;
+                case "--game-dir":
+                    if (i + 1 < args.Length)
+                    {
+                        explicitGameDir = args[++i];
                     }
                     break;
                 case "--restore-backup":
@@ -69,11 +79,20 @@ internal static class Program
                 case "--no-relaunch":
                     noRelaunch = true;
                     break;
+                case "--relaunch":
+                    explicitRelaunch = true;
+                    break;
                 case "--force-csharp-deploy":
                     forceCsharpDeploy = true;
                     break;
                 case "--rescue-vanilla":
                     rescueVanilla = true;
+                    break;
+                case "--uninstall-self":
+                    uninstallSelf = true;
+                    break;
+                case "--cleanup-cfg":
+                    cleanupCfg = true;
                     break;
             }
         }
@@ -83,6 +102,21 @@ internal static class Program
         {
             string line = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}";
             logLines.Add(line);
+        }
+
+        // Dedicated Safe Self-Uninstall Mode: --uninstall-self --game-dir "<dir>" [--wait-pid <pid>] [--cleanup-cfg] [--relaunch]
+        if (uninstallSelf)
+        {
+            return RunSelfUninstallMode(
+                explicitGameDir: explicitGameDir,
+                bridgePath: bridgePath,
+                explicitAppDataDir: explicitAppDataDir,
+                waitPid: waitPid,
+                cleanupCfg: cleanupCfg,
+                relaunch: explicitRelaunch && !noRelaunch,
+                relaunchAppId: relaunchAppId ?? DefaultSteamAppId,
+                log: Log,
+                logLines: logLines);
         }
 
         StandalonePaths? standalonePaths = ResolveStandalonePaths(
@@ -226,6 +260,374 @@ internal static class Program
 
         FlushLog(restartHelperDir, fullBridgePath, logLines);
         return 0;
+    }
+
+    private static int RunSelfUninstallMode(
+        string? explicitGameDir,
+        string? bridgePath,
+        string? explicitAppDataDir,
+        int waitPid,
+        bool cleanupCfg,
+        bool relaunch,
+        string relaunchAppId,
+        Action<string> log,
+        List<string> logLines)
+    {
+        log($"FanChenRestartHelper --uninstall-self started (gameDir={explicitGameDir ?? "auto"}, waitPid={waitPid}, cleanupCfg={cleanupCfg}, relaunch={relaunch}).");
+
+        string? gameDir = explicitGameDir;
+        string? appDataDir = explicitAppDataDir;
+        if ((string.IsNullOrWhiteSpace(gameDir) || string.IsNullOrWhiteSpace(appDataDir)) &&
+            !string.IsNullOrWhiteSpace(bridgePath) && File.Exists(bridgePath))
+        {
+            try
+            {
+                StandalonePaths sp = StandalonePaths.FromBridgeFile(bridgePath);
+                if (string.IsNullOrWhiteSpace(gameDir)) gameDir = sp.GameDir;
+                if (string.IsNullOrWhiteSpace(appDataDir)) appDataDir = sp.AppDataDir;
+            }
+            catch
+            {
+                // Continue with explicit arguments
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            log($"ERROR: Invalid or missing --game-dir for --uninstall-self: '{gameDir ?? ""}'.");
+            FlushSelfUninstallLog(logLines);
+            return 1;
+        }
+
+        string fullGameDir = Path.GetFullPath(gameDir!).TrimEnd('\\', '/');
+        if (string.Equals(fullGameDir, Path.GetPathRoot(fullGameDir)?.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+        {
+            log($"ABORT: Refusing to uninstall against drive root '{fullGameDir}'.");
+            FlushSelfUninstallLog(logLines);
+            return 1;
+        }
+
+        if (string.IsNullOrWhiteSpace(appDataDir))
+        {
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile))
+            {
+                string cand = Path.Combine(userProfile, "AppData", "LocalLow", "Nuverse", "WorldApart");
+                if (Directory.Exists(cand))
+                {
+                    appDataDir = cand;
+                }
+            }
+        }
+
+        // Step 1: Wait for explicit PID and any running WorldApart / A1 process from this game dir (max 15s)
+        const int uninstallWaitMs = 15_000;
+        if (waitPid > 0 && !WaitForProcessExitGracefully(waitPid, uninstallWaitMs, log))
+        {
+            log($"ABORT: Process PID {waitPid} did not exit within {uninstallWaitMs}ms.");
+            FlushSelfUninstallLog(logLines);
+            return 2;
+        }
+
+        WaitForNamedGameProcessesExit(fullGameDir, uninstallWaitMs, log);
+
+        // Step 2: Poll-verify Patcher/InGame DLL handles are released (up to 15s)
+        WaitForUninstallHandlesReleased(fullGameDir, uninstallWaitMs, log);
+
+        // Step 3: Strict reverse-order deletion (Patcher FIRST -> InGame SECOND -> Cache -> Config -> bat -> legacy overrides -> optional cfg)
+        // NEVER touches saves (StorageV1), BepInEx baseline, or any third-party mods!
+        string bepDir = Path.Combine(fullGameDir, "BepInEx");
+        string patchersDir = Path.Combine(bepDir, "patchers");
+        string pluginsDir = Path.Combine(bepDir, "plugins");
+        string cacheDir = Path.Combine(bepDir, "cache");
+        string cfgDir = Path.Combine(bepDir, "config");
+
+        var deletedItems = new List<string>();
+        var remainingItems = new List<string>();
+
+        void DeleteDirVerified(string dirPath)
+        {
+            if (!Directory.Exists(dirPath)) return;
+            if (TryDeleteDirectoryWithRetries(dirPath, 3000))
+            {
+                deletedItems.Add(dirPath);
+            }
+            else if (Directory.Exists(dirPath))
+            {
+                remainingItems.Add(dirPath);
+            }
+        }
+
+        void DeleteFileVerified(string filePath)
+        {
+            if (!File.Exists(filePath)) return;
+            if (TryDeleteFileWithRetries(filePath, 3000))
+            {
+                deletedItems.Add(filePath);
+            }
+            else if (File.Exists(filePath))
+            {
+                remainingItems.Add(filePath);
+            }
+        }
+
+        void DeletePatternFiles(string parentDir, string pattern)
+        {
+            if (!Directory.Exists(parentDir)) return;
+            try
+            {
+                foreach (string f in Directory.GetFiles(parentDir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    DeleteFileVerified(f);
+                }
+            }
+            catch
+            {
+                // Best effort
+            }
+        }
+
+        // 3a. Patcher FIRST (prevents any future Preloader zombie resurrection!)
+        DeleteDirVerified(Path.Combine(patchersDir, "FanChenModManager.Patcher"));
+        DeletePatternFiles(patchersDir, "FanChenModManager.Patcher.dll*");
+
+        // 3b. InGame plugin SECOND
+        DeleteDirVerified(Path.Combine(pluginsDir, "FanChenModManager.InGame"));
+        DeletePatternFiles(pluginsDir, "FanChenModManager.InGame.dll*");
+
+        // 3c. Helper & Manager cache folders
+        DeleteDirVerified(Path.Combine(cacheDir, "FanChenRestartHelper"));
+        DeleteDirVerified(Path.Combine(cacheDir, "FanChenModManager"));
+        DeleteDirVerified(Path.Combine(cacheDir, "FanChenModManagerData"));
+
+        // 3d. Bridge/catalog/pending_ops/rules config files & FanChenModManager config subdir
+        DeletePatternFiles(cfgDir, "FanChenModManager.*");
+        DeleteDirVerified(Path.Combine(cfgDir, "FanChenModManager"));
+
+        // 3e. Standalone uninstaller .bat
+        DeleteFileVerified(Path.Combine(bepDir, "卸载凡尘模组盒子.bat"));
+
+        // 3f. AppData manager data & legacy overrides (NEVER touches StorageV1 saves!)
+        if (!string.IsNullOrWhiteSpace(appDataDir) && Directory.Exists(appDataDir))
+        {
+            DeleteDirVerified(Path.Combine(appDataDir!, "FanChenModManagerData"));
+            string appModsDir = Path.Combine(appDataDir!, "Mods");
+            DeleteDirVerified(Path.Combine(appModsDir, "_fanchen_override"));
+            DeleteDirVerified(Path.Combine(appModsDir, "__FanChenMergedOverride"));
+        }
+
+        // 3g. Optional user cfg cleanup
+        if (cleanupCfg)
+        {
+            DeleteFileVerified(Path.Combine(cfgDir, "com.fanchen.modmanager.ingame.cfg"));
+        }
+
+        log($"Self-uninstall summary: removed={deletedItems.Count}, residual={remainingItems.Count}.");
+        foreach (string res in remainingItems)
+        {
+            log($"RESIDUAL: {res}");
+        }
+
+        // Step 4: Optional Steam relaunch
+        if (relaunch)
+        {
+            try
+            {
+                string steamUri = $"steam://rungameid/{(string.IsNullOrWhiteSpace(relaunchAppId) ? DefaultSteamAppId : relaunchAppId)}";
+                log($"Relaunching via {steamUri}");
+                Process.Start(new ProcessStartInfo(steamUri) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                log($"WARN: Failed to relaunch Steam URI: {ex.Message}");
+            }
+        }
+
+        FlushSelfUninstallLog(logLines);
+
+        // Step 5: Self-clean temp runner folder %TEMP%\FanChenSelfUninstall_* if running from it
+        TryScheduleTempSelfCleanup(log);
+
+        return remainingItems.Count == 0 ? 0 : 3;
+    }
+
+    private static void WaitForNamedGameProcessesExit(string fullGameDir, int timeoutMs, Action<string> log)
+    {
+        var sw = Stopwatch.StartNew();
+        string normGameDir = fullGameDir.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            bool anyRunning = false;
+            foreach (string procName in new[] { "WorldApart", "A1" })
+            {
+                Process[] procs;
+                try
+                {
+                    procs = Process.GetProcessesByName(procName);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (Process p in procs)
+                {
+                    try
+                    {
+                        if (p.HasExited) continue;
+                        string? exePath = null;
+                        try { exePath = p.MainModule?.FileName; } catch { }
+                        if (string.IsNullOrWhiteSpace(exePath) ||
+                            Path.GetFullPath(exePath).StartsWith(normGameDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            anyRunning = true;
+                        }
+                    }
+                    finally
+                    {
+                        p.Dispose();
+                    }
+                }
+            }
+            if (!anyRunning)
+            {
+                return;
+            }
+            Thread.Sleep(250);
+        }
+        log($"WARN: Timed out waiting {timeoutMs}ms for WorldApart/A1 process exit.");
+    }
+
+    private static void WaitForUninstallHandlesReleased(string fullGameDir, int timeoutMs, Action<string> log)
+    {
+        string[] targets =
+        {
+            Path.Combine(fullGameDir, "BepInEx", "patchers", "FanChenModManager.Patcher", "FanChenModManager.Patcher.dll"),
+            Path.Combine(fullGameDir, "BepInEx", "plugins", "FanChenModManager.InGame", "FanChenModManager.InGame.dll"),
+            Path.Combine(fullGameDir, "GameAssembly.dll"),
+        };
+
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            bool allUnlocked = true;
+            foreach (string file in targets)
+            {
+                if (!File.Exists(file)) continue;
+                try
+                {
+                    using FileStream fs = new(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException)
+                {
+                    allUnlocked = false;
+                    break;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Read-only attribute or ACL; do not hang
+                }
+            }
+            if (allUnlocked)
+            {
+                return;
+            }
+            Thread.Sleep(250);
+        }
+        log($"WARN: Uninstall DLL handle probe reached {timeoutMs}ms timeout; proceeding cautiously.");
+    }
+
+    private static bool TryDeleteFileWithRetries(string filePath, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                if (!File.Exists(filePath)) return true;
+                FileAttributes attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
+                }
+                File.Delete(filePath);
+                return !File.Exists(filePath);
+            }
+            catch
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs) return !File.Exists(filePath);
+                Thread.Sleep(200);
+            }
+        }
+    }
+
+    private static bool TryDeleteDirectoryWithRetries(string dirPath, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                if (!Directory.Exists(dirPath)) return true;
+                foreach (string f in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(f);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(f, attrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+                    catch { }
+                }
+                Directory.Delete(dirPath, recursive: true);
+                return !Directory.Exists(dirPath);
+            }
+            catch
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs) return !Directory.Exists(dirPath);
+                Thread.Sleep(200);
+            }
+        }
+    }
+
+    private static void TryScheduleTempSelfCleanup(Action<string> log)
+    {
+        try
+        {
+            string baseDir = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd('\\', '/');
+            string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string folderName = Path.GetFileName(baseDir);
+
+            if (baseDir.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) &&
+                folderName.StartsWith("FanChenSelfUninstall_", StringComparison.OrdinalIgnoreCase))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{baseDir}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"WARN: Could not schedule temp self-cleanup: {ex.Message}");
+        }
+    }
+
+    private static void FlushSelfUninstallLog(List<string> lines)
+    {
+        try
+        {
+            string logPath = Path.Combine(Path.GetTempPath(), "FanChenSelfUninstall.log");
+            File.WriteAllLines(logPath, lines, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Never crash on log write
+        }
     }
 
     private static StandalonePaths? ResolveStandalonePaths(

@@ -26,10 +26,40 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fanchen_mm import __version__ as PACKAGE_VERSION
+from fanchen_mm.deployer import (
+    STANDALONE_UNINSTALLER_BAT_NAME,
+    render_standalone_uninstaller_bat_bytes,
+)
 
 RELEASE_TAG = f"v{PACKAGE_VERSION}"
 FULL_ZIP_NAME = f"FanChenModManager_{RELEASE_TAG}_完整版.zip"
 PLUGIN_ONLY_ZIP_NAME = f"FanChenModManager_{RELEASE_TAG}_BepInEx纯插件包.zip"
+
+_WRAPPER_UNINSTALLER_BAT_LINES = (
+    "@echo off",
+    "chcp 65001 >nul",
+    "setlocal EnableExtensions",
+    "title FanChenModManager - Uninstall",
+    'cd /d "%~dp0"',
+    "",
+    'set "PS_EXE=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    'if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"',
+    "",
+    '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\\install_ingame.ps1" -Mode Uninstall %*',
+    'set "EXIT_CODE=%errorlevel%"',
+    'if not "%EXIT_CODE%"=="0" (',
+    "    echo.",
+    "    echo [提示] 卸载未完全完成（退出码 %EXIT_CODE%），请查看上方提示信息。",
+    "    pause",
+    ")",
+    "exit /b %EXIT_CODE%",
+    "",
+)
+
+
+def render_wrapper_uninstaller_bat_bytes() -> bytes:
+    """Return strict UTF-8 (NO BOM) + Windows CRLF bytes for the kit/full-zip wrapper uninstaller .bat."""
+    return "\r\n".join(_WRAPPER_UNINSTALLER_BAT_LINES).encode("utf-8")
 
 PREBUILT_DIR = PROJECT_ROOT / "fanchen_mm" / "prebuilt"
 BASELINE_STAGE_DIR = PREBUILT_DIR / "bepinex_baseline"
@@ -59,15 +89,29 @@ _CLEAN_DOORSTOP_INI = (
 )
 
 _PLUGIN_ONLY_INSTALL_NOTE = (
-    "凡尘模组盒子 (FanChenModManager) — BepInEx 6 纯插件包安装说明\r\n"
+    "凡尘模组盒子 (FanChenModManager) — BepInEx 6 纯插件包安装与卸载说明\r\n"
     "================================================================\r\n"
     "适用对象：游戏目录已安装过 BepInEx 6 (6.0.0-be.788 IL2CPP) 底座的玩家。\r\n"
     "（若你的游戏尚未安装 BepInEx 6，请下载「完整版」并双击「一键安装到游戏.bat」。）\r\n"
     "\r\n"
-    "安装步骤：\r\n"
+    "【安装步骤】\r\n"
     "1. 确保《不问凡尘》(WorldApart.exe) 已关闭。\r\n"
-    "2. 将本压缩包内的 BepInEx 文件夹直接解压覆盖到游戏根目录（WorldApart.exe 所在目录）。\r\n"
+    "2. 将本压缩包内的 BepInEx 文件夹（及同级「卸载凡尘模组盒子.bat」）解压覆盖到游戏根目录（WorldApart.exe 所在目录）。\r\n"
     "3. 启动游戏，在标题主菜单点击「模组盒子」按钮或按 F9 键即可打开游戏内模组中心。\r\n"
+    "\r\n"
+    "【一键卸载（推荐，不依赖创意工坊目录）】\r\n"
+    "- 关闭游戏后，直接双击游戏根目录或 BepInEx 目录内的「卸载凡尘模组盒子.bat」按提示确认即可。\r\n"
+    "- 卸载仅清理本盒子自身组件，100% 保留游戏存档、BepInEx 底座与其他模组。\r\n"
+    "\r\n"
+    "【手动彻底卸载路径清单（请务必先删除第 1 项 Patcher）】\r\n"
+    "1. BepInEx\\patchers\\FanChenModManager.Patcher\r\n"
+    "2. BepInEx\\plugins\\FanChenModManager.InGame\r\n"
+    "3. BepInEx\\cache\\FanChenRestartHelper\r\n"
+    "4. BepInEx\\cache\\FanChenModManager\r\n"
+    "5. BepInEx\\cache\\FanChenModManagerData\r\n"
+    "6. BepInEx\\config\\FanChenModManager 目录，以及 BepInEx\\config\\ 下的 FanChenModManager.bridge.json / FanChenModManager.catalog.json / FanChenModManager.pending_ops.json / FanChenModManager.rules.json / com.fanchen.modmanager.ingame.cfg\r\n"
+    "7. （可选）%USERPROFILE%\\AppData\\LocalLow\\Nuverse\\WorldApart\\FanChenModManagerData 与 Mods\\_fanchen_override\r\n"
+    "8. 如您在 Steam 创意工坊订阅了「凡尘模组盒子」(3863786193)，请同步在工坊页面取消订阅。\r\n"
 )
 
 # Forbidden archive path fragments (case-insensitive; zero hardcoded machine names)
@@ -458,18 +502,24 @@ def build_full_release_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for src, arcname in files_to_pack:
             zf.write(src, arcname)
+        zf.writestr(f"{root_prefix}/{STANDALONE_UNINSTALLER_BAT_NAME}", render_wrapper_uninstaller_bat_bytes())
     os.replace(tmp_zip, dest_zip)
-    return len(files_to_pack)
+    return len(files_to_pack) + 1
 
 
 def build_plugin_only_zip(dest_zip: Path, csharp_binaries: list[tuple[Path, str]]) -> int:
     tmp_zip = dest_zip.with_suffix(".zip.tmp")
     count = 0
+    standalone_bat = render_standalone_uninstaller_bat_bytes()
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for src, arcname in csharp_binaries:
             zf.write(src, arcname)
             count += 1
         zf.write(PROJECT_ROOT / "rules" / "rules.json", "BepInEx/cache/FanChenModManager/rules.json")
+        count += 1
+        zf.writestr(STANDALONE_UNINSTALLER_BAT_NAME, standalone_bat)
+        count += 1
+        zf.writestr(f"BepInEx/{STANDALONE_UNINSTALLER_BAT_NAME}", standalone_bat)
         count += 1
         zf.writestr("安装说明.txt", _PLUGIN_ONLY_INSTALL_NOTE.encode("utf-8"))
         count += 1

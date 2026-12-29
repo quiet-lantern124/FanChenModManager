@@ -1,4 +1,4 @@
-# 凡尘模组盒子 (FanChenModManager) v1.4.1
+# 凡尘模组盒子 (FanChenModManager) v1.4.2
 
 面向《不问凡尘》(World Apart, Steam AppID `4209920`) 的开源、零依赖 **游戏内原生模组管家 + 桌面管理端与统一 AI 网关**。
 

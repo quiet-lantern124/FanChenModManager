@@ -1,4 +1,4 @@
-"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.4.1.
+"""HTTP REST API and static Web UI server for 凡尘模组盒子 (FanChenModManager) v1.4.2.
 
 Pure Python 3.12 standard library only (http.server.ThreadingHTTPServer).
 Exposes full local mod management, in-game bridge coordination, AI gateway,
@@ -42,7 +42,7 @@ from .config_sync import (
 )
 
 APP_NAME = "凡尘模组盒子"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 STEAM_APP_ID = "4209920"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18760
@@ -482,6 +482,28 @@ class AppContext:
                 "dirty_state": dirty_state,
                 "message": msg,
             }
+
+    def uninstall_ingame_ui(self, remove_config: bool = True, remove_appdata: bool = True) -> dict[str, Any]:
+        from . import deployer
+
+        with self._lock:
+            res = deployer.uninstall_ingame_bridge(
+                self.paths,
+                remove_config=bool(remove_config),
+                remove_appdata=bool(remove_appdata),
+            )
+            self._invalidate_mods_cache()
+            mods, _, _, new_state = self.scan_bundle()
+            dirty_state = self._compute_dirty(mods, new_state)
+            self._sync_ingame_catalog(mods=mods, state=new_state, sync_to_game_dir=False)
+            bridge_info = self.get_ingame_bridge_status(state=new_state)
+            out = dict(res)
+            out["enabled"] = bool(bridge_info.get("enabled", False))
+            out["installed"] = bool(bridge_info.get("installed", False))
+            out["prebuilt_ready"] = bool(bridge_info.get("prebuilt_ready", False))
+            out["ingame_bridge"] = bridge_info
+            out["dirty_state"] = dirty_state
+            return out
 
     def scan_bundle(self) -> tuple[list[Any], list[Any], list[Any], dict[str, Any]]:
         from .conflicts import analyze_conflicts
@@ -2483,6 +2505,14 @@ def _make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, ctx.update_paths(body))
                 elif route == "/api/ingame/toggle":
                     self._send_json(200, ctx.toggle_ingame_ui(bool(body.get("enabled", True))))
+                elif route == "/api/ingame/uninstall":
+                    self._send_json(
+                        200,
+                        ctx.uninstall_ingame_ui(
+                            remove_config=bool(body.get("remove_config", True)),
+                            remove_appdata=bool(body.get("remove_appdata", True)),
+                        ),
+                    )
                 elif route == "/api/mods/toggle":
                     res = ctx.toggle_mod(body.get("mod_id", ""), bool(body.get("enabled", False)))
                     self._send_json(200, res)

@@ -22,7 +22,7 @@ public sealed class ShareCodeLocalModHint
 public sealed class ShareCodePayload
 {
     public int Schema { get; set; } = 1;
-    public string AppVersion { get; set; } = "1.4.1";
+    public string AppVersion { get; set; } = "1.4.2";
     public string Name { get; set; } = "";
     public string CreatedAt { get; set; } = "";
     public string GameVersion { get; set; } = "";
@@ -108,7 +108,7 @@ public static class StandaloneShareCode
 {
     public const string Prefix = "FCMM1:";
     public const string PrefixV2 = "FCMM2:";
-    public const string CurrentAppVersion = "1.4.1";
+    public const string CurrentAppVersion = "1.4.2";
     public const long EpochBase = 1_767_225_600L;          // 2026-01-01T00:00:00Z
     public const int MaxEncodedBase64Chars = 131_072;      // 128 KB
     public const int MaxDecompressedBytes = 262_144;       // 256 KB

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>FanChenModManager.InGame</AssemblyName>
     <RootNamespace>FanChenModManager.InGame</RootNamespace>
-    <Version>1.4.1</Version>
+    <Version>1.4.2</Version>
   </PropertyGroup>
 
   <ItemGroup>

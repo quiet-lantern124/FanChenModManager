@@ -24,7 +24,15 @@ public static class UguiFactory
     private static Sprite? _roundedBoxSprite;
     private static Sprite? _starSprite;
 
-    private static readonly Dictionary<string, Sprite?> DiskSpriteCache = new(StringComparer.OrdinalIgnoreCase);
+    public static Canvas AttachSubCanvas(GameObject go, bool addRaycaster = true)
+    {
+        Canvas c = go.GetComponent<Canvas>() ?? go.AddComponent<Canvas>();
+        if (addRaycaster && go.GetComponent<GraphicRaycaster>() == null)
+        {
+            go.AddComponent<GraphicRaycaster>();
+        }
+        return c;
+    }
 
     public static void RegisterHarvestedFont(TMP_FontAsset? font, Material? sharedMaterial = null)
     {
@@ -352,62 +360,6 @@ public static class UguiFactory
         return inside;
     }
 
-    public static Sprite? LoadDiskSpriteCached(string? filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
-        {
-            return null;
-        }
-
-        if (DiskSpriteCache.TryGetValue(filePath, out Sprite? cached))
-        {
-            if (cached == null || !cached.WasCollected)
-            {
-                return cached;
-            }
-        }
-
-        if (!File.Exists(filePath))
-        {
-            DiskSpriteCache[filePath] = null;
-            return null;
-        }
-
-        try
-        {
-            byte[] bytes = File.ReadAllBytes(filePath);
-            if (bytes.Length == 0 || bytes.Length > 18 * 1024 * 1024)
-            {
-                DiskSpriteCache[filePath] = null;
-                return null;
-            }
-
-            var il2cppBytes = new Il2CppStructArray<byte>(bytes);
-            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false);
-            tex.hideFlags = HideFlags.HideAndDontSave;
-            if (!ImageConversion.LoadImage(tex, il2cppBytes, markNonReadable: true))
-            {
-                UnityEngine.Object.Destroy(tex);
-                DiskSpriteCache[filePath] = null;
-                return null;
-            }
-
-            Sprite spr = Sprite.Create(
-                tex,
-                new Rect(0, 0, tex.width, tex.height),
-                new Vector2(0.5f, 0.5f),
-                100f);
-            spr.hideFlags = HideFlags.HideAndDontSave;
-            DiskSpriteCache[filePath] = spr;
-            return spr;
-        }
-        catch
-        {
-            DiskSpriteCache[filePath] = null;
-            return null;
-        }
-    }
-
     public static RectTransform CreateRect(string name, Transform parent)
     {
         var go = new GameObject(name);
@@ -614,7 +566,7 @@ public static class UguiFactory
             ? InkGoldTheme.BtnPrimaryText
             : (activeState ? InkGoldTheme.TextGold : InkGoldTheme.TextPrimary);
 
-        var (root, border, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: true, rounded: true);
+        var (root, border, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: false, rounded: true);
         SetLayout(root.gameObject, preferredWidth: width, minWidth: width, preferredHeight: height, minHeight: height, flexibleWidth: 0f, flexibleHeight: 0f);
 
         fill.raycastTarget = true;
@@ -812,11 +764,7 @@ public static class UguiFactory
     {
         RectTransform rootRt = CreateRect(name, parent);
         SetLayout(rootRt.gameObject, minHeight: 200f, preferredHeight: 240f, flexibleWidth: 1f, flexibleHeight: 1f);
-
-        Image rootImg = rootRt.gameObject.AddComponent<Image>();
-        rootImg.sprite = GetWhiteSprite();
-        rootImg.color = new Color(0f, 0f, 0f, 0.005f);
-        rootImg.raycastTarget = true;
+        AttachSubCanvas(rootRt.gameObject, addRaycaster: true);
 
         ScrollRect scroll = rootRt.gameObject.AddComponent<ScrollRect>();
         scroll.horizontal = false;
@@ -846,13 +794,14 @@ public static class UguiFactory
         fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
         fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        // 6px antique-gold thin vertical Scrollbar with idle fade CanvasGroup
+        // 6px antique-gold thin vertical Scrollbar isolated in its own sub-Canvas for zero-batch-rebuild idle fade
         RectTransform sbRoot = CreateRect("VScrollbar", rootRt);
         sbRoot.anchorMin = new Vector2(1f, 0f);
         sbRoot.anchorMax = new Vector2(1f, 1f);
         sbRoot.pivot = new Vector2(1f, 0.5f);
         sbRoot.anchoredPosition = new Vector2(-2f, 0f);
         sbRoot.sizeDelta = new Vector2(6f, -8f);
+        AttachSubCanvas(sbRoot.gameObject, addRaycaster: true);
         CanvasGroup sbCg = sbRoot.gameObject.AddComponent<CanvasGroup>();
         sbCg.alpha = 0.18f;
 
@@ -899,7 +848,7 @@ public static class UguiFactory
         bool flexibleWidth = false,
         Action<string>? onValueChanged = null)
     {
-        var (root, _, fill) = CreateFramedBox(name, parent, InkGoldTheme.InputFill, InkGoldTheme.InputBorder, borderThickness: 1f, raycastTarget: true, rounded: true);
+        var (root, _, fill) = CreateFramedBox(name, parent, InkGoldTheme.InputFill, InkGoldTheme.InputBorder, borderThickness: 1f, raycastTarget: false, rounded: true);
         SetLayout(
             root.gameObject,
             preferredWidth: width,
@@ -1026,11 +975,98 @@ public static class UguiFactory
         return (root, bar, lbl);
     }
 
-    /// <summary>
-    /// Native 《不问凡尘》 Settings-style Left Sidebar Navigation Button:
-    /// 156x44 warm obsidian #1C1915, active #2C2418 with 1px #B89658 antique-gold border + 3px left gold accent bar.
-    /// </summary>
-    public static Button CreateSidebarNavButton(
+    public sealed class SidebarNavButtonHandle
+    {
+        public RectTransform Root { get; init; } = null!;
+        public Button Button { get; init; } = null!;
+        public Image Border { get; init; } = null!;
+        public Image Fill { get; init; } = null!;
+        public GameObject LeftGoldBarGo { get; init; } = null!;
+        public TextMeshProUGUI Label { get; init; } = null!;
+        public GameObject CountPillGo { get; init; } = null!;
+        public Image CountPillBorder { get; init; } = null!;
+        public Image CountPillFill { get; init; } = null!;
+        public TextMeshProUGUI CountPillText { get; init; } = null!;
+
+        private bool _initialized;
+        private bool _lastActive;
+        private bool _lastWarn;
+        private string _lastCountText = "";
+
+        public bool IsAlive => Root != null && !Root.WasCollected;
+
+        public void SetState(bool isActive, string? countText, bool highlightWarning)
+        {
+            if (!IsAlive)
+            {
+                return;
+            }
+
+            string normalizedCount = countText ?? "";
+            if (_initialized &&
+                _lastActive == isActive &&
+                _lastWarn == highlightWarning &&
+                string.Equals(_lastCountText, normalizedCount, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _initialized = true;
+            _lastActive = isActive;
+            _lastWarn = highlightWarning;
+            _lastCountText = normalizedCount;
+
+            Color fillCol = isActive ? InkGoldTheme.TabActiveFill : InkGoldTheme.TabInactiveFill;
+            Color borderCol = isActive ? InkGoldTheme.TabActiveBorder : InkGoldTheme.CardBorderSubtle;
+
+            UiMotionKit.UpdateInteractiveColors(
+                Root,
+                normalBorder: borderCol,
+                hoverBorder: InkGoldTheme.CardBorderGold,
+                normalFill: fillCol,
+                hoverFill: isActive ? InkGoldTheme.TabActiveFill : InkGoldTheme.CardHover,
+                isSelected: isActive,
+                animateNow: false);
+
+            if (LeftGoldBarGo != null && !LeftGoldBarGo.WasCollected && LeftGoldBarGo.activeSelf != isActive)
+            {
+                LeftGoldBarGo.SetActive(isActive);
+            }
+
+            if (Label != null && !Label.WasCollected)
+            {
+                Label.color = isActive ? InkGoldTheme.TextBright : InkGoldTheme.TextSecondary;
+                Label.fontStyle = isActive ? FontStyles.Bold : FontStyles.Normal;
+            }
+
+            bool showCount = !string.IsNullOrEmpty(normalizedCount);
+            if (CountPillGo != null && !CountPillGo.WasCollected)
+            {
+                if (CountPillGo.activeSelf != showCount)
+                {
+                    CountPillGo.SetActive(showCount);
+                }
+                if (showCount)
+                {
+                    Color badgeFill = highlightWarning ? InkGoldTheme.RoseFill : (isActive ? InkGoldTheme.BronzeTagFill : InkGoldTheme.BtnMutedFill);
+                    Color badgeBorder = highlightWarning ? InkGoldTheme.RoseBorder : (isActive ? InkGoldTheme.BronzeTagBorder : InkGoldTheme.BtnMutedBorder);
+                    Color badgeTxt = highlightWarning ? InkGoldTheme.RoseText : (isActive ? InkGoldTheme.TextGold : InkGoldTheme.TextMuted);
+                    if (CountPillFill != null && !CountPillFill.WasCollected) CountPillFill.color = badgeFill;
+                    if (CountPillBorder != null && !CountPillBorder.WasCollected) CountPillBorder.color = badgeBorder;
+                    if (CountPillText != null && !CountPillText.WasCollected)
+                    {
+                        CountPillText.color = badgeTxt;
+                        if (!string.Equals(CountPillText.text, normalizedCount, StringComparison.Ordinal))
+                        {
+                            CountPillText.text = normalizedCount;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public static SidebarNavButtonHandle CreateSidebarNavButtonWithHandle(
         string name,
         Transform parent,
         string labelText,
@@ -1042,7 +1078,7 @@ public static class UguiFactory
         Color fillCol = isActive ? InkGoldTheme.TabActiveFill : InkGoldTheme.TabInactiveFill;
         Color borderCol = isActive ? InkGoldTheme.TabActiveBorder : InkGoldTheme.CardBorderSubtle;
 
-        var (root, border, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: true, rounded: true);
+        var (root, border, fill) = CreateFramedBox(name, parent, fillCol, borderCol, borderThickness: 1f, raycastTarget: false, rounded: true);
         SetLayout(root.gameObject, preferredWidth: 156f, minWidth: 156f, preferredHeight: 44f, minHeight: 44f, flexibleWidth: 0f, flexibleHeight: 0f);
 
         fill.raycastTarget = true;
@@ -1063,16 +1099,14 @@ public static class UguiFactory
             buttonRef: btn,
             isSelected: isActive);
 
-        if (isActive)
-        {
-            Image leftBar = CreatePanel("LeftGoldBar", fill.transform, InkGoldTheme.TabIndicatorGold, raycastTarget: false);
-            RectTransform barRt = leftBar.rectTransform;
-            barRt.anchorMin = new Vector2(0f, 0.14f);
-            barRt.anchorMax = new Vector2(0f, 0.86f);
-            barRt.pivot = new Vector2(0f, 0.5f);
-            barRt.anchoredPosition = new Vector2(1f, 0f);
-            barRt.sizeDelta = new Vector2(3f, 0f);
-        }
+        Image leftBar = CreatePanel("LeftGoldBar", fill.transform, InkGoldTheme.TabIndicatorGold, raycastTarget: false);
+        RectTransform barRt = leftBar.rectTransform;
+        barRt.anchorMin = new Vector2(0f, 0.14f);
+        barRt.anchorMax = new Vector2(0f, 0.86f);
+        barRt.pivot = new Vector2(0f, 0.5f);
+        barRt.anchoredPosition = new Vector2(1f, 0f);
+        barRt.sizeDelta = new Vector2(3f, 0f);
+        leftBar.gameObject.SetActive(isActive);
 
         RectTransform contentRow = CreateRect("ContentRow", fill.transform);
         StretchFull(contentRow, left: 12f, bottom: 4f, right: 8f, top: 4f);
@@ -1088,13 +1122,17 @@ public static class UguiFactory
             bold: isActive);
         SetLayout(lbl.gameObject, preferredHeight: 32f, flexibleWidth: 1f, flexibleHeight: 0f);
 
-        if (!string.IsNullOrEmpty(countText))
-        {
-            Color badgeFill = highlightWarning ? InkGoldTheme.RoseFill : (isActive ? InkGoldTheme.BronzeTagFill : InkGoldTheme.BtnMutedFill);
-            Color badgeBorder = highlightWarning ? InkGoldTheme.RoseBorder : (isActive ? InkGoldTheme.BronzeTagBorder : InkGoldTheme.BtnMutedBorder);
-            Color badgeTxt = highlightWarning ? InkGoldTheme.RoseText : (isActive ? InkGoldTheme.TextGold : InkGoldTheme.TextMuted);
-            CreateBadge("CountPill", contentRow, countText!, badgeFill, badgeBorder, badgeTxt, width: 36f, height: 21f);
-        }
+        var (pillRoot, pillBorder, pillFill) = CreateFramedBox(
+            "CountPill",
+            contentRow,
+            InkGoldTheme.BtnMutedFill,
+            InkGoldTheme.BtnMutedBorder,
+            borderThickness: 1f,
+            raycastTarget: false,
+            rounded: true);
+        SetLayout(pillRoot.gameObject, preferredWidth: 36f, minWidth: 36f, preferredHeight: 21f, minHeight: 21f, flexibleWidth: 0f, flexibleHeight: 0f);
+        TextMeshProUGUI pillTxt = CreateText("Text", pillFill.transform, "", InkGoldTheme.FontBadge, InkGoldTheme.TextMuted, TextAlignmentOptions.Center, bold: false);
+        StretchFull(pillTxt.rectTransform, left: 6f, bottom: 1f, right: 6f, top: 1f);
 
         Action wrappedNavClick = () =>
         {
@@ -1102,7 +1140,38 @@ public static class UguiFactory
             onClick();
         };
         btn.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(wrappedNavClick));
-        return btn;
+
+        var handle = new SidebarNavButtonHandle
+        {
+            Root = root,
+            Button = btn,
+            Border = border,
+            Fill = fill,
+            LeftGoldBarGo = leftBar.gameObject,
+            Label = lbl,
+            CountPillGo = pillRoot.gameObject,
+            CountPillBorder = pillBorder,
+            CountPillFill = pillFill,
+            CountPillText = pillTxt,
+        };
+        handle.SetState(isActive, countText, highlightWarning);
+        return handle;
+    }
+
+    /// <summary>
+    /// Native 《不问凡尘》 Settings-style Left Sidebar Navigation Button:
+    /// 156x44 warm obsidian #1C1915, active #2C2418 with 1px #B89658 antique-gold border + 3px left gold accent bar.
+    /// </summary>
+    public static Button CreateSidebarNavButton(
+        string name,
+        Transform parent,
+        string labelText,
+        string? countText,
+        bool isActive,
+        bool highlightWarning,
+        Action onClick)
+    {
+        return CreateSidebarNavButtonWithHandle(name, parent, labelText, countText, isActive, highlightWarning, onClick).Button;
     }
 
     public static void ClearChildren(Transform? parent)

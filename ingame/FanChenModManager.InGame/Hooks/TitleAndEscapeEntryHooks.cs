@@ -23,12 +23,22 @@ public static class TitleAndEscapeEntryHooks
 
     private static Component? _activeMainMenuPanel;
     private static Component? _activeEscapeMenuPanel;
+    private static volatile bool _isMainMenuShowing;
+    private static float _nextFallbackProbeTime;
+    private static bool _fallbackProbeResult;
+    private static Type? _cachedMainMenuType;
+    private static PropertyInfo? _cachedMainMenuRootProp;
+    private static FieldInfo? _cachedMainMenuRootField;
+    private static PropertyInfo? _cachedViewStateProp;
+    private static FieldInfo? _cachedViewStateField;
     private static GameObject? _injectedMainMenuBtnGo;
     private static object? _injectedMainEntryButton;
     private static GameObject? _injectedEscapeEntryGo;
     private static Image? _escapeHoverSelectImage;
     private static Il2CppSystem.Action? _escapeClickDelegate;
     private static Il2CppSystem.Action<bool>? _escapeHoverDelegate;
+
+    public static event Action? OnMainMenuVisibilityChanged;
 
     private static readonly List<(CanvasGroup Group, bool WasAdded, bool PrevInteractable, bool PrevBlocksRaycasts)> FrozenGroups = new();
 
@@ -160,31 +170,76 @@ public static class TitleAndEscapeEntryHooks
     {
         try
         {
-            if (IsAliveComponent(_activeMainMenuPanel) && _activeMainMenuPanel!.gameObject.activeInHierarchy)
+            if (!MainMenuHooksInstalled)
             {
-                object? mainRootObj = SafeReflection.TryGetMemberValue(_activeMainMenuPanel, "_mainMenuRoot", "MainMenuRoot");
-                if (mainRootObj is GameObject mainRootGo && !mainRootGo.WasCollected)
+                // Low-frequency (2.0s) resilient fallback only if L1 MainMenuPanel hooks failed to install
+                float now = Time.unscaledTime;
+                if (now >= _nextFallbackProbeTime)
                 {
-                    return mainRootGo.activeInHierarchy;
+                    _nextFallbackProbeTime = now + 2.0f;
+                    GameObject? fallbackGo = GameObject.Find("MainMenuPanel") ?? GameObject.Find("MainMenuPanel(Clone)");
+                    _fallbackProbeResult = fallbackGo != null && !fallbackGo.WasCollected && fallbackGo.activeInHierarchy;
                 }
-
-                object? viewStateObj = SafeReflection.TryGetMemberValue(_activeMainMenuPanel, "_currentViewState", "CurrentViewState");
-                if (viewStateObj != null)
-                {
-                    int stateCode = Convert.ToInt32(viewStateObj);
-                    return stateCode == 0;
-                }
-
-                return true;
+                return _fallbackProbeResult;
             }
 
-            GameObject? fallbackGo = GameObject.Find("MainMenuPanel") ?? GameObject.Find("MainMenuPanel(Clone)");
-            return fallbackGo != null && !fallbackGo.WasCollected && fallbackGo.activeInHierarchy;
+            if (!_isMainMenuShowing)
+            {
+                return false;
+            }
+
+            Component? panel = _activeMainMenuPanel;
+            if (!IsAliveComponent(panel) || !panel!.gameObject.activeInHierarchy)
+            {
+                // Never clear _isMainMenuShowing inside the getter: sub-panels may toggle SetActive(false)->SetActive(true)
+                // without re-invoking OnShow(); OnMainMenuHidePostfix is the authoritative lifecycle signal.
+                return false;
+            }
+
+            EnsureMainMenuMemberCache(panel.GetType());
+
+            object? mainRootObj = _cachedMainMenuRootProp != null
+                ? _cachedMainMenuRootProp.GetValue(panel)
+                : _cachedMainMenuRootField?.GetValue(panel);
+            if (mainRootObj is GameObject mainRootGo && !mainRootGo.WasCollected)
+            {
+                return mainRootGo.activeInHierarchy;
+            }
+
+            object? viewStateObj = _cachedViewStateProp != null
+                ? _cachedViewStateProp.GetValue(panel)
+                : _cachedViewStateField?.GetValue(panel);
+            if (viewStateObj != null)
+            {
+                int stateCode = Convert.ToInt32(viewStateObj);
+                return stateCode == 0;
+            }
+
+            return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    private static void EnsureMainMenuMemberCache(Type panelType)
+    {
+        if (_cachedMainMenuType == panelType)
+        {
+            return;
+        }
+
+        _cachedMainMenuType = panelType;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+        _cachedMainMenuRootProp = panelType.GetProperty("MainMenuRoot", flags) ?? panelType.GetProperty("_mainMenuRoot", flags);
+        _cachedMainMenuRootField = _cachedMainMenuRootProp == null
+            ? (panelType.GetField("_mainMenuRoot", flags) ?? panelType.GetField("MainMenuRoot", flags))
+            : null;
+        _cachedViewStateProp = panelType.GetProperty("CurrentViewState", flags) ?? panelType.GetProperty("_currentViewState", flags);
+        _cachedViewStateField = _cachedViewStateProp == null
+            ? (panelType.GetField("_currentViewState", flags) ?? panelType.GetField("CurrentViewState", flags))
+            : null;
     }
 
     public static bool IsL1ButtonAlive()
@@ -305,7 +360,13 @@ public static class TitleAndEscapeEntryHooks
             if (__instance is Component panelComp)
             {
                 _activeMainMenuPanel = panelComp;
+                _isMainMenuShowing = true;
+                EnsureMainMenuMemberCache(panelComp.GetType());
                 NativeGameBridgeService.HarvestNativeUiAudioFromPanel(panelComp.gameObject);
+            }
+            else
+            {
+                _isMainMenuShowing = true;
             }
 
             HarvestFontFromPanel(__instance);
@@ -316,10 +377,12 @@ public static class TitleAndEscapeEntryHooks
                 {
                     _injectedMainMenuBtnGo.SetActive(false);
                 }
+                OnMainMenuVisibilityChanged?.Invoke();
                 return;
             }
 
             InjectOrUpdateMainMenuButton(__instance);
+            OnMainMenuVisibilityChanged?.Invoke();
         }
         catch (Exception ex)
         {
@@ -331,6 +394,8 @@ public static class TitleAndEscapeEntryHooks
     {
         try
         {
+            _isMainMenuShowing = false;
+            OnMainMenuVisibilityChanged?.Invoke();
             ModManagerModalHost? host = ModManagerModalHost.Current;
             if (host != null && host.IsModalOpen && !host.OpenedFromGameplay)
             {

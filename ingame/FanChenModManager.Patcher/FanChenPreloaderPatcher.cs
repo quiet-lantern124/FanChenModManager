@@ -4,7 +4,7 @@ using FanChenModManager.Shared;
 
 namespace FanChenModManager.Patcher;
 
-[PatcherPluginInfo("com.fanchen.modmanager.patcher", "FanChenModManager.Patcher", "1.4.1")]
+[PatcherPluginInfo("com.fanchen.modmanager.patcher", "FanChenModManager.Patcher", "1.4.2")]
 public sealed class FanChenPreloaderPatcher : BasePatcher
 {
     public override void Initialize()

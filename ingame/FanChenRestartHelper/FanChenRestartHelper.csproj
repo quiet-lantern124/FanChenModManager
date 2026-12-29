@@ -3,7 +3,7 @@
     <OutputType>WinExe</OutputType>
     <AssemblyName>FanChenRestartHelper</AssemblyName>
     <RootNamespace>FanChenModManager.RestartHelper</RootNamespace>
-    <Version>1.4.1</Version>
+    <Version>1.4.2</Version>
     <GenerateDependencyFile>true</GenerateDependencyFile>
     <RollForward>Major</RollForward>
   </PropertyGroup>

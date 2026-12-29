@@ -307,6 +307,16 @@ public sealed class SteamWorkshopService
     private int _browseRequestSeq;
     private int _activeBrowseRequestId;
     private float _lastDownloadPollTime;
+    private List<ulong> _cachedUpdatableIds = new();
+    private bool _cachedUpdatableIdsValid;
+    private float _cachedUpdatableIdsAt = -100f;
+    private const float UpdatableIdsCacheTtlSeconds = 5.0f;
+
+    private static readonly object MetaCacheMemoLock = new();
+    private static Dictionary<string, WorkshopCachedMetaEntry>? _metaCacheMemo;
+    private static string _metaCacheMemoFingerprint = "";
+    private static long _metaCacheMemoCheckedUtcTicks;
+    private static readonly long MetaCacheMemoRecheckIntervalTicks = TimeSpan.FromSeconds(1.5).Ticks;
 
     /// <summary>
     /// Optional clock override for deterministic unit testing of circuit breakers and TTL expiration.
@@ -358,22 +368,36 @@ public sealed class SteamWorkshopService
 
     public ulong CurrentPriorityDownloadId => _currentPriorityDownloadId;
 
-    public bool IsQueuedOrDownloading(ulong publishedFileId)
+    private bool IsTrackedInLocalDownloadQueues(ulong publishedFileId)
     {
         if (publishedFileId == 0UL)
         {
             return false;
         }
-        if (_activeDownloads.Contains(publishedFileId) ||
-            _downloadQueue.Contains(publishedFileId) ||
-            _currentPriorityDownloadId == publishedFileId ||
-            _pendingSubscribeIds.Contains(publishedFileId) ||
-            _batchSubscribeQueuedSet.Contains(publishedFileId))
+        return _activeDownloads.Contains(publishedFileId) ||
+               _downloadQueue.Contains(publishedFileId) ||
+               _currentPriorityDownloadId == publishedFileId ||
+               _pendingSubscribeIds.Contains(publishedFileId) ||
+               _batchSubscribeQueuedSet.Contains(publishedFileId);
+    }
+
+    public bool IsQueuedOrDownloading(ulong publishedFileId)
+    {
+        if (IsTrackedInLocalDownloadQueues(publishedFileId))
         {
             return true;
         }
+        if (publishedFileId == 0UL)
+        {
+            return false;
+        }
         WorkshopLiveItemStatus st = GetLiveItemStatus(publishedFileId);
         return st.IsDownloading || st.State == WorkshopLiveStateKind.Pending;
+    }
+
+    public void InvalidateUpdatableIdsCache()
+    {
+        _cachedUpdatableIdsValid = false;
     }
 
     /// <summary>
@@ -942,6 +966,7 @@ public sealed class SteamWorkshopService
                 if (!string.IsNullOrWhiteSpace(gameDir) || !string.IsNullOrWhiteSpace(managerDataDir))
                 {
                     WorkshopMetaCacheStore.UpsertBatch(gameDir, managerDataDir, cacheUpserts);
+                    InvalidateMetaCacheMemo();
                 }
             }
             catch
@@ -1217,6 +1242,7 @@ public sealed class SteamWorkshopService
                 _downloadQueue.Add(fileId);
             }
             _activeDownloads.Add(fileId);
+            InvalidateUpdatableIdsCache();
             queuedBehindOther = true;
             return true;
         }
@@ -1226,6 +1252,7 @@ public sealed class SteamWorkshopService
         _currentPriorityStartedAt = now;
         _currentPriorityLastSeenActiveAt = now;
         _activeDownloads.Add(fileId);
+        InvalidateUpdatableIdsCache();
 
         bool accepted = SteamNativeApi.TryDownloadItem(fileId, highPriority: true);
         _currentPriorityDownloadAccepted = accepted;
@@ -1474,33 +1501,47 @@ public sealed class SteamWorkshopService
     /// Fast synchronous scan of subscribed Workshop items (excluding in-session unsubscribed and
     /// currently downloading/queued items) that either report Steam k_EItemStateNeedsUpdate or have a
     /// cached remote TimeUpdated newer than InstallTimestamp + 15s.
+    /// Uses mtime-cached metadata and a 5s result cache with single GetLiveItemStatus() per item.
     /// </summary>
     public List<ulong> GetKnownUpdatableWorkshopIds()
     {
+        float now = GetSafeUnscaledTime();
+        if (_cachedUpdatableIdsValid && (now - _cachedUpdatableIdsAt) < UpdatableIdsCacheTtlSeconds)
+        {
+            return new List<ulong>(_cachedUpdatableIds);
+        }
+
         var updatable = new List<ulong>();
         List<ulong> subscribedIds = CollectSubscribedWorkshopIdsForUpdateCheck();
-        if (subscribedIds.Count == 0)
+        if (subscribedIds.Count > 0)
         {
-            return updatable;
+            IReadOnlyDictionary<string, WorkshopCachedMetaEntry> metaCache = LoadPersistedMetaCacheSafe();
+            foreach (ulong fileId in subscribedIds)
+            {
+                if (fileId == 0UL || IsUnsubscribedInSession(fileId))
+                {
+                    continue;
+                }
+
+                bool trackedInQueue = IsTrackedInLocalDownloadQueues(fileId);
+                if (trackedInQueue)
+                {
+                    continue;
+                }
+
+                WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
+                long remoteUpdated = GetCachedRemoteTimeUpdated(fileId, metaCache);
+                if (IsWorkshopItemUpdatable(live, remoteUpdated, isQueuedOrDownloading: false))
+                {
+                    updatable.Add(fileId);
+                }
+            }
         }
 
-        Dictionary<string, WorkshopCachedMetaEntry> metaCache = LoadPersistedMetaCacheSafe();
-        foreach (ulong fileId in subscribedIds)
-        {
-            if (fileId == 0UL || IsUnsubscribedInSession(fileId))
-            {
-                continue;
-            }
-
-            WorkshopLiveItemStatus live = GetLiveItemStatus(fileId);
-            long remoteUpdated = GetCachedRemoteTimeUpdated(fileId, metaCache);
-            if (IsWorkshopItemUpdatable(live, remoteUpdated, IsQueuedOrDownloading(fileId)))
-            {
-                updatable.Add(fileId);
-            }
-        }
-
-        return updatable;
+        _cachedUpdatableIds = updatable;
+        _cachedUpdatableIdsValid = true;
+        _cachedUpdatableIdsAt = now;
+        return new List<ulong>(updatable);
     }
 
     /// <summary>
@@ -1660,7 +1701,7 @@ public sealed class SteamWorkshopService
                 ? freshTs
                 : GetCachedRemoteTimeUpdated(fileId, metaCache);
 
-            if (IsWorkshopItemUpdatable(live, remoteUpdated, IsQueuedOrDownloading(fileId)))
+            if (IsWorkshopItemUpdatable(live, remoteUpdated, IsTrackedInLocalDownloadQueues(fileId)))
             {
                 updatableIds.Add(fileId);
             }
@@ -1676,6 +1717,17 @@ public sealed class SteamWorkshopService
                     queuedCount++;
                 }
             }
+        }
+
+        if (autoQueueDownloads && queuedCount > 0)
+        {
+            InvalidateUpdatableIdsCache();
+        }
+        else
+        {
+            _cachedUpdatableIds = new List<ulong>(updatableIds);
+            _cachedUpdatableIdsValid = true;
+            _cachedUpdatableIdsAt = GetSafeUnscaledTime();
         }
 
         string checkedScopeText = includesSelfManager
@@ -1730,6 +1782,101 @@ public sealed class SteamWorkshopService
     }
 
     public const ulong SelfManagerWorkshopId = 3863786193UL;
+
+    /// <summary>
+    /// Returns true ONLY when Steam is actively initialized, subscribed items were successfully queried,
+    /// the subscription list does NOT contain SelfManagerWorkshopId (3863786193), Steam item state does not
+    /// report subscribed, AND the local Workshop directory for 3863786193 does not exist.
+    /// Zero false positives when offline or when Steam IPC is unavailable.
+    /// </summary>
+    public bool IsSelfWorkshopItemUnsubscribed()
+    {
+        try
+        {
+            if (!SteamNativeApi.IsSteamAvailable())
+            {
+                return false;
+            }
+
+            if (!SteamNativeApi.TryGetSubscribedItems(out ulong[] subscribedIds, includeLocallyDisabled: false))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < subscribedIds.Length; i++)
+            {
+                if (subscribedIds[i] == SelfManagerWorkshopId)
+                {
+                    return false;
+                }
+            }
+
+            if (SteamNativeApi.TryGetItemState(SelfManagerWorkshopId, out uint stateFlags) &&
+                (stateFlags & (uint)SteamItemStateFlags.k_EItemStateSubscribed) != 0)
+            {
+                return false;
+            }
+
+            string selfWorkshopDir = TryResolveLocalWorkshopFolder(
+                SelfManagerWorkshopId.ToString(CultureInfo.InvariantCulture));
+            if (!string.IsNullOrEmpty(selfWorkshopDir) && Directory.Exists(selfWorkshopDir))
+            {
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Dedicated explicit self-unsubscribe API invoked ONLY from the double-confirmed in-game
+    /// self-uninstall flow (normal UnsubscribeItem still protects against accidental self-unsubscribe).
+    /// </summary>
+    public bool TryUnsubscribeSelfWorkshopItem(out string message)
+    {
+        if (!SteamNativeApi.IsSteamAvailable())
+        {
+            message = "当前未检测到游戏内 Steam 会话，请在 Steam 创意工坊手动取消订阅本盒子";
+            return false;
+        }
+
+        try
+        {
+            bool nativeOk = SteamNativeApi.TryUnsubscribeItem(SelfManagerWorkshopId, out ulong apiCall);
+            if (!nativeOk)
+            {
+                message = "向 Steam 发送取消订阅请求失败，请稍后在 Steam 创意工坊手动取消订阅";
+                return false;
+            }
+
+            _unsubscribedInSession[SelfManagerWorkshopId] = 1;
+            InvalidateUpdatableIdsCache();
+
+            if (apiCall != SteamNativeApi.InvalidApiCall)
+            {
+                _pendingSubCalls.Add(new PendingSubApiCall
+                {
+                    ApiCallHandle = apiCall,
+                    PublishedFileId = SelfManagerWorkshopId,
+                    Kind = PendingApiOpKind.Unsubscribe,
+                    StartedAtRealtime = GetSafeUnscaledTime(),
+                });
+            }
+
+            ForgetUnsubscribedItemInGame(SelfManagerWorkshopId);
+            message = "已向 Steam 发送取消订阅《凡尘模组盒子》请求";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = $"发送 Steam 取消订阅请求异常：{ex.Message}";
+            return false;
+        }
+    }
 
     public bool UnsubscribeItem(ulong fileId) => UnsubscribeItem(fileId, out _);
 
@@ -1796,6 +1943,7 @@ public sealed class SteamWorkshopService
         }
 
         _unsubscribedInSession[fileId] = 1;
+        InvalidateUpdatableIdsCache();
 
         if (wasCurrentPriority)
         {
@@ -2000,6 +2148,16 @@ public sealed class SteamWorkshopService
     /// </summary>
     public void TickUpdate()
     {
+        // 0) Drain InGameStateStore async reload main-thread continuations
+        try
+        {
+            InGameStateStore.Instance.DrainMainThreadCallbacks();
+        }
+        catch (Exception ex)
+        {
+            Plugin.LogSource?.LogWarning($"[WorkshopService] StateStore main-thread drain error: {ex.Message}");
+        }
+
         // 1) Drain queued main-thread callbacks (bounded per frame to prevent hitches)
         int drained = 0;
         while (drained < 16 && _mainThreadQueue.TryDequeue(out Action? action))
@@ -2245,6 +2403,7 @@ public sealed class SteamWorkshopService
 
             if (finishedNow != null)
             {
+                var completedEvents = new List<(ulong Id, string Folder)>(finishedNow.Count);
                 foreach (ulong completedId in finishedNow)
                 {
                     _activeDownloads.Remove(completedId);
@@ -2261,17 +2420,24 @@ public sealed class SteamWorkshopService
                         ? finalStatus.InstallFolder
                         : TryResolveLocalWorkshopFolder(completedId.ToString(CultureInfo.InvariantCulture));
 
-                    RescanNativeModRegistryInGame();
+                    completedEvents.Add((completedId, folder));
+                }
 
-                    try
-                    {
-                        InGameStateStore.Instance.ReloadAll();
-                    }
-                    catch
-                    {
-                        // Ignore reload race
-                    }
+                // Coalesced post-download refresh OUTSIDE the foreach (never block main thread with sync ReloadAll!)
+                InvalidateUpdatableIdsCache();
+                RescanNativeModRegistryInGame();
 
+                try
+                {
+                    InGameStateStore.Instance.ReloadAllAsync();
+                }
+                catch
+                {
+                    // Ignore reload race
+                }
+
+                foreach (var (completedId, folder) in completedEvents)
+                {
                     try
                     {
                         ItemDownloadCompleted?.Invoke(completedId, folder);
@@ -4366,12 +4532,87 @@ public sealed class SteamWorkshopService
         return (gameDir, managerDataDir);
     }
 
+    private static void InvalidateMetaCacheMemo()
+    {
+        lock (MetaCacheMemoLock)
+        {
+            _metaCacheMemo = null;
+            _metaCacheMemoFingerprint = "";
+            _metaCacheMemoCheckedUtcTicks = 0L;
+        }
+    }
+
+    private static string BuildMetaCacheFilesFingerprint(string? gameDir, string? managerDataDir)
+    {
+        var sb = new StringBuilder(128);
+        AppendFileMtimeStamp(sb, !string.IsNullOrWhiteSpace(managerDataDir)
+            ? Path.Combine(managerDataDir!, "workshop_meta_cache.json")
+            : null);
+        AppendFileMtimeStamp(sb, !string.IsNullOrWhiteSpace(gameDir)
+            ? Path.Combine(gameDir!, "BepInEx", "cache", "FanChenModManager", "workshop_meta_cache.json")
+            : null);
+        return sb.ToString();
+    }
+
+    private static void AppendFileMtimeStamp(StringBuilder sb, string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                var fi = new FileInfo(filePath);
+                sb.Append(filePath).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
+            }
+            else
+            {
+                sb.Append(filePath).Append("|missing;");
+            }
+        }
+        catch
+        {
+            sb.Append(filePath).Append("|err;");
+        }
+    }
+
     private static Dictionary<string, WorkshopCachedMetaEntry> LoadPersistedMetaCacheSafe()
     {
         try
         {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            lock (MetaCacheMemoLock)
+            {
+                if (_metaCacheMemo != null &&
+                    (nowTicks - _metaCacheMemoCheckedUtcTicks) < MetaCacheMemoRecheckIntervalTicks)
+                {
+                    return _metaCacheMemo;
+                }
+            }
+
             var (gameDir, managerDataDir) = GetMetaCacheDirsSafe();
-            return WorkshopMetaCacheStore.LoadMerged(gameDir, managerDataDir);
+            string fp = BuildMetaCacheFilesFingerprint(gameDir, managerDataDir);
+
+            lock (MetaCacheMemoLock)
+            {
+                if (_metaCacheMemo != null &&
+                    string.Equals(_metaCacheMemoFingerprint, fp, StringComparison.Ordinal))
+                {
+                    _metaCacheMemoCheckedUtcTicks = nowTicks;
+                    return _metaCacheMemo;
+                }
+            }
+
+            Dictionary<string, WorkshopCachedMetaEntry> loaded = WorkshopMetaCacheStore.LoadMerged(gameDir, managerDataDir);
+            lock (MetaCacheMemoLock)
+            {
+                _metaCacheMemo = loaded;
+                _metaCacheMemoFingerprint = fp;
+                _metaCacheMemoCheckedUtcTicks = nowTicks;
+                return _metaCacheMemo;
+            }
         }
         catch
         {
@@ -4428,6 +4669,7 @@ public sealed class SteamWorkshopService
             if (batch.Count > 0)
             {
                 WorkshopMetaCacheStore.UpsertBatch(gameDir, managerDataDir, batch);
+                InvalidateMetaCacheMemo();
             }
         }
         catch
@@ -4478,6 +4720,7 @@ public sealed class SteamWorkshopService
             if (batch.Count > 0)
             {
                 WorkshopMetaCacheStore.UpsertBatch(gameDir, managerDataDir, batch);
+                InvalidateMetaCacheMemo();
             }
         }
         catch

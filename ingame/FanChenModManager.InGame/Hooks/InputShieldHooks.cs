@@ -23,12 +23,20 @@ public static class InputShieldHooks
 
     public static bool ShouldBlockGameInput()
     {
-        ModManagerModalHost? host = ModManagerModalHost.Current;
-        if (host != null && host.IsModalOpen)
+        if (ModManagerModalHost.IsModalOpenFast)
         {
             return true;
         }
-        return Time.frameCount <= _lastModalClosedFrame + 1;
+        if (_lastModalClosedFrame < 0)
+        {
+            return false;
+        }
+        if (Time.frameCount <= _lastModalClosedFrame + 1)
+        {
+            return true;
+        }
+        _lastModalClosedFrame = -100;
+        return false;
     }
 
     public static void Install(Harmony harmony)

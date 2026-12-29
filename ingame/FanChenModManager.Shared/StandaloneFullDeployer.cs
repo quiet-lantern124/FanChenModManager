@@ -8,6 +8,13 @@ using System.Text.RegularExpressions;
 
 namespace FanChenModManager.Shared;
 
+public sealed class StandalonePreloaderDeployResult
+{
+    public List<string> DeployedModIds { get; } = new();
+    public List<string> FailedModIds { get; } = new();
+    public List<string> Warnings { get; } = new();
+}
+
 /// <summary>
 /// Full native C# deployment engine for FanChenModManager v1.3.0.
 /// Extracts bepinex_zip (GB18030/UTF-8), deploys bepinex_mirror/direct/payload while stripping bundled BepInEx core,
@@ -1153,9 +1160,18 @@ public static class StandaloneFullDeployer
             Path.Combine(gameDir, "BepInEx", "config", "FanChenModManager.pending_ops.json"),
         });
 
-        // Write bridge.json & export fresh ingame_catalog.json
-        WriteBridgeConfig(paths);
-        ExportInGameCatalog(paths, state, resolvedRules, syncToGameDir: true);
+        // Write bridge.json & export fresh ingame_catalog.json ONLY when enable_ingame_ui is enabled!
+        // When enable_ingame_ui == false, NEVER rewrite FanChenModManager.bridge.json / catalog.json into BepInEx/config/.
+        bool wantInGameUiAfterDeploy = StandaloneJsonHelper.GetBool(state, "enable_ingame_ui", true);
+        if (wantInGameUiAfterDeploy)
+        {
+            WriteBridgeConfig(paths);
+            ExportInGameCatalog(paths, state, resolvedRules, syncToGameDir: true);
+        }
+        else
+        {
+            ExportInGameCatalog(paths, state, resolvedRules, syncToGameDir: false);
+        }
 
         result.PreservedConfigs = result.PreservedConfigs.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
         result.ProtectedContracts = result.ProtectedContracts.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
@@ -1627,6 +1643,64 @@ public static class StandaloneFullDeployer
         StandaloneNpcAndRulesDb resolvedRules = rules ?? StandaloneNpcAndRulesDb.Load(paths);
         JsonObject resolvedState = stateObj ?? StandaloneModScanner.LoadStateOrDefault(paths);
         StandaloneFullScanSnapshot snap = StandaloneModScanner.ScanFullCatalogSnapshot(paths, resolvedState, resolvedRules);
+
+        // Disambiguate shared PluginDirs using deploy_manifest.json ownership:
+        // If another mod explicitly owns a PluginDir in deploy_manifest.json and `m` is NOT recorded there,
+        // do NOT falsely report `m.Deployed = true` in catalog.json (e.g. 3860456011 vs 3849124280 in WorldApartTrainer/).
+        JsonObject? manifest = File.Exists(paths.EffectiveManifestPath)
+            ? StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveManifestPath)
+            : null;
+        if (manifest?["deployed_mods"] is JsonObject dmObj && dmObj.Count > 0)
+        {
+            var pdirOwners = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in dmObj)
+            {
+                if (kv.Value is JsonObject recObj)
+                {
+                    foreach (string pd in StandaloneJsonHelper.ReadStringList(recObj["plugin_dirs"]))
+                    {
+                        if (string.IsNullOrWhiteSpace(pd))
+                        {
+                            continue;
+                        }
+                        if (!pdirOwners.TryGetValue(pd, out HashSet<string>? owners))
+                        {
+                            owners = new HashSet<string>(StringComparer.Ordinal);
+                            pdirOwners[pd] = owners;
+                        }
+                        owners.Add(kv.Key);
+                    }
+                }
+            }
+
+            int extraDirty = 0;
+            foreach (StandaloneModRecord m in snap.Mods)
+            {
+                if (!m.IsCodeMod || !m.Deployed || m.PluginDirs.Count == 0 || dmObj[m.Id] != null)
+                {
+                    continue;
+                }
+                bool ownedByOther = m.PluginDirs.Any(pd =>
+                    pdirOwners.TryGetValue(pd, out HashSet<string>? owners) &&
+                    owners.Any(o => !string.Equals(o, m.Id, StringComparison.Ordinal)));
+                if (ownedByOther)
+                {
+                    m.Deployed = false;
+                    m.Dirty = m.Enabled;
+                    m.RequiresFullDeploy = true;
+                    if (m.Dirty)
+                    {
+                        extraDirty++;
+                    }
+                }
+            }
+
+            if (extraDirty > 0)
+            {
+                snap.IsDirty = true;
+                snap.PendingCount += extraDirty;
+            }
+        }
 
         var profilesArr = new JsonArray();
         foreach (StandaloneProfileRecord p in snap.Profiles)
@@ -2345,7 +2419,7 @@ public static class StandaloneFullDeployer
             string rawRel = Path.GetRelativePath(sourceRoot, srcFile).Replace('\\', '/');
             string fname = Path.GetFileName(srcFile);
 
-            if (IsBaselineRelPath(rawRel))
+            if (IsBaselineRelPath(rawRel) || IsProtectedPreloaderOrManagerRelPath(rawRel))
             {
                 result.StrippedBepInExFiles++;
                 continue;
@@ -2416,7 +2490,7 @@ public static class StandaloneFullDeployer
                 }
             }
 
-            if (IsBaselineRelPath(rel))
+            if (IsBaselineRelPath(rel) || IsProtectedPreloaderOrManagerRelPath(rel))
             {
                 result.StrippedBepInExFiles++;
                 continue;
@@ -2756,7 +2830,7 @@ public static class StandaloneFullDeployer
                 continue;
             }
 
-            if (IsBaselineRelPath(rel))
+            if (IsBaselineRelPath(rel) || IsProtectedPreloaderOrManagerRelPath(rel))
             {
                 result.StrippedBepInExFiles++;
                 continue;
@@ -2854,6 +2928,7 @@ public static class StandaloneFullDeployer
                     continue;
                 }
                 if (IsBaselineRelPath(rel) ||
+                    IsProtectedPreloaderOrManagerRelPath(rel) ||
                     StandaloneModScanner.IsZipEntryInExcludedRuntimePath(rel))
                 {
                     result.StrippedBepInExFiles++;
@@ -2871,6 +2946,11 @@ public static class StandaloneFullDeployer
                     !fname.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase))
                 {
                     string cfgRel = $"BepInEx/config/{fname}";
+                    if (IsProtectedPreloaderOrManagerRelPath(cfgRel))
+                    {
+                        result.StrippedBepInExFiles++;
+                        continue;
+                    }
                     string cfgDest = Path.GetFullPath(Path.Combine(gameDir, cfgRel.Replace('/', Path.DirectorySeparatorChar)));
                     if (cfgDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
                     {
@@ -2895,6 +2975,11 @@ public static class StandaloneFullDeployer
                 if (rules.IsSharedContract(fname))
                 {
                     string cRel = $"BepInEx/plugins/{fname}";
+                    if (IsProtectedPreloaderOrManagerRelPath(cRel))
+                    {
+                        result.StrippedBepInExFiles++;
+                        continue;
+                    }
                     string cDest = Path.GetFullPath(Path.Combine(gameDir, cRel.Replace('/', Path.DirectorySeparatorChar)));
                     if (cDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
                     {
@@ -2918,6 +3003,11 @@ public static class StandaloneFullDeployer
                     continue;
                 }
                 string dllRel = $"BepInEx/plugins/{stem}/{fname}";
+                if (IsProtectedPreloaderOrManagerRelPath(dllRel))
+                {
+                    result.StrippedBepInExFiles++;
+                    continue;
+                }
                 string dllDest = Path.GetFullPath(Path.Combine(gameDir, dllRel.Replace('/', Path.DirectorySeparatorChar)));
                 if (dllDest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -2977,6 +3067,11 @@ public static class StandaloneFullDeployer
                     }
 
                     string rel = $"BepInEx/config/{relInsideCfg}";
+                    if (IsProtectedPreloaderOrManagerRelPath(rel))
+                    {
+                        result.StrippedBepInExFiles++;
+                        continue;
+                    }
                     string dest = Path.GetFullPath(Path.Combine(gameDir, rel.Replace('/', Path.DirectorySeparatorChar)));
                     if (!dest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
                     {
@@ -3000,7 +3095,8 @@ public static class StandaloneFullDeployer
             }
 
             if (subName.Equals("FanChenModManager.InGame", StringComparison.OrdinalIgnoreCase) ||
-                subName.Equals("FanChenModManager.Patcher", StringComparison.OrdinalIgnoreCase))
+                subName.Equals("FanChenModManager.Patcher", StringComparison.OrdinalIgnoreCase) ||
+                subName.Equals("interop", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -3018,6 +3114,12 @@ public static class StandaloneFullDeployer
                 string rel = (!relInsideSub.Contains('/') && rules.IsSharedContract(fname))
                     ? $"BepInEx/plugins/{fname}"
                     : $"BepInEx/plugins/{subName}/{relInsideSub}";
+
+                if (IsProtectedPreloaderOrManagerRelPath(rel))
+                {
+                    result.StrippedBepInExFiles++;
+                    continue;
+                }
 
                 string dest = Path.GetFullPath(Path.Combine(gameDir, rel.Replace('/', Path.DirectorySeparatorChar)));
                 if (!dest.StartsWith(resolvedGameRoot, StringComparison.OrdinalIgnoreCase))
@@ -3563,11 +3665,16 @@ public static class StandaloneFullDeployer
         string patcherTargetDir = Path.Combine(gameDir, "BepInEx", "patchers", "FanChenModManager.Patcher");
         string ingameTargetDir = Path.Combine(gameDir, "BepInEx", "plugins", "FanChenModManager.InGame");
         string helperTargetDir = Path.Combine(gameDir, "BepInEx", "cache", "FanChenRestartHelper");
+        string cacheManagerDir = Path.Combine(gameDir, "BepInEx", "cache", "FanChenModManager");
+        string cfgDir = Path.Combine(gameDir, "BepInEx", "config");
+        string cfgManagerSubdir = Path.Combine(cfgDir, "FanChenModManager");
+        string standaloneUninstallBat = Path.Combine(gameDir, "BepInEx", "卸载凡尘模组盒子.bat");
         string destInGameDll = Path.Combine(ingameTargetDir, "FanChenModManager.InGame.dll");
 
         if (!wantInGameUi)
         {
-            foreach (string dir in new[] { patcherTargetDir, ingameTargetDir, helperTargetDir })
+            // Strict reverse order: Patcher FIRST -> InGame SECOND -> Helper/Cache -> Config -> Uninstall bat
+            foreach (string dir in new[] { patcherTargetDir, ingameTargetDir, helperTargetDir, cacheManagerDir, cfgManagerSubdir })
             {
                 try
                 {
@@ -3581,6 +3688,41 @@ public static class StandaloneFullDeployer
                     // Ignore if currently running helper binary inside helperTargetDir is locked
                 }
             }
+            try
+            {
+                string patchersRoot = Path.Combine(gameDir, "BepInEx", "patchers");
+                if (Directory.Exists(patchersRoot))
+                {
+                    foreach (string f in Directory.GetFiles(patchersRoot, "FanChenModManager.Patcher.dll*"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                }
+                string pluginsRoot = Path.Combine(gameDir, "BepInEx", "plugins");
+                if (Directory.Exists(pluginsRoot))
+                {
+                    foreach (string f in Directory.GetFiles(pluginsRoot, "FanChenModManager.InGame.dll*"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                }
+                if (Directory.Exists(cfgDir))
+                {
+                    foreach (string f in Directory.GetFiles(cfgDir, "FanChenModManager.*"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                }
+                if (File.Exists(standaloneUninstallBat))
+                {
+                    File.Delete(standaloneUninstallBat);
+                }
+            }
+            catch
+            {
+                // Best effort cleanup
+            }
+
             manifest["ingame_bridge_state"] = new JsonObject
             {
                 ["enabled"] = false,
@@ -3694,8 +3836,239 @@ public static class StandaloneFullDeployer
         };
         if (installed)
         {
+            WriteStandaloneUninstallBat(gameDir);
             logInfo?.Invoke("Synced In-Game Title-Screen Bridge binaries.");
         }
+    }
+
+    /// <summary>
+    /// Writes a 100% self-contained, zero-Workshop-dependency uninstaller batch file at
+    /// &lt;GameDir&gt;\BepInEx\卸载凡尘模组盒子.bat (strict UTF-8 NO BOM + CRLF \r\n),
+    /// aligned 100% with Python deployer.py / install_ingame.ps1 and safe on paths containing spaces,
+    /// parentheses (Program Files (x86)), and Chinese characters.
+    /// </summary>
+    public static string WriteStandaloneUninstallBat(string gameDir)
+    {
+        string bepDir = Path.Combine(gameDir, "BepInEx");
+        Directory.CreateDirectory(bepDir);
+        string batPath = Path.Combine(bepDir, "卸载凡尘模组盒子.bat");
+
+        string[] lines =
+        {
+            "@echo off",
+            "chcp 65001 >nul",
+            "setlocal EnableExtensions",
+            "title FanChenModManager - Uninstall",
+            "",
+            "set \"SCRIPT_PATH=%~f0\"",
+            "set \"SCRIPT_DIR=%~dp0\"",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"",
+            "set \"AUTO_YES=0\"",
+            "set \"KEEP_SELF=0\"",
+            "set \"CUSTOM_GAME_DIR=\"",
+            "set \"CUSTOM_APPDATA=\"",
+            "",
+            ":parse_args",
+            "if \"%~1\"==\"\" goto after_args",
+            "if /I \"%~1\"==\"--help\" goto usage",
+            "if /I \"%~1\"==\"/?\" goto usage",
+            "if /I \"%~1\"==\"--yes\" goto arg_yes",
+            "if /I \"%~1\"==\"-y\" goto arg_yes",
+            "if /I \"%~1\"==\"/y\" goto arg_yes",
+            "if /I \"%~1\"==\"--keep-self\" goto arg_keep_self",
+            "if /I \"%~1\"==\"--game-dir\" goto arg_game_dir",
+            "if /I \"%~1\"==\"--appdata\" goto arg_appdata",
+            "shift /1",
+            "goto parse_args",
+            "",
+            ":arg_yes",
+            "set \"AUTO_YES=1\"",
+            "shift /1",
+            "goto parse_args",
+            "",
+            ":arg_keep_self",
+            "set \"KEEP_SELF=1\"",
+            "shift /1",
+            "goto parse_args",
+            "",
+            ":arg_game_dir",
+            "set \"CUSTOM_GAME_DIR=%~2\"",
+            "shift /1",
+            "shift /1",
+            "goto parse_args",
+            "",
+            ":arg_appdata",
+            "set \"CUSTOM_APPDATA=%~2\"",
+            "shift /1",
+            "shift /1",
+            "goto parse_args",
+            "",
+            ":after_args",
+            "",
+            "set \"GAME_DIR=\"",
+            "if defined CUSTOM_GAME_DIR set \"GAME_DIR=%CUSTOM_GAME_DIR%\"",
+            "if not defined GAME_DIR if exist \"%SCRIPT_DIR%\\WorldApart.exe\" set \"GAME_DIR=%SCRIPT_DIR%\"",
+            "if not defined GAME_DIR if exist \"%SCRIPT_DIR%\\A1.exe\" set \"GAME_DIR=%SCRIPT_DIR%\"",
+            "if not defined GAME_DIR if exist \"%SCRIPT_DIR%\\BepInEx\" set \"GAME_DIR=%SCRIPT_DIR%\"",
+            "if not defined GAME_DIR call :probe_parent_game_dir",
+            "",
+            "if not defined GAME_DIR goto err_no_game",
+            "for %%I in (\"%GAME_DIR%\") do set \"GAME_DIR=%%~fI\"",
+            "if \"%GAME_DIR:~-1%\"==\"\\\" set \"GAME_DIR=%GAME_DIR:~0,-1%\"",
+            "if not exist \"%GAME_DIR%\\BepInEx\" goto err_no_bepinex",
+            "",
+            "set \"APPDATA_GAME=\"",
+            "if defined CUSTOM_APPDATA set \"APPDATA_GAME=%CUSTOM_APPDATA%\"",
+            "if not defined APPDATA_GAME call :resolve_default_appdata",
+            "",
+            "echo.",
+            "echo ==============================================================",
+            "echo   凡尘模组盒子 (FanChenModManager) - 独立防丢卸载器",
+            "echo ==============================================================",
+            "echo   目标游戏目录: %GAME_DIR%",
+            "echo   说明: 仅卸载凡尘模组盒子自身组件，完整保留游戏存档、BepInEx 底座与其他模组。",
+            "echo.",
+            "",
+            "if \"%AUTO_YES%\"==\"1\" goto do_check_running",
+            "set \"CONFIRM_ANS=\"",
+            "set /p \"CONFIRM_ANS=确认彻底卸载游戏内的凡尘模组盒子？输入 Y 回车继续，其他键取消: \"",
+            "if /I not \"%CONFIRM_ANS%\"==\"Y\" goto cancelled",
+            "",
+            ":do_check_running",
+            "set \"PS_EXE=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"",
+            "if not exist \"%PS_EXE%\" set \"PS_EXE=powershell.exe\"",
+            "\"%PS_EXE%\" -NoProfile -ExecutionPolicy Bypass -Command \"$g=[System.IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd('\\'); $hit=$false; foreach($n in @('WorldApart','A1','FanChenRestartHelper')){ foreach($p in (Get-Process -Name $n -ErrorAction SilentlyContinue)){ try{ $fp=$p.MainModule.FileName; if($fp -and $fp.StartsWith($g + '\\',[System.StringComparison]::OrdinalIgnoreCase)){ $hit=$true } }catch{} } }; foreach($rel in @('BepInEx\\patchers\\FanChenModManager.Patcher\\FanChenModManager.Patcher.dll','BepInEx\\plugins\\FanChenModManager.InGame\\FanChenModManager.InGame.dll')){ $f=Join-Path $g $rel; if(Test-Path -LiteralPath $f -PathType Leaf){ try{ $fs=[System.IO.File]::Open($f,'Open','ReadWrite','None'); $fs.Close() }catch{ $hit=$true } } }; if($hit){ exit 2 } else { exit 0 }\"",
+            "if errorlevel 2 goto err_running",
+            "",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.Patcher\"",
+            "call :rm_glob \"%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.*.dll*\"",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.InGame\"",
+            "call :rm_glob \"%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.*.dll*\"",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\cache\\FanChenRestartHelper\"",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\cache\\FanChenModManager\"",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\cache\\FanChenModManagerData\"",
+            "call :rm_dir \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager\"",
+            "call :rm_file \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.bridge.json\"",
+            "call :rm_file \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.catalog.json\"",
+            "call :rm_file \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.pending_ops.json\"",
+            "call :rm_file \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.rules.json\"",
+            "call :rm_file \"%GAME_DIR%\\BepInEx\\config\\com.fanchen.modmanager.ingame.cfg\"",
+            "",
+            "if not defined APPDATA_GAME goto skip_appdata_rm",
+            "call :rm_dir \"%APPDATA_GAME%\\FanChenModManagerData\"",
+            "call :rm_dir \"%APPDATA_GAME%\\Mods\\_fanchen_override\"",
+            "call :rm_dir \"%APPDATA_GAME%\\Mods\\__FanChenMergedOverride\"",
+            ":skip_appdata_rm",
+            "",
+            "if /I not \"%SCRIPT_PATH%\"==\"%GAME_DIR%\\BepInEx\\卸载凡尘模组盒子.bat\" call :rm_file \"%GAME_DIR%\\BepInEx\\卸载凡尘模组盒子.bat\"",
+            "if /I not \"%SCRIPT_PATH%\"==\"%GAME_DIR%\\卸载凡尘模组盒子.bat\" call :rm_file \"%GAME_DIR%\\卸载凡尘模组盒子.bat\"",
+            "",
+            "set \"REMAINING=0\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.Patcher\"",
+            "call :verify_glob_gone \"%GAME_DIR%\\BepInEx\\patchers\\FanChenModManager.*.dll*\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.InGame\"",
+            "call :verify_glob_gone \"%GAME_DIR%\\BepInEx\\plugins\\FanChenModManager.*.dll*\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\cache\\FanChenRestartHelper\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\cache\\FanChenModManager\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\cache\\FanChenModManagerData\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.bridge.json\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.catalog.json\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.pending_ops.json\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\FanChenModManager.rules.json\"",
+            "call :verify_gone \"%GAME_DIR%\\BepInEx\\config\\com.fanchen.modmanager.ingame.cfg\"",
+            "if not defined APPDATA_GAME goto skip_appdata_verify",
+            "call :verify_gone \"%APPDATA_GAME%\\FanChenModManagerData\"",
+            "call :verify_gone \"%APPDATA_GAME%\\Mods\\_fanchen_override\"",
+            "call :verify_gone \"%APPDATA_GAME%\\Mods\\__FanChenMergedOverride\"",
+            ":skip_appdata_verify",
+            "",
+            "if not \"%REMAINING%\"==\"0\" goto err_remnants",
+            "",
+            "echo.",
+            "echo [完成] 已彻底卸载游戏内的凡尘模组盒子！",
+            "echo        您的游戏存档、BepInEx 运行底座及其他模组均已完好保留。",
+            "echo [提醒] 如您在 Steam 创意工坊订阅了本盒子 (3863786193)，建议顺手在工坊页面点击取消订阅。",
+            "echo.",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "if \"%KEEP_SELF%\"==\"1\" exit /b 0",
+            "(goto) 2>nul & del /f /q \"%SCRIPT_PATH%\" >nul 2>nul",
+            "",
+            ":probe_parent_game_dir",
+            "for %%I in (\"%SCRIPT_DIR%\\..\") do set \"PARENT_CAND=%%~fI\"",
+            "if exist \"%PARENT_CAND%\\WorldApart.exe\" set \"GAME_DIR=%PARENT_CAND%\"",
+            "if not defined GAME_DIR if exist \"%PARENT_CAND%\\A1.exe\" set \"GAME_DIR=%PARENT_CAND%\"",
+            "if not defined GAME_DIR if exist \"%PARENT_CAND%\\BepInEx\" set \"GAME_DIR=%PARENT_CAND%\"",
+            "exit /b 0",
+            "",
+            ":resolve_default_appdata",
+            "set \"TMP_CHECK=%TEMP%\"",
+            "if not defined TMP_CHECK goto use_default_appdata",
+            "if \"%TMP_CHECK:~-1%\"==\"\\\" set \"TMP_CHECK=%TMP_CHECK:~0,-1%\"",
+            "echo \"%GAME_DIR%\" | findstr /I /C:\"%TMP_CHECK%\" >nul 2>nul",
+            "if not errorlevel 1 exit /b 0",
+            ":use_default_appdata",
+            "set \"APPDATA_GAME=%USERPROFILE%\\AppData\\LocalLow\\Nuverse\\WorldApart\"",
+            "exit /b 0",
+            "",
+            ":rm_dir",
+            "if exist \"%~1\" rmdir /s /q \"%~1\" >nul 2>nul",
+            "exit /b 0",
+            "",
+            ":rm_file",
+            "if exist \"%~1\" del /f /q \"%~1\" >nul 2>nul",
+            "exit /b 0",
+            "",
+            ":rm_glob",
+            "for %%F in (\"%~1\") do call :rm_file \"%%~fF\"",
+            "exit /b 0",
+            "",
+            ":verify_gone",
+            "if not exist \"%~1\" exit /b 0",
+            "echo [残留] 仍存在: %~1",
+            "set /a REMAINING+=1",
+            "exit /b 0",
+            "",
+            ":verify_glob_gone",
+            "for %%F in (\"%~1\") do call :verify_gone \"%%~fF\"",
+            "exit /b 0",
+            "",
+            ":usage",
+            "echo Usage: 卸载凡尘模组盒子.bat [--yes ^| --keep-self ^| --game-dir \"path\" ^| --appdata \"path\" ^| --help]",
+            "exit /b 0",
+            "",
+            ":cancelled",
+            "echo 已取消卸载，未改动任何文件。",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "exit /b 0",
+            "",
+            ":err_no_game",
+            "echo [错误] 未能定位《不问凡尘》游戏根目录，请确认本脚本位于游戏根目录或 BepInEx 目录内。",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "exit /b 1",
+            "",
+            ":err_no_bepinex",
+            "echo [错误] 在目标目录中未找到 BepInEx 文件夹: %GAME_DIR%",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "exit /b 1",
+            "",
+            ":err_running",
+            "echo [错误] 检测到游戏进程或盒子组件正被占用，请先彻底退出《不问凡尘》后再重试卸载。",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "exit /b 1",
+            "",
+            ":err_remnants",
+            "echo.",
+            "echo [失败] 卸载未完全完成，仍有 %REMAINING% 项残留（请关闭游戏或以管理员身份重试）。",
+            "if not \"%AUTO_YES%\"==\"1\" pause",
+            "exit /b 1",
+        };
+
+        string content = string.Join("\r\n", lines) + "\r\n";
+        string tmp = batPath + ".tmp";
+        File.WriteAllText(tmp, content, Utf8NoBom);
+        File.Move(tmp, batPath, overwrite: true);
+        return batPath;
     }
 
     private static string ReadLocalSelfVersion(StandalonePaths paths)
@@ -3998,6 +4371,54 @@ public static class StandaloneFullDeployer
         return false;
     }
 
+    /// <summary>
+    /// Strict Preloader / Manager self-protection guard for third-party mod extraction pipelines.
+    /// Kept separate from IsBaselineRelPath (which is reused by baseline installation) so third-party
+    /// packages that mistakenly bundle a full BepInEx/ tree can NEVER overwrite BepInEx/interop/*,
+    /// collide with a file-locked FanChenModManager.Patcher.dll, or clobber FanChenModManager.InGame/data/configs.
+    /// </summary>
+    private static bool IsProtectedPreloaderOrManagerRelPath(string relPosix)
+    {
+        string norm = (relPosix ?? "").Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+        if (string.IsNullOrEmpty(norm))
+        {
+            return false;
+        }
+
+        if (norm.StartsWith("bepinex/interop/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/interop", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/patchers/fanchenmodmanager.patcher/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/patchers/fanchenmodmanager.patcher", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/patchers/fanchenmodmanager.patcher.dll", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/plugins/fanchenmodmanager.ingame/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/plugins/fanchenmodmanager.ingame", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/plugins/fanchenmodmanager.ingame.dll", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/cache/fanchenrestarthelper/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/cache/fanchenrestarthelper", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/cache/fanchenmodmanager/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/cache/fanchenmodmanager", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/cache/fanchenmodmanagerdata/", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/cache/fanchenmodmanagerdata", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/config/fanchenmodmanager.", StringComparison.Ordinal) ||
+            norm.StartsWith("bepinex/config/com.fanchen.modmanager.", StringComparison.Ordinal) ||
+            norm.Equals("bepinex/卸载凡尘模组盒子.bat", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (norm.StartsWith("bepinex/", StringComparison.Ordinal))
+        {
+            string fname = Path.GetFileName(norm);
+            if (fname.StartsWith("fanchenmodmanager.patcher.dll", StringComparison.Ordinal) ||
+                fname.StartsWith("fanchenmodmanager.ingame.dll", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsPreservedUserConfig(string relPosix)
     {
         string norm = relPosix.Replace('\\', '/').TrimStart('/');
@@ -4189,12 +4610,446 @@ public static class StandaloneFullDeployer
         }
     }
 
+    private static (List<string> FilesCopied, List<string> ContractsCopied) DeploySingleCodeModFromSource(
+        StandalonePaths paths,
+        string gameDir,
+        StandaloneModRecord mod,
+        StandaloneNpcAndRulesDb rules,
+        StandaloneDeployResult deployRes,
+        Action<string>? logWarn = null)
+    {
+        if (mod.ModType.Equals("bepinex_mirror", StringComparison.OrdinalIgnoreCase))
+        {
+            string mirrorSrc = Path.Combine(mod.SourcePath, string.IsNullOrWhiteSpace(mod.MirrorRoot) ? "A1" : mod.MirrorRoot!);
+            if (!Directory.Exists(mirrorSrc))
+            {
+                return (new List<string>(), new List<string>());
+            }
+            return DeployFromDirectory(mirrorSrc, gameDir, mod, rules, deployRes);
+        }
+        if (mod.ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(mod.ZipPath) || !File.Exists(mod.ZipPath))
+            {
+                return (new List<string>(), new List<string>());
+            }
+            string toolsDir = Path.Combine(paths.EffectiveManagerDataDir, "tools", mod.Id.Replace(':', '_'));
+            var zipRes = DeployFromZip(
+                mod.ZipPath!,
+                mod.ZipRootPrefix ?? "",
+                gameDir,
+                toolsDir,
+                mod,
+                rules,
+                deployRes);
+            if (zipRes.DeployedFiles.Count == 0)
+            {
+                logWarn?.Invoke($"Preloader deploy warning: '{mod.Name}' ({mod.Id}) zip deployed 0 files after stripping BepInEx baseline.");
+            }
+            return zipRes;
+        }
+        if (mod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase))
+        {
+            return DeployFromPayloadDirectory(mod.SourcePath, gameDir, mod, rules, deployRes);
+        }
+        if (mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase))
+        {
+            return DeployFromDirectory(mod.SourcePath, gameDir, mod, rules, deployRes);
+        }
+        return (new List<string>(), new List<string>());
+    }
+
+    private static bool IsInternalManagerPluginMod(StandaloneModRecord mod)
+    {
+        if (mod.Id.Equals("FanChenModManager.InGame", StringComparison.OrdinalIgnoreCase) ||
+            mod.Id.Equals("FanChenModManager.Patcher", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return mod.PluginDirs.Any(p =>
+            p.Equals("FanChenModManager.InGame", StringComparison.OrdinalIgnoreCase) ||
+            p.Equals("FanChenModManager.Patcher", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool HasAnyActiveDllInTargetPluginDirs(string gameDir, StandaloneModRecord mod, StandaloneNpcAndRulesDb rules, out string? occupiedDirName)
+    {
+        occupiedDirName = null;
+        string pluginsRoot = Path.Combine(gameDir, "BepInEx", "plugins");
+        if (!Directory.Exists(pluginsRoot))
+        {
+            return false;
+        }
+        try
+        {
+            foreach (string pdirName in mod.PluginDirs)
+            {
+                if (string.IsNullOrWhiteSpace(pdirName) || pdirName.Contains(".."))
+                {
+                    continue;
+                }
+                string pdir = Path.Combine(pluginsRoot, pdirName);
+                if (!Directory.Exists(pdir))
+                {
+                    continue;
+                }
+                foreach (string f in Directory.EnumerateFiles(pdir, "*.dll", SearchOption.AllDirectories))
+                {
+                    if (!rules.IsProtectedInternalOrContractDll(f, pluginsRoot))
+                    {
+                        occupiedDirName = pdirName;
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Preloader initial code-mod deployment fallback (runs before Chainloader locks BepInEx/plugins/).
+    /// Solves the architecture gap where newly enabled Workshop code mods queued for later restart
+    /// (or when RestartHelper is blocked/skipped) stay permanently stuck at enabled=true, deployed=false.
+    /// Strictly protects BepInEx core/patchers/interop/winhttp/FanChenModManager.InGame and isolates per-mod failures.
+    /// </summary>
+    public static StandalonePreloaderDeployResult DeployInitialCodeModsBeforeChainloader(
+        StandalonePaths paths,
+        IReadOnlyCollection<string> targetModIds,
+        JsonObject? stateOverride = null,
+        Action<string>? logInfo = null,
+        Action<string>? logWarn = null)
+    {
+        var deployResult = new StandalonePreloaderDeployResult();
+        if (paths == null || targetModIds == null || targetModIds.Count == 0)
+        {
+            return deployResult;
+        }
+
+        StandaloneJsonHelper.EnsureCodePagesRegistered();
+        paths.FillFallbacks();
+
+        string? gameDir = paths.GameDir;
+        if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
+        {
+            return deployResult;
+        }
+
+        var targets = new List<string>();
+        var targetSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string rawId in targetModIds)
+        {
+            string clean = (rawId ?? "").Trim();
+            if (!string.IsNullOrEmpty(clean) &&
+                !clean.Equals("FanChenModManager.InGame", StringComparison.OrdinalIgnoreCase) &&
+                !clean.Equals("FanChenModManager.Patcher", StringComparison.OrdinalIgnoreCase) &&
+                targetSeen.Add(clean))
+            {
+                targets.Add(clean);
+            }
+        }
+        if (targets.Count == 0)
+        {
+            return deployResult;
+        }
+
+        StandaloneNpcAndRulesDb rules = StandaloneNpcAndRulesDb.Load(paths);
+        JsonObject state = stateOverride ?? StandaloneModScanner.LoadStateOrDefault(paths);
+        StandaloneModScanner.ClearScanCaches();
+        List<StandaloneModRecord> allMods = StandaloneModScanner.ScanAllMods(paths, state, rules);
+
+        var modsById = new Dictionary<string, StandaloneModRecord>(StringComparer.Ordinal);
+        var modsByBareId = new Dictionary<string, StandaloneModRecord>(StringComparer.OrdinalIgnoreCase);
+        foreach (StandaloneModRecord m in allMods)
+        {
+            if (!string.IsNullOrWhiteSpace(m.Id))
+            {
+                modsById.TryAdd(m.Id, m);
+                int colon = m.Id.IndexOf(':');
+                string bare = colon >= 0 ? m.Id.Substring(colon + 1) : m.Id;
+                if (!string.IsNullOrWhiteSpace(bare))
+                {
+                    modsByBareId.TryAdd(bare, m);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(m.WorkshopId))
+            {
+                modsByBareId.TryAdd(m.WorkshopId!, m);
+            }
+        }
+
+        JsonObject manifest = LoadManifestOrDefault(paths);
+
+        JsonObject deployedManifestMods = manifest["deployed_mods"] is JsonObject dm
+            ? (JsonObject)JsonNode.Parse(dm.ToJsonString())!
+            : new JsonObject();
+
+        var contractRefs = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (manifest["contract_refs"] is JsonObject crObj)
+        {
+            foreach (var kv in crObj)
+            {
+                contractRefs[kv.Key] = StandaloneJsonHelper.ReadStringList(kv.Value);
+            }
+        }
+
+        string pluginsRoot = Path.Combine(gameDir!, "BepInEx", "plugins");
+        Directory.CreateDirectory(pluginsRoot);
+
+        bool manifestChanged = false;
+        var tempDeployRes = new StandaloneDeployResult();
+
+        foreach (string targetId in targets)
+        {
+            StandaloneModRecord? mod = null;
+            if (!modsById.TryGetValue(targetId, out mod))
+            {
+                string strippedTarget = targetId.StartsWith("workshop:", StringComparison.OrdinalIgnoreCase)
+                    ? targetId.Substring("workshop:".Length)
+                    : (targetId.IndexOf(':') is int ci && ci >= 0 ? targetId.Substring(ci + 1) : targetId);
+                if (!string.IsNullOrWhiteSpace(strippedTarget))
+                {
+                    modsById.TryGetValue(strippedTarget, out mod);
+                    if (mod == null)
+                    {
+                        modsByBareId.TryGetValue(strippedTarget, out mod);
+                    }
+                }
+            }
+
+            if (mod == null)
+            {
+                deployResult.FailedModIds.Add(targetId);
+                string w = $"Preloader initial deploy: mod '{targetId}' not found on disk yet (will retry on next launch).";
+                deployResult.Warnings.Add(w);
+                logWarn?.Invoke(w);
+                continue;
+            }
+
+            if (!mod.IsCodeMod || !mod.Deployable ||
+                mod.Source.Equals("installed", StringComparison.OrdinalIgnoreCase) ||
+                IsInternalManagerPluginMod(mod))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(mod.SourcePath) || !Directory.Exists(mod.SourcePath))
+            {
+                deployResult.FailedModIds.Add(mod.Id);
+                string w = $"Preloader initial deploy: source directory missing for '{mod.Name}' ({mod.Id}).";
+                deployResult.Warnings.Add(w);
+                logWarn?.Invoke(w);
+                continue;
+            }
+
+            try
+            {
+                var modPluginDirSet = new HashSet<string>(
+                    mod.PluginDirs.Where(d => !string.IsNullOrWhiteSpace(d)),
+                    StringComparer.OrdinalIgnoreCase);
+
+                var otherModsSharingDir = new List<StandaloneModRecord>();
+                if (modPluginDirSet.Count > 0)
+                {
+                    foreach (StandaloneModRecord other in allMods)
+                    {
+                        if (string.Equals(other.Id, mod.Id, StringComparison.Ordinal) || !other.IsCodeMod)
+                        {
+                            continue;
+                        }
+                        if (other.PluginDirs.Any(pd => modPluginDirSet.Contains(pd)))
+                        {
+                            otherModsSharingDir.Add(other);
+                        }
+                    }
+                }
+
+                var otherManifestOwners = new List<string>();
+                if (modPluginDirSet.Count > 0)
+                {
+                    foreach (var kv in deployedManifestMods)
+                    {
+                        if (string.Equals(kv.Key, mod.Id, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        if (kv.Value is JsonObject otherRec)
+                        {
+                            List<string> otherPdirs = StandaloneJsonHelper.ReadStringList(otherRec["plugin_dirs"]);
+                            if (otherPdirs.Any(pd => modPluginDirSet.Contains(pd)))
+                            {
+                                otherManifestOwners.Add(kv.Key);
+                            }
+                        }
+                    }
+                }
+
+                // Same-plugin-dir collision guard:
+                // 1) Never overwrite when another mod sharing PluginDirs is STILL enabled in current state.
+                StandaloneModRecord? activeCompetitor = otherModsSharingDir.FirstOrDefault(o => o.Enabled);
+                if (activeCompetitor != null)
+                {
+                    deployResult.FailedModIds.Add(mod.Id);
+                    string w = $"Preloader initial deploy skipped '{mod.Name}' ({mod.Id}): shared plugin directory is still occupied by enabled mod '{activeCompetitor.Name}' ({activeCompetitor.Id}).";
+                    deployResult.Warnings.Add(w);
+                    logWarn?.Invoke(w);
+                    continue;
+                }
+
+                bool isOwnedInManifest = deployedManifestMods[mod.Id] is JsonObject;
+                // 2) Never overwrite when target dir already contains active unmanaged/other DLL(s) and mod is not manifest owner.
+                if (!isOwnedInManifest && HasAnyActiveDllInTargetPluginDirs(gameDir!, mod, rules, out string? occupiedDir))
+                {
+                    deployResult.FailedModIds.Add(mod.Id);
+                    string w = $"Preloader initial deploy skipped '{mod.Name}' ({mod.Id}): target plugin dir '{occupiedDir}' already contains active DLL(s).";
+                    deployResult.Warnings.Add(w);
+                    logWarn?.Invoke(w);
+                    continue;
+                }
+
+                string? currentFp = ComputeModSourceFingerprint(mod);
+
+                // Anti-impersonation fast-path guard:
+                // ONLY allow renaming existing .dll.disabled -> .dll when either:
+                //   (a) mod.Id is explicitly recorded in deploy_manifest.json with no other same-dir manifest owner, OR
+                //   (b) no other mod / manifest entry shares any of mod.PluginDirs.
+                // Otherwise (e.g. switching from disabled 3860456011 to newly enabled 3849124280 sharing WorldApartTrainer/),
+                // bypass fast-path and extract mod's real binary from source!
+                bool fastPathSafe = (isOwnedInManifest && otherManifestOwners.Count == 0) ||
+                                    (otherModsSharingDir.Count == 0 && otherManifestOwners.Count == 0);
+
+                if (fastPathSafe &&
+                    HasAllPluginDirsAndContractsOnDisk(pluginsRoot, mod) &&
+                    (mod.IsDisabledOnDisk || HasDisabledPluginDllOnDisk(gameDir!, mod, rules)))
+                {
+                    ToggleInstalledPluginDlls(gameDir!, mod, enable: true, rules);
+                    JsonObject entryObj = deployedManifestMods[mod.Id] is JsonObject existing
+                        ? (JsonObject)JsonNode.Parse(existing.ToJsonString())!
+                        : new JsonObject
+                        {
+                            ["mod_type"] = mod.ModType,
+                            ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
+                            ["files"] = new JsonArray(),
+                            ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
+                        };
+                    if (!string.IsNullOrEmpty(currentFp))
+                    {
+                        entryObj["source_fingerprint"] = currentFp;
+                    }
+                    deployedManifestMods[mod.Id] = entryObj;
+                    manifestChanged = true;
+                    deployResult.DeployedModIds.Add(mod.Id);
+                    logInfo?.Invoke($"Preloader initial deploy re-enabled '{mod.Name}' ({mod.Id}) via fast path.");
+                    continue;
+                }
+
+                // If displacing a disabled same-dir competitor, remove its stale .dll.disabled/.dll.off files first
+                // so a differently named disabled DLL (e.g. XianGeTrainer.dll.disabled) never lingers next to the new mod.
+                if (otherManifestOwners.Count > 0 || otherModsSharingDir.Count > 0)
+                {
+                    foreach (string pdirName in modPluginDirSet)
+                    {
+                        if (pdirName.Contains(".."))
+                        {
+                            continue;
+                        }
+                        string pdirFull = Path.Combine(pluginsRoot, pdirName);
+                        if (!Directory.Exists(pdirFull))
+                        {
+                            continue;
+                        }
+                        foreach (string disabledFile in Directory.EnumerateFiles(pdirFull, "*", SearchOption.AllDirectories))
+                        {
+                            if ((disabledFile.EndsWith(".dll.disabled", StringComparison.OrdinalIgnoreCase) ||
+                                 disabledFile.EndsWith(".dll.off", StringComparison.OrdinalIgnoreCase)) &&
+                                !rules.IsProtectedInternalOrContractDll(disabledFile, pluginsRoot))
+                            {
+                                try { File.Delete(disabledFile); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                // Full extraction using the same sandbox-verified pipelines (strictly stripping BepInEx core/winhttp/interop/manager/clutter)
+                (List<string> filesCopied, List<string> contractsCopied) =
+                    DeploySingleCodeModFromSource(paths, gameDir!, mod, rules, tempDeployRes, w =>
+                    {
+                        deployResult.Warnings.Add(w);
+                        logWarn?.Invoke(w);
+                    });
+
+                bool landed = filesCopied.Count > 0 || HasAnyActiveDllInTargetPluginDirs(gameDir!, mod, rules, out _);
+                if (!landed)
+                {
+                    deployResult.FailedModIds.Add(mod.Id);
+                    string w = $"Preloader initial deploy produced 0 active plugin files for '{mod.Name}' ({mod.Id}).";
+                    deployResult.Warnings.Add(w);
+                    logWarn?.Invoke(w);
+                    continue;
+                }
+
+                foreach (string contract in contractsCopied)
+                {
+                    AddContractRef(contractRefs, tempDeployRes.ProtectedContracts, contract, mod.Id);
+                }
+
+                // Remove displaced disabled previous same-dir manifest owner(s) before recording the new owner
+                foreach (string oldOwnerId in otherManifestOwners)
+                {
+                    deployedManifestMods.Remove(oldOwnerId);
+                }
+
+                var rec = new JsonObject
+                {
+                    ["mod_type"] = mod.ModType,
+                    ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
+                    ["files"] = StandaloneJsonHelper.ToJsonArray(filesCopied),
+                    ["contracts"] = StandaloneJsonHelper.ToJsonArray(contractsCopied),
+                };
+                if (!string.IsNullOrEmpty(currentFp))
+                {
+                    rec["source_fingerprint"] = currentFp;
+                }
+                deployedManifestMods[mod.Id] = rec;
+
+                manifestChanged = true;
+                deployResult.DeployedModIds.Add(mod.Id);
+                logInfo?.Invoke($"Preloader initial-deployed '{mod.Name}' ({mod.Id}): {filesCopied.Count} file(s).");
+            }
+            catch (Exception ex)
+            {
+                deployResult.FailedModIds.Add(mod.Id);
+                string w = $"Preloader initial deploy skipped '{mod.Name}' ({mod.Id}): {ex.Message}";
+                deployResult.Warnings.Add(w);
+                logWarn?.Invoke(w);
+            }
+        }
+
+        if (manifestChanged)
+        {
+            var newContractRefsObj = new JsonObject();
+            foreach (var kv in contractRefs)
+            {
+                newContractRefsObj[kv.Key] = StandaloneJsonHelper.ToJsonArray(kv.Value);
+            }
+            manifest["deployed_mods"] = deployedManifestMods;
+            manifest["contract_refs"] = newContractRefsObj;
+            manifest["last_deployed_at"] = StandaloneJsonHelper.NowIsoUtc();
+            StandaloneJsonHelper.AtomicWriteJson(paths.EffectiveManifestPath, manifest);
+            StandaloneModScanner.ClearScanCaches();
+        }
+
+        return deployResult;
+    }
+
     /// <summary>
     /// Preloader hot-sync for enabled third-party Workshop/local mods before Chainloader locks plugins/.
     /// Lazily backfills missing v1.0.0 source_fingerprint without recopying, updates changed enabled code mods
-    /// in-place while strictly preserving user .cfg / runtime folders, never deletes plugin directories wholesale,
-    /// isolates per-mod errors (e.g. unsubscribed missing folders or locked files), and refreshes _fanchen_override
-    /// when a winning native_ugc pack changes.
+    /// in-place while strictly preserving user .cfg / runtime folders, performs one-shot initial self-heal for
+    /// legacy v1.4.1 stuck enabled=true/deployed=false code mods (with strict anti-resurrection and same-dir
+    /// collision guards), isolates per-mod errors, and refreshes native ModRegistry prefs when a winning UGC pack changes.
     /// </summary>
     public static StandalonePreloaderSyncResult SyncUpdatedModsBeforeChainloader(
         StandalonePaths paths,
@@ -4215,21 +5070,29 @@ public static class StandaloneFullDeployer
         {
             return syncRes;
         }
-        if (!File.Exists(paths.EffectiveManifestPath))
+
+        bool hasManifestFile = File.Exists(paths.EffectiveManifestPath);
+        bool hasStateFile = File.Exists(paths.EffectiveStatePath);
+        if (!hasManifestFile && !hasStateFile)
         {
             return syncRes;
         }
 
-        JsonObject? manifest = StandaloneJsonHelper.TryParseJsonObjectFile(paths.EffectiveManifestPath);
-        if (manifest == null)
-        {
-            return syncRes;
-        }
+        JsonObject manifest = LoadManifestOrDefault(paths);
 
         syncRes.Checked = true;
         StandaloneNpcAndRulesDb rules = StandaloneNpcAndRulesDb.Load(paths);
         JsonObject state = StandaloneModScanner.LoadStateOrDefault(paths);
         List<StandaloneModRecord> allMods = StandaloneModScanner.ScanAllMods(paths, state, rules);
+
+        var explicitEnabledMap = new Dictionary<string, bool>(StringComparer.Ordinal);
+        if (state["enabled_mods"] is JsonObject emObj)
+        {
+            foreach (var kv in emObj)
+            {
+                explicitEnabledMap[kv.Key] = StandaloneJsonHelper.GetBool(emObj, kv.Key, false);
+            }
+        }
 
         JsonObject deployedManifestMods = manifest["deployed_mods"] is JsonObject dm
             ? (JsonObject)JsonNode.Parse(dm.ToJsonString())!
@@ -4250,8 +5113,9 @@ public static class StandaloneFullDeployer
         // 1. Enabled third-party code mods
         foreach (StandaloneModRecord mod in allMods)
         {
-            if (!mod.IsCodeMod || !mod.Enabled ||
-                mod.Source.Equals("installed", StringComparison.OrdinalIgnoreCase))
+            if (!mod.IsCodeMod || !mod.Deployable || !mod.Enabled ||
+                mod.Source.Equals("installed", StringComparison.OrdinalIgnoreCase) ||
+                IsInternalManagerPluginMod(mod))
             {
                 continue;
             }
@@ -4277,20 +5141,98 @@ public static class StandaloneFullDeployer
                 JsonObject? rec = deployedManifestMods[mod.Id] as JsonObject;
                 if (rec == null)
                 {
-                    if (!mod.Deployed)
+                    if (mod.Deployed)
+                    {
+                        // Guard against claiming manifest ownership of a PluginDir already owned by another manifest entry
+                        bool claimedByAnotherManifestOwner = false;
+                        if (mod.PluginDirs.Count > 0)
+                        {
+                            var pdirSet = new HashSet<string>(mod.PluginDirs, StringComparer.OrdinalIgnoreCase);
+                            foreach (var kv in deployedManifestMods)
+                            {
+                                if (string.Equals(kv.Key, mod.Id, StringComparison.Ordinal))
+                                {
+                                    continue;
+                                }
+                                if (kv.Value is JsonObject otherRec &&
+                                    StandaloneJsonHelper.ReadStringList(otherRec["plugin_dirs"]).Any(pd => pdirSet.Contains(pd)))
+                                {
+                                    claimedByAnotherManifestOwner = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (claimedByAnotherManifestOwner)
+                        {
+                            continue;
+                        }
+
+                        // Lazy backfill for already-deployed mod missing manifest entry
+                        deployedManifestMods[mod.Id] = new JsonObject
+                        {
+                            ["mod_type"] = mod.ModType,
+                            ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
+                            ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
+                            ["source_fingerprint"] = currentFp,
+                        };
+                        manifestChanged = true;
+                        syncRes.BackfilledFingerprintsCount++;
+                        continue;
+                    }
+
+                    // One-shot v1.4.1 stuck-state self-heal (4 ironclad guards):
+                    // 1) rec == null (never previously deployed in deploy_manifest.json -> zero resurrection!)
+                    // 2) state["enabled_mods"] EXPLICITLY has mod.Id == true
+                    // 3) !mod.Deployed && !IsDisabledOnDisk && !HasDisabledPluginDllOnDisk && Deployable
+                    // 4) Same-plugin-dir collision guard: never overwrite an occupied target PluginDir!
+                    bool explicitlyEnabled = explicitEnabledMap.TryGetValue(mod.Id, out bool exEn) && exEn;
+                    if (!explicitlyEnabled)
                     {
                         continue;
                     }
-                    // Lazy backfill for deployed mod missing manifest entry
+                    if (HasAnyActiveDllInTargetPluginDirs(gameDir!, mod, rules, out string? occupiedDir))
+                    {
+                        string colWarn = $"Skipped one-shot initial self-heal for '{mod.Name}' ({mod.Id}): target plugin dir '{occupiedDir}' already contains active DLL(s).";
+                        syncRes.Warnings.Add(colWarn);
+                        logWarn?.Invoke(colWarn);
+                        continue;
+                    }
+
+                    (List<string> healFiles, List<string> healContracts) =
+                        DeploySingleCodeModFromSource(paths, gameDir!, mod, rules, tempDeployRes, w =>
+                        {
+                            syncRes.Warnings.Add(w);
+                            logWarn?.Invoke(w);
+                        });
+
+                    if (healFiles.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    foreach (string contract in healContracts)
+                    {
+                        AddContractRef(contractRefs, tempDeployRes.ProtectedContracts, contract, mod.Id);
+                    }
+
                     deployedManifestMods[mod.Id] = new JsonObject
                     {
                         ["mod_type"] = mod.ModType,
                         ["plugin_dirs"] = StandaloneJsonHelper.ToJsonArray(mod.PluginDirs),
-                        ["contracts"] = StandaloneJsonHelper.ToJsonArray(mod.Contracts),
+                        ["files"] = StandaloneJsonHelper.ToJsonArray(healFiles),
+                        ["contracts"] = StandaloneJsonHelper.ToJsonArray(healContracts),
                         ["source_fingerprint"] = currentFp,
                     };
                     manifestChanged = true;
-                    syncRes.BackfilledFingerprintsCount++;
+                    syncRes.UpdatedCodeModsCount++;
+                    syncRes.UpdatedModIds.Add(mod.Id);
+                    logInfo?.Invoke($"Preloader self-healed stuck initial code mod '{mod.Name}' ({mod.Id}): {healFiles.Count} file(s).");
+                    continue;
+                }
+
+                // Guardrail: NEVER resurrect a mod previously recorded in deploy_manifest whose plugin dir was manually deleted!
+                if (!mod.Deployed)
+                {
                     continue;
                 }
 
@@ -4310,49 +5252,14 @@ public static class StandaloneFullDeployer
                 }
 
                 // Source changed! Bypass fast-path and hot-sync in-place while preserving user configs & runtime dirs.
-                List<string> filesCopied = new();
-                List<string> contractsCopied = new();
+                (List<string> filesCopied, List<string> contractsCopied) =
+                    DeploySingleCodeModFromSource(paths, gameDir!, mod, rules, tempDeployRes, w =>
+                    {
+                        syncRes.Warnings.Add(w);
+                        logWarn?.Invoke(w);
+                    });
 
-                if (mod.ModType.Equals("bepinex_mirror", StringComparison.OrdinalIgnoreCase))
-                {
-                    string mirrorSrc = Path.Combine(mod.SourcePath, string.IsNullOrWhiteSpace(mod.MirrorRoot) ? "A1" : mod.MirrorRoot!);
-                    if (!Directory.Exists(mirrorSrc))
-                    {
-                        continue;
-                    }
-                    (filesCopied, contractsCopied) = DeployFromDirectory(mirrorSrc, gameDir!, mod, rules, tempDeployRes);
-                }
-                else if (mod.ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (string.IsNullOrWhiteSpace(mod.ZipPath) || !File.Exists(mod.ZipPath))
-                    {
-                        continue;
-                    }
-                    string toolsDir = Path.Combine(paths.EffectiveManagerDataDir, "tools", mod.Id.Replace(':', '_'));
-                    (filesCopied, contractsCopied) = DeployFromZip(
-                        mod.ZipPath!,
-                        mod.ZipRootPrefix ?? "",
-                        gameDir!,
-                        toolsDir,
-                        mod,
-                        rules,
-                        tempDeployRes);
-                    if (filesCopied.Count == 0)
-                    {
-                        string zeroWarn = $"Preloader hot-sync warning: '{mod.Name}' ({mod.Id}) zip deployed 0 files after stripping BepInEx baseline.";
-                        syncRes.Warnings.Add(zeroWarn);
-                        logWarn?.Invoke(zeroWarn);
-                    }
-                }
-                else if (mod.ModType.Equals("bepinex_payload", StringComparison.OrdinalIgnoreCase))
-                {
-                    (filesCopied, contractsCopied) = DeployFromPayloadDirectory(mod.SourcePath, gameDir!, mod, rules, tempDeployRes);
-                }
-                else if (mod.ModType.Equals("bepinex_direct", StringComparison.OrdinalIgnoreCase))
-                {
-                    (filesCopied, contractsCopied) = DeployFromDirectory(mod.SourcePath, gameDir!, mod, rules, tempDeployRes);
-                }
-                else
+                if (filesCopied.Count == 0 && !mod.ModType.Equals("bepinex_zip", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -4501,6 +5408,7 @@ public static class StandaloneFullDeployer
         {
             try
             {
+                StandaloneModScanner.ClearScanCaches();
                 ExportInGameCatalog(paths, state, rules, syncToGameDir: true);
             }
             catch (Exception ex)

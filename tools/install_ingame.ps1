@@ -2,7 +2,8 @@
     [ValidateSet("Menu", "Install", "Check", "Uninstall")]
     [string]$Mode = "Menu",
     [string]$GameRoot = "",
-    [string]$WorkshopRoot = ""
+    [string]$WorkshopRoot = "",
+    [string]$AppDataRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -196,26 +197,258 @@ function Resolve-GameAndWorkshopPaths([bool]$AllowInteractivePrompt) {
 
 function Test-TargetGameRunning([string]$TargetGameDir) {
     $normTarget = [System.IO.Path]::GetFullPath($TargetGameDir).TrimEnd('\')
-    $procs = Get-Process -Name "WorldApart" -ErrorAction SilentlyContinue
-    if ($null -eq $procs) { return $false }
+    $normPrefix = $normTarget + '\'
+    $procNames = @("WorldApart", "A1", "FanChenRestartHelper")
 
-    foreach ($p in $procs) {
-        try {
-            $procPath = $p.MainModule.FileName
-            if (-not [string]::IsNullOrWhiteSpace($procPath)) {
-                $procDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $procPath)).TrimEnd('\')
-                if ([string]::Equals($procDir, $normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+    foreach ($pName in $procNames) {
+        $procs = Get-Process -Name $pName -ErrorAction SilentlyContinue
+        if ($null -eq $procs) { continue }
+        foreach ($p in $procs) {
+            try {
+                $procPath = $p.MainModule.FileName
+                if (-not [string]::IsNullOrWhiteSpace($procPath)) {
+                    $fullProcPath = [System.IO.Path]::GetFullPath($procPath)
+                    $procDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $fullProcPath)).TrimEnd('\')
+                    if ([string]::Equals($procDir, $normTarget, [System.StringComparison]::OrdinalIgnoreCase) -or `
+                        $fullProcPath.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        return $true
+                    }
+                }
+            } catch {
+                # If process path query is blocked by permissions and user did not pass an isolated -GameRoot, err on safety
+                if ([string]::IsNullOrWhiteSpace($GameRoot)) {
                     return $true
                 }
-            }
-        } catch {
-            # If process path query is blocked by permissions and user did not pass an isolated -GameRoot, err on safety
-            if ([string]::IsNullOrWhiteSpace($GameRoot)) {
-                return $true
             }
         }
     }
     return $false
+}
+
+function Test-BridgeFilesLocked([string]$TargetGameDir) {
+    $criticalDlls = @(
+        (Join-Path $TargetGameDir "BepInEx\patchers\FanChenModManager.Patcher\FanChenModManager.Patcher.dll"),
+        (Join-Path $TargetGameDir "BepInEx\plugins\FanChenModManager.InGame\FanChenModManager.InGame.dll")
+    )
+    foreach ($dllPath in $criticalDlls) {
+        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) { continue }
+        $fs = $null
+        try {
+            $fs = [System.IO.File]::Open($dllPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch {
+            return $true
+        } finally {
+            if ($null -ne $fs) {
+                try { $fs.Dispose() } catch {}
+            }
+        }
+    }
+    return $false
+}
+
+function Resolve-TargetAppDataDir([string]$TargetGameDir) {
+    if (-not [string]::IsNullOrWhiteSpace($AppDataRoot)) {
+        return $AppDataRoot.Trim()
+    }
+    try {
+        $normTarget = [System.IO.Path]::GetFullPath($TargetGameDir).TrimEnd('\')
+        $normTemp = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\')
+        if ($normTarget.StartsWith($normTemp + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return ""
+        }
+    } catch {}
+    return (Join-Path $env:USERPROFILE "AppData\LocalLow\Nuverse\WorldApart")
+}
+
+function Write-StandaloneUninstallerBat([string]$TargetGameDir) {
+    $bepDir = Join-Path $TargetGameDir "BepInEx"
+    if (-not (Test-Path -LiteralPath $bepDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $bepDir -Force | Out-Null
+    }
+    $batPath = Join-Path $bepDir "卸载凡尘模组盒子.bat"
+    $batLines = @(
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal EnableExtensions',
+        'title FanChenModManager - Uninstall',
+        '',
+        'set "SCRIPT_PATH=%~f0"',
+        'set "SCRIPT_DIR=%~dp0"',
+        'if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"',
+        'set "AUTO_YES=0"',
+        'set "KEEP_SELF=0"',
+        'set "CUSTOM_GAME_DIR="',
+        'set "CUSTOM_APPDATA="',
+        '',
+        ':parse_args',
+        'if "%~1"=="" goto after_args',
+        'if /I "%~1"=="--yes" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+        'if /I "%~1"=="-y" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+        'if /I "%~1"=="/y" (set "AUTO_YES=1" & shift /1 & goto parse_args)',
+        'if /I "%~1"=="--keep-self" (set "KEEP_SELF=1" & shift /1 & goto parse_args)',
+        'if /I "%~1"=="--game-dir" (set "CUSTOM_GAME_DIR=%~2" & shift /1 & shift /1 & goto parse_args)',
+        'if /I "%~1"=="--appdata" (set "CUSTOM_APPDATA=%~2" & shift /1 & shift /1 & goto parse_args)',
+        'shift /1',
+        'goto parse_args',
+        '',
+        ':after_args',
+        '',
+        'set "GAME_DIR="',
+        'if defined CUSTOM_GAME_DIR set "GAME_DIR=%CUSTOM_GAME_DIR%"',
+        'if not defined GAME_DIR if exist "%SCRIPT_DIR%\WorldApart.exe" set "GAME_DIR=%SCRIPT_DIR%"',
+        'if not defined GAME_DIR if exist "%SCRIPT_DIR%\A1.exe" set "GAME_DIR=%SCRIPT_DIR%"',
+        'if not defined GAME_DIR if exist "%SCRIPT_DIR%\BepInEx" set "GAME_DIR=%SCRIPT_DIR%"',
+        'if not defined GAME_DIR (',
+        '    for %%I in ("%SCRIPT_DIR%\..") do (',
+        '        if exist "%%~fI\WorldApart.exe" set "GAME_DIR=%%~fI"',
+        '        if not defined GAME_DIR if exist "%%~fI\A1.exe" set "GAME_DIR=%%~fI"',
+        '        if not defined GAME_DIR if exist "%%~fI\BepInEx" set "GAME_DIR=%%~fI"',
+        '    )',
+        ')',
+        '',
+        'if not defined GAME_DIR goto err_no_game',
+        'for %%I in ("%GAME_DIR%") do set "GAME_DIR=%%~fI"',
+        'if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"',
+        'if not exist "%GAME_DIR%\BepInEx" goto err_no_bepinex',
+        '',
+        'set "APPDATA_GAME="',
+        'if defined CUSTOM_APPDATA set "APPDATA_GAME=%CUSTOM_APPDATA%"',
+        'if not defined APPDATA_GAME call :resolve_default_appdata',
+        '',
+        'echo.',
+        'echo ==============================================================',
+        'echo   凡尘模组盒子 (FanChenModManager) - 独立防丢卸载器',
+        'echo ==============================================================',
+        'echo   目标游戏目录: %GAME_DIR%',
+        'echo   说明: 仅卸载凡尘模组盒子自身组件，完整保留游戏存档、BepInEx 底座与其他模组。',
+        'echo.',
+        '',
+        'if "%AUTO_YES%"=="1" goto do_check_running',
+        'set "CONFIRM_ANS="',
+        'set /p "CONFIRM_ANS=确认彻底卸载游戏内的凡尘模组盒子？输入 Y 回车继续，其他键取消: "',
+        'if /I not "%CONFIRM_ANS%"=="Y" goto cancelled',
+        '',
+        ':do_check_running',
+        'set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"',
+        'if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"',
+        '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "$g=[System.IO.Path]::GetFullPath($env:GAME_DIR).TrimEnd(''\''); $hit=$false; foreach($n in @(''WorldApart'',''A1'',''FanChenRestartHelper'')){ foreach($p in (Get-Process -Name $n -ErrorAction SilentlyContinue)){ try{ $fp=$p.MainModule.FileName; if($fp -and $fp.StartsWith($g + ''\'',[System.StringComparison]::OrdinalIgnoreCase)){ $hit=$true } }catch{} } }; foreach($rel in @(''BepInEx\patchers\FanChenModManager.Patcher\FanChenModManager.Patcher.dll'',''BepInEx\plugins\FanChenModManager.InGame\FanChenModManager.InGame.dll'')){ $f=Join-Path $g $rel; if(Test-Path -LiteralPath $f -PathType Leaf){ try{ $fs=[System.IO.File]::Open($f,''Open'',''ReadWrite'',''None''); $fs.Close() }catch{ $hit=$true } } }; if($hit){ exit 2 } else { exit 0 }"',
+        'if errorlevel 2 goto err_running',
+        '',
+        'call :rm_dir "%GAME_DIR%\BepInEx\patchers\FanChenModManager.Patcher"',
+        'call :rm_glob "%GAME_DIR%\BepInEx\patchers\FanChenModManager.*.dll*"',
+        'call :rm_dir "%GAME_DIR%\BepInEx\plugins\FanChenModManager.InGame"',
+        'call :rm_glob "%GAME_DIR%\BepInEx\plugins\FanChenModManager.*.dll*"',
+        'call :rm_dir "%GAME_DIR%\BepInEx\cache\FanChenRestartHelper"',
+        'call :rm_dir "%GAME_DIR%\BepInEx\cache\FanChenModManager"',
+        'call :rm_dir "%GAME_DIR%\BepInEx\cache\FanChenModManagerData"',
+        'call :rm_dir "%GAME_DIR%\BepInEx\config\FanChenModManager"',
+        'call :rm_file "%GAME_DIR%\BepInEx\config\FanChenModManager.bridge.json"',
+        'call :rm_file "%GAME_DIR%\BepInEx\config\FanChenModManager.catalog.json"',
+        'call :rm_file "%GAME_DIR%\BepInEx\config\FanChenModManager.pending_ops.json"',
+        'call :rm_file "%GAME_DIR%\BepInEx\config\FanChenModManager.rules.json"',
+        'call :rm_file "%GAME_DIR%\BepInEx\config\com.fanchen.modmanager.ingame.cfg"',
+        '',
+        'if not defined APPDATA_GAME goto skip_appdata_rm',
+        'call :rm_dir "%APPDATA_GAME%\FanChenModManagerData"',
+        'call :rm_dir "%APPDATA_GAME%\Mods\_fanchen_override"',
+        'call :rm_dir "%APPDATA_GAME%\Mods\__FanChenMergedOverride"',
+        ':skip_appdata_rm',
+        '',
+        'if /I not "%SCRIPT_PATH%"=="%GAME_DIR%\BepInEx\卸载凡尘模组盒子.bat" call :rm_file "%GAME_DIR%\BepInEx\卸载凡尘模组盒子.bat"',
+        'if /I not "%SCRIPT_PATH%"=="%GAME_DIR%\卸载凡尘模组盒子.bat" call :rm_file "%GAME_DIR%\卸载凡尘模组盒子.bat"',
+        '',
+        'set "REMAINING=0"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\patchers\FanChenModManager.Patcher"',
+        'call :verify_glob_gone "%GAME_DIR%\BepInEx\patchers\FanChenModManager.*.dll*"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\plugins\FanChenModManager.InGame"',
+        'call :verify_glob_gone "%GAME_DIR%\BepInEx\plugins\FanChenModManager.*.dll*"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\cache\FanChenRestartHelper"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\cache\FanChenModManager"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\cache\FanChenModManagerData"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\FanChenModManager"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\FanChenModManager.bridge.json"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\FanChenModManager.catalog.json"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\FanChenModManager.pending_ops.json"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\FanChenModManager.rules.json"',
+        'call :verify_gone "%GAME_DIR%\BepInEx\config\com.fanchen.modmanager.ingame.cfg"',
+        'if not defined APPDATA_GAME goto skip_appdata_verify',
+        'call :verify_gone "%APPDATA_GAME%\FanChenModManagerData"',
+        'call :verify_gone "%APPDATA_GAME%\Mods\_fanchen_override"',
+        'call :verify_gone "%APPDATA_GAME%\Mods\__FanChenMergedOverride"',
+        ':skip_appdata_verify',
+        '',
+        'if not "%REMAINING%"=="0" goto err_remnants',
+        '',
+        'echo.',
+        'echo [完成] 已彻底卸载游戏内的凡尘模组盒子！',
+        'echo        您的游戏存档、BepInEx 运行底座及其他模组均已完好保留。',
+        'echo [提醒] 如您在 Steam 创意工坊订阅了本盒子 (3863786193)，建议顺手在工坊页面点击取消订阅。',
+        'echo.',
+        'if not "%AUTO_YES%"=="1" pause',
+        'if "%KEEP_SELF%"=="1" exit /b 0',
+        '(goto) 2>nul & del /f /q "%SCRIPT_PATH%" >nul 2>nul',
+        '',
+        ':resolve_default_appdata',
+        'set "TMP_CHECK=%TEMP%"',
+        'if not defined TMP_CHECK goto use_default_appdata',
+        'if "%TMP_CHECK:~-1%"=="\" set "TMP_CHECK=%TMP_CHECK:~0,-1%"',
+        'echo "%GAME_DIR%" | findstr /I /C:"%TMP_CHECK%" >nul 2>nul',
+        'if not errorlevel 1 exit /b 0',
+        ':use_default_appdata',
+        'set "APPDATA_GAME=%USERPROFILE%\AppData\LocalLow\Nuverse\WorldApart"',
+        'exit /b 0',
+        '',
+        ':rm_dir',
+        'if exist "%~1" rmdir /s /q "%~1" >nul 2>nul',
+        'exit /b 0',
+        '',
+        ':rm_file',
+        'if exist "%~1" del /f /q "%~1" >nul 2>nul',
+        'exit /b 0',
+        '',
+        ':rm_glob',
+        'for %%F in ("%~1") do call :rm_file "%%~fF"',
+        'exit /b 0',
+        '',
+        ':verify_gone',
+        'if not exist "%~1" exit /b 0',
+        'echo [残留] 仍存在: %~1',
+        'set /a REMAINING+=1',
+        'exit /b 0',
+        '',
+        ':verify_glob_gone',
+        'for %%F in ("%~1") do call :verify_gone "%%~fF"',
+        'exit /b 0',
+        '',
+        ':cancelled',
+        'echo 已取消卸载，未改动任何文件。',
+        'if not "%AUTO_YES%"=="1" pause',
+        'exit /b 0',
+        '',
+        ':err_no_game',
+        'echo [错误] 未能定位《不问凡尘》游戏根目录，请确认本脚本位于游戏根目录或 BepInEx 目录内。',
+        'if not "%AUTO_YES%"=="1" pause',
+        'exit /b 1',
+        '',
+        ':err_no_bepinex',
+        'echo [错误] 在目标目录中未找到 BepInEx 文件夹: %GAME_DIR%',
+        'if not "%AUTO_YES%"=="1" pause',
+        'exit /b 1',
+        '',
+        ':err_running',
+        'echo [错误] 检测到游戏进程或盒子组件正被占用，请先彻底退出《不问凡尘》后再重试卸载。',
+        'if not "%AUTO_YES%"=="1" pause',
+        'exit /b 1',
+        '',
+        ':err_remnants',
+        'echo.',
+        'echo [失败] 卸载未完全完成，仍有 %REMAINING% 项残留（请关闭游戏或以管理员身份重试）。',
+        'if not "%AUTO_YES%"=="1" pause',
+        'exit /b 1',
+        ''
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($batPath, $batLines, $Utf8NoBom)
+    return $batPath
 }
 
 function Test-BaselineRelPath([string]$RelPosix) {
@@ -551,10 +784,13 @@ function Invoke-Install([string]$TargetGameDir, [string]$TargetWorkshopDir) {
     $bridgePath = Join-Path $dstConfigDir "FanChenModManager.bridge.json"
     [System.IO.File]::WriteAllText($bridgePath, ($bridgeJson + "`r`n"), $Utf8NoBom)
 
+    Write-StandaloneUninstallerBat $TargetGameDir | Out-Null
+
     Write-Host "  [插件] 已安装游戏内主界面 FanChenModManager.InGame.dll" -ForegroundColor Green
     Write-Host "  [补丁] 已安装启动期事务器 FanChenModManager.Patcher.dll" -ForegroundColor Green
     Write-Host "  [助手] 已安装无感重启助手 FanChenRestartHelper" -ForegroundColor Green
     Write-Host "  [规则] 已同步社区规则与角色真名库 rules.json" -ForegroundColor Green
+    Write-Host "  [卸载] 已生成防丢独立卸载器 BepInEx\卸载凡尘模组盒子.bat" -ForegroundColor Green
     Write-Host ""
     Write-Host "  安装成功！现在通过 Steam 启动《不问凡尘》，在标题页点击「模组盒子」或按 F9 即可使用！" -ForegroundColor Cyan
 }
@@ -586,37 +822,136 @@ function Invoke-Uninstall([string]$TargetGameDir) {
     Write-Section "卸载 凡尘模组盒子（保留游戏存档与其它模组）"
     Write-Host "  目标游戏目录: $TargetGameDir"
 
-    if (Test-TargetGameRunning $TargetGameDir) {
-        throw "检测到《不问凡尘》(WorldApart.exe) 正在运行！请先退出游戏后再执行卸载。"
+    if ((Test-TargetGameRunning $TargetGameDir) -or (Test-BridgeFilesLocked $TargetGameDir)) {
+        throw "检测到《不问凡尘》(WorldApart.exe / FanChenRestartHelper) 正在运行或盒子 DLL 正被占用！请先彻底退出游戏后再执行卸载。"
     }
 
-    $dirsToRemove = @(
-        (Join-Path $TargetGameDir "BepInEx\plugins\FanChenModManager.InGame"),
+    $appDataDir = Resolve-TargetAppDataDir $TargetGameDir
+
+    # Strict deletion order: Patcher FIRST to eliminate any risk of zombie resurrection!
+    $dirsToRemove = New-Object System.Collections.Generic.List[string]
+    foreach ($d in @(
         (Join-Path $TargetGameDir "BepInEx\patchers\FanChenModManager.Patcher"),
+        (Join-Path $TargetGameDir "BepInEx\plugins\FanChenModManager.InGame"),
         (Join-Path $TargetGameDir "BepInEx\cache\FanChenRestartHelper"),
-        (Join-Path $TargetGameDir "BepInEx\cache\FanChenModManager")
-    )
+        (Join-Path $TargetGameDir "BepInEx\cache\FanChenModManager"),
+        (Join-Path $TargetGameDir "BepInEx\cache\FanChenModManagerData"),
+        (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager")
+    )) {
+        $dirsToRemove.Add($d)
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($appDataDir)) {
+        $dirsToRemove.Add((Join-Path $appDataDir "FanChenModManagerData"))
+        $dirsToRemove.Add((Join-Path $appDataDir "Mods\_fanchen_override"))
+        $dirsToRemove.Add((Join-Path $appDataDir "Mods\__FanChenMergedOverride"))
+    }
+
     $filesToRemove = @(
         (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.bridge.json"),
         (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.catalog.json"),
-        (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.pending_ops.json")
+        (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.pending_ops.json"),
+        (Join-Path $TargetGameDir "BepInEx\config\FanChenModManager.rules.json"),
+        (Join-Path $TargetGameDir "BepInEx\config\com.fanchen.modmanager.ingame.cfg"),
+        (Join-Path $TargetGameDir "BepInEx\卸载凡尘模组盒子.bat"),
+        (Join-Path $TargetGameDir "卸载凡尘模组盒子.bat")
+    )
+
+    $strayScanDirs = @(
+        (Join-Path $TargetGameDir "BepInEx\patchers"),
+        (Join-Path $TargetGameDir "BepInEx\plugins")
     )
 
     $removedCount = 0
-    foreach ($d in $dirsToRemove) {
-        if (Test-Path -LiteralPath $d) {
-            Remove-Item -LiteralPath $d -Recurse -Force
+    $removeErrors = New-Object System.Collections.Generic.List[string]
+
+    # 1. Remove Patcher directory + stray Patcher DLLs FIRST
+    $patcherDir = $dirsToRemove[0]
+    if (Test-Path -LiteralPath $patcherDir) {
+        try {
+            Remove-Item -LiteralPath $patcherDir -Recurse -Force -ErrorAction Stop
             $removedCount++
+        } catch {
+            $removeErrors.Add("$patcherDir ($($_.Exception.Message))")
         }
     }
-    foreach ($f in $filesToRemove) {
-        if (Test-Path -LiteralPath $f) {
-            Remove-Item -LiteralPath $f -Force
-            $removedCount++
+    $patchersRoot = $strayScanDirs[0]
+    if (Test-Path -LiteralPath $patchersRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $patchersRoot -Filter "FanChenModManager.*.dll*" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $removedCount++
+            } catch {
+                $removeErrors.Add("$($_.FullName) ($($_.Exception.Message))")
+            }
         }
     }
 
-    Write-Host "  已完成卸载（共清理 $removedCount 项管理器自身组件；您的游戏存档、BepInEx 底座及其它模组均已完好保留）。" -ForegroundColor Green
+    # 2. Remove remaining directories (InGame, Helper, caches, config dir, AppData manager dirs)
+    for ($i = 1; $i -lt $dirsToRemove.Count; $i++) {
+        $d = $dirsToRemove[$i]
+        if (Test-Path -LiteralPath $d) {
+            try {
+                Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop
+                $removedCount++
+            } catch {
+                $removeErrors.Add("$d ($($_.Exception.Message))")
+            }
+        }
+    }
+
+    # 3. Remove stray top-level plugin DLLs
+    $pluginsRoot = $strayScanDirs[1]
+    if (Test-Path -LiteralPath $pluginsRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $pluginsRoot -Filter "FanChenModManager.*.dll*" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $removedCount++
+            } catch {
+                $removeErrors.Add("$($_.FullName) ($($_.Exception.Message))")
+            }
+        }
+    }
+
+    # 4. Remove bridge/catalog/pending_ops/rules/cfg files & standalone uninstaller bat
+    foreach ($f in $filesToRemove) {
+        if (Test-Path -LiteralPath $f) {
+            try {
+                Remove-Item -LiteralPath $f -Force -ErrorAction Stop
+                $removedCount++
+            } catch {
+                $removeErrors.Add("$f ($($_.Exception.Message))")
+            }
+        }
+    }
+
+    # 5. Strict per-path post-uninstall verification (NEVER falsely report success!)
+    $remaining = New-Object System.Collections.Generic.List[string]
+    foreach ($d in $dirsToRemove) {
+        if (Test-Path -LiteralPath $d) { $remaining.Add($d) }
+    }
+    foreach ($f in $filesToRemove) {
+        if (Test-Path -LiteralPath $f) { $remaining.Add($f) }
+    }
+    foreach ($sd in $strayScanDirs) {
+        if (Test-Path -LiteralPath $sd -PathType Container) {
+            Get-ChildItem -LiteralPath $sd -Filter "FanChenModManager.*.dll*" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $remaining.Add($_.FullName)
+            }
+        }
+    }
+
+    if ($remaining.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  [失败] 以下管理器残留未能删除（可能被游戏占用或权限不足）：" -ForegroundColor Red
+        foreach ($rem in $remaining) {
+            Write-Host "    - $rem" -ForegroundColor Red
+        }
+        throw "卸载未完全完成，仍有 $($remaining.Count) 项残留！请先关闭游戏或以管理员身份重试。"
+    }
+
+    Write-Host "  已完成彻底卸载（共清理 $removedCount 项管理器自身组件；您的游戏存档、BepInEx 底座及其它模组均已完好保留）。" -ForegroundColor Green
+    Write-Host "  [提醒] 如您在 Steam 创意工坊订阅了「凡尘模组盒子」(3863786193)，请顺手在工坊页面点击取消订阅，以免 Steam 保留订阅记录。" -ForegroundColor Cyan
 }
 
 function Invoke-Menu {

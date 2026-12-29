@@ -236,6 +236,35 @@ public static class PendingOpsApplier
     {
         var result = new PendingOpsResult();
 
+        // Early path resolution: ensure statePath/managerDataDir/catalogPath are resolved BEFORE reading stateObj
+        // so calls without bridge.json (e.g. ApplyForGameRoot) NEVER overwrite an existing manager_state.json with defaults!
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            var resolvedSp = StandalonePaths.FromGameRoot(gameDir, appdataDir, workshopDir, null, managerDataDir);
+            if (!string.IsNullOrWhiteSpace(statePath))
+            {
+                resolvedSp.StatePath = statePath;
+            }
+            if (!string.IsNullOrWhiteSpace(catalogPath))
+            {
+                resolvedSp.CatalogPath = catalogPath;
+            }
+            if (string.IsNullOrWhiteSpace(managerDataDir))
+            {
+                managerDataDir = !string.IsNullOrWhiteSpace(statePath)
+                    ? Path.GetDirectoryName(Path.GetFullPath(statePath))
+                    : resolvedSp.EffectiveManagerDataDir;
+            }
+            if (string.IsNullOrWhiteSpace(statePath))
+            {
+                statePath = resolvedSp.EffectiveStatePath;
+            }
+            if (string.IsNullOrWhiteSpace(catalogPath) && File.Exists(resolvedSp.EffectiveCatalogPath))
+            {
+                catalogPath = resolvedSp.EffectiveCatalogPath;
+            }
+        }
+
         // 1. Seamless Steam Workshop self-auto-update on every Preloader boot BEFORE Chainloader loads plugins/
         if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
         {
@@ -265,6 +294,7 @@ public static class PendingOpsApplier
         // 3. Hot-sync updated enabled third-party Workshop/local mods on EVERY boot (even when no pending_ops.json!)
         RunPreloaderThirdPartyModSync(
             gameDir: gameDir,
+            statePath: statePath,
             workshopDir: workshopDir,
             appdataDir: appdataDir,
             managerDataDir: managerDataDir,
@@ -277,6 +307,7 @@ public static class PendingOpsApplier
 
     private static void RunPreloaderThirdPartyModSync(
         string? gameDir,
+        string? statePath,
         string? workshopDir,
         string? appdataDir,
         string? managerDataDir,
@@ -291,6 +322,10 @@ public static class PendingOpsApplier
         try
         {
             var sp = StandalonePaths.FromGameRoot(gameDir, appdataDir, workshopDir, null, managerDataDir);
+            if (!string.IsNullOrWhiteSpace(statePath))
+            {
+                sp.StatePath = statePath;
+            }
             StandaloneFullDeployer.SyncUpdatedModsBeforeChainloader(
                 sp,
                 logInfo: m => Info(result, logInfo, m),
@@ -376,6 +411,34 @@ public static class PendingOpsApplier
             return;
         }
 
+        // Resolve canonical data/state/catalog paths BEFORE reading manifestObj/catalogObj/stateObj
+        if (!string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            var resolvedSp = StandalonePaths.FromGameRoot(gameDir, appdataDir, workshopDir, null, managerDataDir);
+            if (!string.IsNullOrWhiteSpace(statePath))
+            {
+                resolvedSp.StatePath = statePath;
+            }
+            if (!string.IsNullOrWhiteSpace(catalogPath))
+            {
+                resolvedSp.CatalogPath = catalogPath;
+            }
+            if (string.IsNullOrWhiteSpace(managerDataDir))
+            {
+                managerDataDir = !string.IsNullOrWhiteSpace(statePath)
+                    ? Path.GetDirectoryName(Path.GetFullPath(statePath))
+                    : resolvedSp.EffectiveManagerDataDir;
+            }
+            if (string.IsNullOrWhiteSpace(statePath))
+            {
+                statePath = resolvedSp.EffectiveStatePath;
+            }
+            if (string.IsNullOrWhiteSpace(catalogPath) && File.Exists(resolvedSp.EffectiveCatalogPath))
+            {
+                catalogPath = resolvedSp.EffectiveCatalogPath;
+            }
+        }
+
         string? mirrorCatalogPath = !string.IsNullOrWhiteSpace(bepinexConfigDir)
             ? Path.Combine(bepinexConfigDir, "FanChenModManager.catalog.json")
             : null;
@@ -429,6 +492,7 @@ public static class PendingOpsApplier
                         appdataDir: appdataDir,
                         managerDataDir: managerDataDir,
                         modLookup: modLookup,
+                        manifestObj: manifestObj,
                         stateObj: stateObj,
                         ref stateModified,
                         toggledEnabledMap: toggledEnabledMap,
@@ -511,11 +575,12 @@ public static class PendingOpsApplier
                                 allKnownIds.Add(eid);
                             }
 
-                            foreach (string id in allKnownIds)
+                            // Process disables BEFORE enables so switching profiles between two mods sharing a PluginDir
+                            // (e.g. 3860456011 <-> 3849124280 in WorldApartTrainer/) is always deterministic.
+                            foreach (string id in allKnownIds.OrderBy(x => enabledSet.Contains(x) ? 1 : 0).ThenBy(x => x, StringComparer.Ordinal))
                             {
                                 bool want = enabledSet.Contains(id);
                                 enabledModsObj[id] = want;
-                                toggledEnabledMap[id] = want;
 
                                 if (modLookup.TryGetValue(id, out CatalogModMeta? meta))
                                 {
@@ -526,6 +591,7 @@ public static class PendingOpsApplier
                                         ["enabled"] = want,
                                         ["mod_type"] = meta.ModType,
                                         ["source_path"] = meta.SourcePath,
+                                        ["requires_full_deploy"] = meta.RequiresFullDeploy,
                                     };
                                     var pdirsArr = new JsonArray();
                                     foreach (string pd in meta.PluginDirs)
@@ -543,6 +609,7 @@ public static class PendingOpsApplier
                                         appdataDir: appdataDir,
                                         managerDataDir: managerDataDir,
                                         modLookup: modLookup,
+                                        manifestObj: manifestObj,
                                         stateObj: stateObj,
                                         ref stateModified,
                                         toggledEnabledMap: toggledEnabledMap,
@@ -551,6 +618,44 @@ public static class PendingOpsApplier
                                         logInfo: logInfo,
                                         logWarn: logWarn,
                                         countAsSeparateOp: false);
+                                }
+                                else if (want)
+                                {
+                                    // Newly referenced profile mod not yet in catalog.json (e.g. imported share code):
+                                    // route through ApplySingleModEnableOp so UGC toggles or code mods enter preservedOps fallback.
+                                    var synthOp = new JsonObject
+                                    {
+                                        ["op"] = "set_mod_enabled",
+                                        ["mod_id"] = id,
+                                        ["enabled"] = true,
+                                    };
+                                    ApplySingleModEnableOp(
+                                        opObj: synthOp,
+                                        modId: id,
+                                        enable: true,
+                                        pluginsRoot: pluginsRoot,
+                                        workshopDir: workshopDir,
+                                        appdataDir: appdataDir,
+                                        managerDataDir: managerDataDir,
+                                        modLookup: modLookup,
+                                        manifestObj: manifestObj,
+                                        stateObj: stateObj,
+                                        ref stateModified,
+                                        toggledEnabledMap: toggledEnabledMap,
+                                        preservedOps: preservedOps,
+                                        result: result,
+                                        logInfo: logInfo,
+                                        logWarn: logWarn,
+                                        countAsSeparateOp: false);
+                                }
+                                else
+                                {
+                                    int cleared = RemovePreservedEnableOpsForMod(preservedOps, id);
+                                    if (cleared > 0)
+                                    {
+                                        result.PreservedCount = Math.Max(0, result.PreservedCount - cleared);
+                                    }
+                                    toggledEnabledMap[id] = false;
                                 }
                             }
 
@@ -659,18 +764,130 @@ public static class PendingOpsApplier
             }
         }
 
+        // Preloader initial code-mod deployment fallback:
+        // Extract any newly enabled Workshop/local code mods that were preserved because they had not yet been extracted
+        // to BepInEx/plugins/ (e.g. player queued for later restart, restarted manually, or AV blocked RestartHelper).
+        if (preservedOps.Count > 0 && !string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
+        {
+            var initialEnableTargets = new List<string>();
+            var targetSeen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JsonObject pOp in preservedOps)
+            {
+                if (string.Equals(GetString(pOp, "op"), "set_mod_enabled", StringComparison.Ordinal) &&
+                    GetBool(pOp, "enabled", false))
+                {
+                    string mid = (GetString(pOp, "mod_id") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(mid) && targetSeen.Add(mid))
+                    {
+                        initialEnableTargets.Add(mid);
+                    }
+                }
+            }
+
+            if (initialEnableTargets.Count > 0)
+            {
+                try
+                {
+                    var sp = StandalonePaths.FromGameRoot(gameDir, appdataDir, workshopDir, null, managerDataDir);
+                    if (!string.IsNullOrWhiteSpace(statePath))
+                    {
+                        sp.StatePath = statePath;
+                    }
+                    if (!string.IsNullOrWhiteSpace(catalogPath))
+                    {
+                        sp.CatalogPath = catalogPath;
+                    }
+                    StandalonePreloaderDeployResult deployRes = StandaloneFullDeployer.DeployInitialCodeModsBeforeChainloader(
+                        sp,
+                        initialEnableTargets,
+                        stateOverride: stateObj,
+                        logInfo: m => Info(result, logInfo, m),
+                        logWarn: m => Warn(result, logWarn, m));
+
+                    if (deployRes.DeployedModIds.Count > 0)
+                    {
+                        var deployedSet = new HashSet<string>(StringComparer.Ordinal);
+                        var deployedBareSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (string did in deployRes.DeployedModIds)
+                        {
+                            deployedSet.Add(did);
+                            string bare = StripModIdPrefix(did);
+                            if (!string.IsNullOrEmpty(bare))
+                            {
+                                deployedBareSet.Add(bare);
+                            }
+                        }
+
+                        var matchedRawIds = new List<string>();
+                        int removedFromPreserved = preservedOps.RemoveAll(pOp =>
+                        {
+                            if (!string.Equals(GetString(pOp, "op"), "set_mod_enabled", StringComparison.Ordinal) ||
+                                !GetBool(pOp, "enabled", false))
+                            {
+                                return false;
+                            }
+                            string rawId = (GetString(pOp, "mod_id") ?? "").Trim();
+                            string bareRaw = StripModIdPrefix(rawId);
+                            bool hit = deployedSet.Contains(rawId) || (!string.IsNullOrEmpty(bareRaw) && deployedBareSet.Contains(bareRaw));
+                            if (hit && !string.IsNullOrEmpty(rawId))
+                            {
+                                matchedRawIds.Add(rawId);
+                            }
+                            return hit;
+                        });
+
+                        result.PreservedCount = Math.Max(0, result.PreservedCount - removedFromPreserved);
+                        result.AppliedCount += removedFromPreserved;
+
+                        foreach (string deployedId in deployRes.DeployedModIds)
+                        {
+                            toggledEnabledMap[deployedId] = true;
+                            SetStateModEnabled(stateObj, deployedId, true);
+                            stateModified = true;
+                        }
+                        foreach (string rawId in matchedRawIds)
+                        {
+                            toggledEnabledMap[rawId] = true;
+                            SetStateModEnabled(stateObj, rawId, true);
+                            stateModified = true;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Warn(result, logWarn, $"Preloader initial code-mod deploy fallback skipped safely: {ex.Message}");
+                }
+            }
+        }
+
+        var remainingPreservedEnableIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (JsonObject pOp in preservedOps)
+        {
+            if (string.Equals(GetString(pOp, "op"), "set_mod_enabled", StringComparison.Ordinal) &&
+                GetBool(pOp, "enabled", false))
+            {
+                string mid = (GetString(pOp, "mod_id") ?? "").Trim();
+                if (!string.IsNullOrEmpty(mid))
+                {
+                    remainingPreservedEnableIds.Add(mid);
+                    toggledEnabledMap.Remove(mid);
+                }
+            }
+        }
+
         if (stateModified && !string.IsNullOrWhiteSpace(statePath))
         {
             string? stateDir = Path.GetDirectoryName(statePath);
-            if (!string.IsNullOrWhiteSpace(stateDir) && Directory.Exists(stateDir))
+            if (!string.IsNullOrWhiteSpace(stateDir))
             {
+                Directory.CreateDirectory(stateDir);
                 AtomicWriteJson(statePath, stateObj);
             }
         }
 
-        if (catalogObj != null && (toggledEnabledMap.Count > 0 || stateModified))
+        if (catalogObj != null && (toggledEnabledMap.Count > 0 || remainingPreservedEnableIds.Count > 0 || stateModified))
         {
-            SyncCatalogSnapshot(catalogObj, stateObj, toggledEnabledMap);
+            SyncCatalogSnapshot(catalogObj, stateObj, toggledEnabledMap, remainingPreservedEnableIds);
             if (!string.IsNullOrWhiteSpace(catalogPath) && File.Exists(catalogPath))
             {
                 AtomicWriteJson(catalogPath, catalogObj);
@@ -693,6 +910,7 @@ public static class PendingOpsApplier
         string? appdataDir,
         string? managerDataDir,
         Dictionary<string, CatalogModMeta> modLookup,
+        JsonObject? manifestObj,
         JsonObject stateObj,
         ref bool stateModified,
         Dictionary<string, bool> toggledEnabledMap,
@@ -702,6 +920,17 @@ public static class PendingOpsApplier
         Action<string>? logWarn,
         bool countAsSeparateOp = true)
     {
+        // Ordering invariant: a subsequent disable op MUST cancel any earlier preserved enable op for the same modId
+        // so an earlier queued enable can never invert a later disable during Preloader initial-deploy fallback!
+        if (!enable && !string.IsNullOrWhiteSpace(modId))
+        {
+            int cleared = RemovePreservedEnableOpsForMod(preservedOps, modId);
+            if (cleared > 0)
+            {
+                result.PreservedCount = Math.Max(0, result.PreservedCount - cleared);
+            }
+        }
+
         modLookup.TryGetValue(modId, out CatalogModMeta? meta);
 
         string modType = GetString(opObj, "mod_type") ?? meta?.ModType ?? "";
@@ -765,15 +994,24 @@ public static class PendingOpsApplier
         bool deployedOnDisk = !string.IsNullOrWhiteSpace(pluginsRoot) &&
                               HasDeployedPluginFiles(pluginsRoot, pluginDirs, dllFiles);
 
-        if (enable && (!deployedOnDisk || (requiresFullDeploy && !deployedOnDisk)))
+        bool hasSameDirCompetitor = enable &&
+                                    HasManifestOrCatalogPluginDirCompetitor(modId, pluginDirs, manifestObj, modLookup);
+
+        if (enable && (!deployedOnDisk || requiresFullDeploy || hasSameDirCompetitor))
         {
-            preservedOps.Add(CloneJsonObject(opObj));
-            result.PreservedCount++;
             if (!string.IsNullOrWhiteSpace(modId))
             {
+                int dupRemoved = RemovePreservedEnableOpsForMod(preservedOps, modId);
+                if (dupRemoved > 0)
+                {
+                    result.PreservedCount = Math.Max(0, result.PreservedCount - dupRemoved);
+                }
+                toggledEnabledMap.Remove(modId);
                 SetStateModEnabled(stateObj, modId, true);
                 stateModified = true;
             }
+            preservedOps.Add(CloneJsonObject(opObj));
+            result.PreservedCount++;
             Warn(result, logWarn, $"Mod '{modId}' requires initial package extraction; preserved in pending_ops.json for full deploy.");
             return;
         }
@@ -1295,15 +1533,146 @@ public static class PendingOpsApplier
         return null;
     }
 
+    private static int RemovePreservedEnableOpsForMod(List<JsonObject> preservedOps, string modId)
+    {
+        if (string.IsNullOrWhiteSpace(modId) || preservedOps.Count == 0)
+        {
+            return 0;
+        }
+        string cleanId = modId.Trim();
+        string bareId = StripModIdPrefix(cleanId);
+        return preservedOps.RemoveAll(pOp =>
+        {
+            if (!string.Equals(GetString(pOp, "op"), "set_mod_enabled", StringComparison.Ordinal) ||
+                !GetBool(pOp, "enabled", false))
+            {
+                return false;
+            }
+            string pId = (GetString(pOp, "mod_id") ?? "").Trim();
+            if (string.Equals(pId, cleanId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            string pBare = StripModIdPrefix(pId);
+            return !string.IsNullOrEmpty(bareId) && string.Equals(pBare, bareId, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    private static bool HasManifestOrCatalogPluginDirCompetitor(
+        string modId,
+        List<string> pluginDirs,
+        JsonObject? manifestObj,
+        Dictionary<string, CatalogModMeta> modLookup)
+    {
+        if (string.IsNullOrWhiteSpace(modId) || pluginDirs.Count == 0)
+        {
+            return false;
+        }
+
+        var dirSet = new HashSet<string>(
+            pluginDirs.Where(d => !string.IsNullOrWhiteSpace(d)),
+            StringComparer.OrdinalIgnoreCase);
+        if (dirSet.Count == 0)
+        {
+            return false;
+        }
+
+        string cleanId = modId.Trim();
+        string bareId = StripModIdPrefix(cleanId);
+        bool IsSameMod(string otherId)
+        {
+            string oClean = (otherId ?? "").Trim();
+            if (string.Equals(oClean, cleanId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            string oBare = StripModIdPrefix(oClean);
+            return !string.IsNullOrEmpty(bareId) && string.Equals(oBare, bareId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Check deploy_manifest.json: if modId is NOT recorded as the deployed owner, and either another manifest entry
+        // or another catalog entry shares any PluginDir, blind-renaming .dll.disabled could resurrect the wrong mod!
+        bool modInManifest = false;
+        bool otherManifestOwnerSharesDir = false;
+        if (manifestObj?["deployed_mods"] is JsonObject dm)
+        {
+            foreach (var kv in dm)
+            {
+                if (IsSameMod(kv.Key))
+                {
+                    modInManifest = true;
+                    continue;
+                }
+                if (kv.Value is JsonObject otherRec &&
+                    ReadStringList(otherRec["plugin_dirs"]).Any(pd => dirSet.Contains(pd)))
+                {
+                    otherManifestOwnerSharesDir = true;
+                }
+            }
+        }
+        if (otherManifestOwnerSharesDir && !modInManifest)
+        {
+            return true;
+        }
+
+        if (!modInManifest)
+        {
+            foreach (var kv in modLookup)
+            {
+                if (IsSameMod(kv.Key) || IsSameMod(kv.Value.Id))
+                {
+                    continue;
+                }
+                if (kv.Value.PluginDirs.Any(pd => dirSet.Contains(pd)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static void SyncCatalogSnapshot(
         JsonObject catalogObj,
         JsonObject stateObj,
-        Dictionary<string, bool> toggledEnabledMap)
+        Dictionary<string, bool> toggledEnabledMap,
+        HashSet<string>? preservedEnableIds = null)
     {
         if (stateObj["active_profile"] is JsonNode apNode)
         {
             catalogObj["active_profile"] = CloneJsonNode(apNode);
         }
+
+        var preservedBare = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (preservedEnableIds != null)
+        {
+            foreach (string pid in preservedEnableIds)
+            {
+                string bare = StripModIdPrefix(pid);
+                if (!string.IsNullOrEmpty(bare))
+                {
+                    preservedBare.Add(bare);
+                }
+            }
+        }
+
+        bool IsPreserved(string id)
+        {
+            if (preservedEnableIds == null || preservedEnableIds.Count == 0 || string.IsNullOrEmpty(id))
+            {
+                return false;
+            }
+            if (preservedEnableIds.Contains(id))
+            {
+                return true;
+            }
+            string bare = StripModIdPrefix(id);
+            return !string.IsNullOrEmpty(bare) && preservedBare.Contains(bare);
+        }
+
+        int dirtyCount = 0;
+        var seenCatIds = new HashSet<string>(StringComparer.Ordinal);
         if (catalogObj["mods"] is JsonArray modsArr)
         {
             foreach (JsonNode? n in modsArr)
@@ -1311,17 +1680,54 @@ public static class PendingOpsApplier
                 if (n is JsonObject m)
                 {
                     string id = GetString(m, "id") ?? "";
-                    if (toggledEnabledMap.TryGetValue(id, out bool en))
+                    if (!string.IsNullOrEmpty(id))
+                    {
+                        seenCatIds.Add(id);
+                    }
+
+                    if (IsPreserved(id))
+                    {
+                        m["enabled"] = true;
+                        m["deployed"] = false;
+                        m["dirty"] = true;
+                        m["requires_full_deploy"] = true;
+                    }
+                    else if (toggledEnabledMap.TryGetValue(id, out bool en))
                     {
                         m["enabled"] = en;
                         m["deployed"] = en;
+                        m["dirty"] = false;
                         if (en)
                         {
                             m["requires_full_deploy"] = false;
                         }
                     }
+
+                    if (GetBool(m, "dirty", false))
+                    {
+                        dirtyCount++;
+                    }
                 }
             }
+        }
+
+        if (preservedEnableIds != null)
+        {
+            foreach (string pid in preservedEnableIds)
+            {
+                if (!seenCatIds.Contains(pid))
+                {
+                    dirtyCount++;
+                }
+            }
+        }
+
+        JsonObject dirtyObj = EnsureJsonObject(catalogObj, "dirty_state");
+        dirtyObj["is_dirty"] = dirtyCount > 0;
+        dirtyObj["pending_count"] = dirtyCount;
+        if (dirtyCount == 0)
+        {
+            dirtyObj["reasons"] = new JsonArray();
         }
     }
 

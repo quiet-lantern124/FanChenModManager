@@ -539,27 +539,28 @@ def analyze_conflicts(
             if best_hit is not None:
                 _, cfg_mod, cfg_file, cfg_section, cfg_key, _cfg_val = best_hit
             else:
-                cfg_mod = next((m for m in hk_mods if m.cfg_files), hk_mods[0])
-                cfg_file = cfg_mod.cfg_files[0] if cfg_mod.cfg_files else ""
+                cfg_mod = None
+                cfg_file = ""
                 cfg_section = ""
                 cfg_key = ""
 
-            fix_obj = {
-                "fix_id": f"open_cfg_hotkey:{hk}",
-                "kind": "open_cfg_hotkey",
-                "label": "修改快捷键",
-                "params": {
-                    "mod_id": cfg_mod.id,
-                    "mod_name": cfg_mod.name,
-                    "file": cfg_file,
-                    "cfg_file": cfg_file,
-                    "cfg_section": cfg_section,
-                    "cfg_key": cfg_key,
-                    "hotkey": hk,
-                },
-            }
+            has_configurable_hotkey = bool(cfg_mod is not None and cfg_file and cfg_section and cfg_key)
 
-            if cfg_file and cfg_section and cfg_key:
+            if has_configurable_hotkey and cfg_mod is not None:
+                fix_obj: Optional[dict[str, Any]] = {
+                    "fix_id": f"open_cfg_hotkey:{hk}",
+                    "kind": "open_cfg_hotkey",
+                    "label": "修改快捷键",
+                    "params": {
+                        "mod_id": cfg_mod.id,
+                        "mod_name": cfg_mod.name,
+                        "file": cfg_file,
+                        "cfg_file": cfg_file,
+                        "cfg_section": cfg_section,
+                        "cfg_key": cfg_key,
+                        "hotkey": hk,
+                    },
+                }
                 desc = (
                     f"已启用的功能扩展「{'、'.join(mod_names)}」均绑定了快捷键 `{hk}`，"
                     f"游戏中按键时会同时触发。可在 {cfg_file} 的 [{cfg_section}] -> {cfg_key} 修改为其他按键或设为 None。"
@@ -569,11 +570,9 @@ def analyze_conflicts(
                     "一键改为其他空闲按键或设为 None 禁用。"
                 )
             else:
-                desc = (
-                    f"已启用的功能扩展「{'、'.join(mod_names)}」默认绑定了同一快捷键 `{hk}`，"
-                    "游戏中按键时会同时弹出多个面板。"
-                )
-                remed = f"点击「修改快捷键」在参数配置面板中将其中一个扩展的 `{hk}` 改为其他空闲按键或设为 None。"
+                fix_obj = None
+                desc = f"「{'、'.join(mod_names)}」共用 {hk} 且未开放改键，如需避让请在「已装模组」停用其一。"
+                remed = f"插件未提供 {hk} 改键配置，可在「已装模组」按需停用其一。"
 
             conflicts.append(
                 ConflictItem(
@@ -592,7 +591,7 @@ def analyze_conflicts(
                         "cfg_key": cfg_key,
                     },
                     auto_fix=fix_obj,
-                    auto_fixes=[fix_obj],
+                    auto_fixes=[fix_obj] if fix_obj is not None else [],
                 )
             )
 

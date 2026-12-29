@@ -283,55 +283,54 @@ public static class StandaloneConflictEngine
 
             HotkeyCfgMatch? located = LocateHotkeyInModConfigs(configDir, hkMods, hk);
             StandaloneModRecord cfgMod = located?.Mod ?? hkMods.FirstOrDefault(m => m.CfgFiles.Count > 0) ?? hkMods[0];
-            string cfgFile = located?.CfgFile ?? cfgMod.CfgFiles.FirstOrDefault() ?? "";
+            string cfgFile = located?.CfgFile ?? "";
             string cfgSection = located?.CfgSection ?? "";
             string cfgKey = located?.CfgKey ?? "";
+            bool hasEditableCfgHotkey = !string.IsNullOrEmpty(cfgFile) &&
+                                        !string.IsNullOrEmpty(cfgSection) &&
+                                        !string.IsNullOrEmpty(cfgKey);
 
-            var fixParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            StandaloneAutoFix? fix = null;
+            if (hasEditableCfgHotkey)
             {
-                ["mod_id"] = cfgMod.Id,
-                ["hotkey"] = hk,
-            };
-            if (!string.IsNullOrEmpty(cfgFile))
-            {
-                fixParams["file"] = cfgFile;
-                fixParams["cfg_file"] = cfgFile;
+                var fixParams = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["mod_id"] = cfgMod.Id,
+                    ["hotkey"] = hk,
+                    ["file"] = cfgFile,
+                    ["cfg_file"] = cfgFile,
+                    ["section"] = cfgSection,
+                    ["cfg_section"] = cfgSection,
+                    ["key"] = cfgKey,
+                    ["cfg_key"] = cfgKey,
+                };
+
+                fix = new StandaloneAutoFix
+                {
+                    FixId = $"open_cfg_hotkey:{hk}",
+                    Kind = "open_cfg_hotkey",
+                    Label = "修改快捷键",
+                    ModId = cfgMod.Id,
+                    File = cfgFile,
+                    Section = cfgSection,
+                    Key = cfgKey,
+                    Value = hk,
+                    CfgFile = cfgFile,
+                    CfgSection = cfgSection,
+                    CfgKey = cfgKey,
+                    Hotkey = hk,
+                    Params = fixParams,
+                };
             }
-            if (!string.IsNullOrEmpty(cfgSection))
-            {
-                fixParams["section"] = cfgSection;
-                fixParams["cfg_section"] = cfgSection;
-            }
-            if (!string.IsNullOrEmpty(cfgKey))
-            {
-                fixParams["key"] = cfgKey;
-                fixParams["cfg_key"] = cfgKey;
-            }
 
-            var fix = new StandaloneAutoFix
-            {
-                FixId = $"open_cfg_hotkey:{hk}",
-                Kind = "open_cfg_hotkey",
-                Label = "修改快捷键",
-                ModId = cfgMod.Id,
-                File = cfgFile,
-                Section = cfgSection,
-                Key = cfgKey,
-                Value = hk,
-                CfgFile = cfgFile,
-                CfgSection = cfgSection,
-                CfgKey = cfgKey,
-                Hotkey = hk,
-                Params = fixParams,
-            };
+            string modNamesText = string.Join("、", hkMods.Select(m => m.Name));
+            string description = hasEditableCfgHotkey
+                ? $"已启用的功能扩展「{modNamesText}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。可在 {cfgFile} 的 [{cfgSection}] -> {cfgKey} 修改为其他按键或设为 None。"
+                : $"「{modNamesText}」共用 {hk} 且未开放改键，如需避让请在「已装模组」停用其一。";
 
-            string description = (!string.IsNullOrEmpty(cfgFile) && !string.IsNullOrEmpty(cfgSection) && !string.IsNullOrEmpty(cfgKey))
-                ? $"已启用的功能扩展「{string.Join("、", hkMods.Select(m => m.Name))}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。可在 {cfgFile} 的 [{cfgSection}] -> {cfgKey} 修改为其他按键或设为 None。"
-                : $"已启用的功能扩展「{string.Join("、", hkMods.Select(m => m.Name))}」默认绑定了同一快捷键 {hk}，游戏中按键时会同时弹出多个面板。";
-
-            string remediation = (!string.IsNullOrEmpty(cfgFile) && !string.IsNullOrEmpty(cfgSection) && !string.IsNullOrEmpty(cfgKey))
+            string remediation = hasEditableCfgHotkey
                 ? $"点击「修改快捷键」将直接定位至 {cfgFile} 的 [{cfgSection}] -> {cfgKey}，可改为其他空闲按键或设为 None。"
-                : $"点击「修改快捷键」在参数配置面板中将其中一个扩展的 {hk} 改为其他空闲按键或设为 None。";
+                : $"插件未提供 {hk} 改键配置，可在「已装模组」按需停用其一。";
 
             conflicts.Add(new StandaloneConflictRecord
             {
@@ -343,7 +342,7 @@ public static class StandaloneConflictEngine
                 Remediation = remediation,
                 AffectedMods = hkMods.Select(m => m.Id).ToList(),
                 AutoFix = fix,
-                AutoFixes = new List<StandaloneAutoFix> { fix },
+                AutoFixes = fix != null ? new List<StandaloneAutoFix> { fix } : new List<StandaloneAutoFix>(),
             });
         }
 

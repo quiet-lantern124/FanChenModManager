@@ -317,12 +317,20 @@ public static class WorkshopSelfAutoUpdater
             string dstHelperDir = Path.Combine(gameDir!, "BepInEx", "cache", "FanChenRestartHelper");
             string dstRules = Path.Combine(gameDir!, "BepInEx", "cache", "FanChenModManager", "rules.json");
 
+            // Guardrail: NEVER resurrect FanChenModManager.InGame.dll when the user manually removed/uninstalled it!
+            // Even if a leftover Patcher triggers TryAutoUpdateFromWorkshop on boot, missing dstInGame must skip cleanly.
+            if (!File.Exists(dstInGame))
+            {
+                string skipMsg = "Skipped Workshop self-auto-update because FanChenModManager.InGame.dll is not installed (respecting manual uninstall).";
+                logInfo?.Invoke(skipMsg);
+                result.Message = skipMsg;
+                return result;
+            }
+
             int cmp;
             if (string.IsNullOrWhiteSpace(installedVersion))
             {
-                cmp = File.Exists(dstInGame)
-                    ? CompareVersions(bestVersion, DefaultInitialSelfVersion)
-                    : 1;
+                cmp = CompareVersions(bestVersion, DefaultInitialSelfVersion);
             }
             else
             {
@@ -349,7 +357,7 @@ public static class WorkshopSelfAutoUpdater
                         : ShouldUpdateFileForSameVersion(srcPatcher, dstPatcher));
 
                 bool anyEligibleUpdate =
-                    ShouldUpdateFileForSameVersion(srcInGame, dstInGame) ||
+                    ShouldUpdateFileForSameVersion(srcInGame, dstInGame, allowCreateIfMissing: false) ||
                     ShouldUpdateFileForSameVersion(srcRules, dstRules) ||
                     patcherNeedsSync ||
                     HasEligibleHelperUpdateForSameVersion(srcHelperDir, dstHelperDir);
@@ -366,10 +374,10 @@ public static class WorkshopSelfAutoUpdater
                 }
             }
 
-            // 1. Update FanChenModManager.InGame.dll (100% unlocked during Preloader before Chainloader runs!)
-            bool shouldUpdateInGame = cmp > 0
+            // 1. Update FanChenModManager.InGame.dll ONLY when dstInGame already exists (never resurrect deleted plugin!)
+            bool shouldUpdateInGame = File.Exists(dstInGame) && (cmp > 0
                 ? (File.Exists(srcInGame) && !FilesEqualBySizeAndSha256(srcInGame, dstInGame))
-                : ShouldUpdateFileForSameVersion(srcInGame, dstInGame);
+                : ShouldUpdateFileForSameVersion(srcInGame, dstInGame, allowCreateIfMissing: false));
             if (shouldUpdateInGame && TryCopyFileSafely(srcInGame, dstInGame, logWarn))
             {
                 result.UpdatedFiles.Add("FanChenModManager.InGame.dll");
@@ -539,7 +547,7 @@ public static class WorkshopSelfAutoUpdater
         return null;
     }
 
-    private static bool ShouldUpdateFileForSameVersion(string srcPath, string dstPath)
+    private static bool ShouldUpdateFileForSameVersion(string srcPath, string dstPath, bool allowCreateIfMissing = true)
     {
         if (!File.Exists(srcPath))
         {
@@ -547,7 +555,7 @@ public static class WorkshopSelfAutoUpdater
         }
         if (!File.Exists(dstPath))
         {
-            return true;
+            return allowCreateIfMissing;
         }
         try
         {

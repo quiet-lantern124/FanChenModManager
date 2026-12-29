@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,12 +10,14 @@ using UnityEngine.UI;
 namespace FanChenModManager.InGame.Services;
 
 /// <summary>
-/// Thread-safe asynchronous Steam Workshop thumbnail cache for IL2CPP UGUI (v1.2.0).
+/// Thread-safe asynchronous Steam Workshop thumbnail cache for IL2CPP UGUI.
 /// Features:
 /// - Appends ?imw=180&amp;imh=180&amp;ima=fit on images.steamusercontent.com URLs
 /// - 8-way concurrent background download (SemaphoreSlim(8, 8))
-/// - 50 MB persistent disk LRU cache under EffectiveManagerDataDir/thumbs (SHA256[:24].img)
+/// - 50 MB persistent disk LRU cache under EffectiveManagerDataDir/thumbs (SHA256[:24].img &amp; local_&lt;hash&gt;.jpg)
 ///   with atomic writes (*.tmp.&lt;guid&gt; + File.Move overwrite) and throttled background trim to 40 MB
+/// - GPU downsampling to &lt;= 256px for oversized local/remote textures with async compact JPEG disk persistence
+/// - Frame-budgeted main-thread upload queue (&lt;= 3.0ms/frame, &lt;= 2 uploads/frame, &lt;= 1 raw local decode/frame)
 /// - ZERO main-thread disk I/O or directory scanning; all disk read/write/prune executes inside Task.Run
 /// - Dark warm-obsidian PlaceholderTint (#1C1915) preventing #FFFFFF white flashes
 /// - 256-sprite reference-aware in-memory LRU cache calling UnityEngine.Object.Destroy only on unreferenced evicted textures
@@ -23,14 +26,19 @@ namespace FanChenModManager.InGame.Services;
 public sealed class WorkshopThumbnailCache
 {
     public const int MaxCachedSprites = 256;
+    public const int MaxThumbnailTextureDimension = 256;
+    public const int MinDynamicDecodeDimension = 192;
+    public const int MaxDynamicDecodeDimension = 360;
     public const int DefaultThumbSize = 180;
-    public const int DefaultMaxUploadsPerFrame = 5;
+    public const int DefaultMaxUploadsPerFrame = 2;
+    public const double FrameUploadBudgetMs = 3.0;
     public const int DefaultPrefetchCount = 12;
     public const long MaxDiskCacheBytes = 50L * 1024L * 1024L;
     public const long TrimTargetDiskCacheBytes = 40L * 1024L * 1024L;
 
     private const int MaxDownloadBytes = 8 * 1024 * 1024;
     private const int PruneEveryNWrites = 12;
+    private const int DownsampledJpegQuality = 82;
 
     public const float PlaceholderTintR = 0.11f;
     public const float PlaceholderTintG = 0.098f;
@@ -70,6 +78,10 @@ public sealed class WorkshopThumbnailCache
     {
         public string CacheKey { get; init; }
         public byte[]? ImageBytes { get; init; }
+        public bool IsLocalRawSource { get; init; }
+        public int MaxDecodeDimension { get; init; }
+        public string? LocalThumbsDir { get; init; }
+        public string? LocalDownsampledDiskPath { get; init; }
     }
 
     private readonly Lazy<HttpClient> _lazyHttpClient;
@@ -79,7 +91,9 @@ public sealed class WorkshopThumbnailCache
     // Main-thread-only LRU structures
     private readonly Dictionary<string, LinkedListNode<LruEntry>> _lruMap = new(StringComparer.Ordinal);
     private readonly LinkedList<LruEntry> _lruList = new();
+    private readonly List<LruEntry> _orphanedEntries = new();
     private bool _pendingDeferredSweep;
+    private int _maxDecodedTextureDimension;
 
     // Thread-safe fast mirrors so PrefetchThumbnails can run safely from any thread without locking _lruMap
     private readonly ConcurrentDictionary<string, byte> _ramCachedKeys = new(StringComparer.Ordinal);
@@ -126,6 +140,12 @@ public sealed class WorkshopThumbnailCache
     }
 
     public int CachedCount => _lruList.Count;
+
+    /// <summary>
+    /// Diagnostic metric reporting the largest texture dimension (max(width, height)) currently/previously
+    /// admitted into the RAM LRU cache after GPU downsampling (expected &lt;= 256).
+    /// </summary>
+    public int MaxDecodedTextureDimension => _maxDecodedTextureDimension;
 
     /// <summary>
     /// Lazy 4x4 white procedural Sprite tinted with <see cref="PlaceholderTint"/> (#1C1915)
@@ -221,13 +241,46 @@ public sealed class WorkshopThumbnailCache
     }
 
     /// <summary>
-    /// Deterministic path-traversal-proof cache file name: SHA256(normalizedUrl)[:24] + ".img".
+    /// Deterministic path-traversal-proof cache file name for remote thumbnails: SHA256(normalizedUrl)[:24] + ".img".
     /// </summary>
     public static string ComputeDiskCacheFileName(string normalizedUrl)
     {
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedUrl ?? ""));
         string hex = Convert.ToHexString(hash).ToLowerInvariant();
         return hex[..24] + ".img";
+    }
+
+    /// <summary>
+    /// Computes dynamic GPU downsample cap from caller's requested display dimensions:
+    /// Math.Clamp(Math.Max(targetWidth, targetHeight), 192, 360).
+    /// Keeps list/avatar thumbnails compact (&lt;= 256px) while preserving crisp detail banners (e.g. 324x182).
+    /// </summary>
+    public static int ResolveMaxDecodeDimension(int targetWidth, int targetHeight)
+    {
+        int req = Math.Max(targetWidth, targetHeight);
+        if (req <= 0)
+        {
+            return MaxThumbnailTextureDimension;
+        }
+        return Math.Clamp(req, MinDynamicDecodeDimension, MaxDynamicDecodeDimension);
+    }
+
+    /// <summary>
+    /// Deterministic cache file name for GPU-downsampled local cover/portrait thumbnails:
+    /// "local_" + SHA256(path|size|mtimeTicks|maxDim)[:24] + ".jpg".
+    /// </summary>
+    public static string ComputeLocalDownsampledCacheFileName(
+        string localPath,
+        long fileSize,
+        long lastWriteUtcTicks,
+        int maxDimension = MaxThumbnailTextureDimension)
+    {
+        string key = maxDimension == MaxThumbnailTextureDimension
+            ? $"{localPath ?? ""}|{fileSize}|{lastWriteUtcTicks}"
+            : $"{localPath ?? ""}|{fileSize}|{lastWriteUtcTicks}|{maxDimension}";
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
+        string hex = Convert.ToHexString(hash).ToLowerInvariant();
+        return "local_" + hex[..24] + ".jpg";
     }
 
     public bool TryGetCachedSprite(
@@ -295,7 +348,8 @@ public sealed class WorkshopThumbnailCache
             {
                 scheduled++;
                 string rawForProxy = rawUrl!.Trim();
-                Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForProxy));
+                int maxDecodeDim = ResolveMaxDecodeDimension(targetWidth, targetHeight);
+                Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForProxy, maxDecodeDim));
             }
         }
     }
@@ -354,7 +408,8 @@ public sealed class WorkshopThumbnailCache
         if (shouldStartWorker)
         {
             string rawForDesktopProxy = previewUrl!.Trim();
-            Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForDesktopProxy));
+            int maxDecodeDim = ResolveMaxDecodeDimension(targetWidth, targetHeight);
+            Task.Run(() => FetchOrLoadFromDiskWorkerAsync(normalized, rawForDesktopProxy, maxDecodeDim));
         }
     }
 
@@ -381,7 +436,10 @@ public sealed class WorkshopThumbnailCache
         // 1. Check in-memory RAM hit for local cover path (ZERO synchronous disk I/O on main thread)
         if (!string.IsNullOrWhiteSpace(localFallbackPath))
         {
-            string localKey = $"local:{localFallbackPath!.Trim()}";
+            int maxDecodeDim = ResolveMaxDecodeDimension(targetWidth, targetHeight);
+            string localKey = maxDecodeDim > MaxThumbnailTextureDimension
+                ? $"local:{localFallbackPath!.Trim()}@{maxDecodeDim}"
+                : $"local:{localFallbackPath!.Trim()}";
             if (TryTouchLruOnMainThread(localKey, out Sprite? localCached) && localCached != null)
             {
                 _boundKeyByImageId[imageId] = localKey;
@@ -508,9 +566,13 @@ public sealed class WorkshopThumbnailCache
 
         if (shouldStart)
         {
+            int maxDecodeDim = ResolveMaxDecodeDimension(targetWidth, targetHeight);
             Task.Run(async () =>
             {
                 byte[]? bytes = null;
+                bool isLocalRawSource = false;
+                string? thumbsDir = null;
+                string? localDownsampledDiskPath = null;
                 try
                 {
                     if (File.Exists(localPath))
@@ -518,13 +580,41 @@ public sealed class WorkshopThumbnailCache
                         var fi = new FileInfo(localPath);
                         if (fi.Length > 0 && fi.Length <= MaxDownloadBytes)
                         {
-                            bytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
+                            thumbsDir = ResolveDiskCacheDirectory();
+                            if (!string.IsNullOrWhiteSpace(thumbsDir))
+                            {
+                                string cacheName = ComputeLocalDownsampledCacheFileName(
+                                    localPath,
+                                    fi.Length,
+                                    fi.LastWriteTimeUtc.Ticks,
+                                    maxDecodeDim);
+                                string candidateCachePath = Path.Combine(thumbsDir!, cacheName);
+                                byte[]? cachedSmall = await TryReadDiskCacheFileAsync(candidateCachePath).ConfigureAwait(false);
+                                if (cachedSmall != null && cachedSmall.Length > 0)
+                                {
+                                    bytes = cachedSmall;
+                                    isLocalRawSource = false;
+                                }
+                                else
+                                {
+                                    bytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
+                                    isLocalRawSource = true;
+                                    localDownsampledDiskPath = candidateCachePath;
+                                }
+                            }
+                            else
+                            {
+                                bytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
+                                isLocalRawSource = true;
+                            }
                         }
                     }
                 }
                 catch
                 {
                     bytes = null;
+                    isLocalRawSource = false;
+                    localDownsampledDiskPath = null;
                 }
                 finally
                 {
@@ -532,6 +622,10 @@ public sealed class WorkshopThumbnailCache
                     {
                         CacheKey = localKey,
                         ImageBytes = bytes,
+                        IsLocalRawSource = isLocalRawSource,
+                        MaxDecodeDimension = maxDecodeDim,
+                        LocalThumbsDir = thumbsDir,
+                        LocalDownsampledDiskPath = localDownsampledDiskPath,
                     });
                 }
             });
@@ -545,7 +639,41 @@ public sealed class WorkshopThumbnailCache
             : GetFallbackPlaceholderSprite();
         targetImage.sprite = effectivePlaceholder;
         targetImage.type = effectivePlaceholder.border != Vector4.zero ? Image.Type.Sliced : Image.Type.Simple;
-        targetImage.color = PlaceholderTint;
+        // Keep AsyncArt transparent while loading/failed so underlying FallbackGlyph/Glyph ("观"/"功"/"立") stays visible over the dark boxFill!
+        targetImage.color = new Color(1f, 1f, 1f, 0f);
+        TrySetSiblingPlaceholderGlyphActive(targetImage, active: true);
+    }
+
+    private static void TrySetSiblingPlaceholderGlyphActive(Image targetImage, bool active)
+    {
+        try
+        {
+            Transform? parent = targetImage.transform?.parent;
+            if (parent == null || parent.WasCollected)
+            {
+                return;
+            }
+
+            Transform? fallbackGlyph = parent.Find("FallbackGlyph");
+            if (fallbackGlyph != null && !fallbackGlyph.WasCollected &&
+                fallbackGlyph.gameObject != null &&
+                fallbackGlyph.gameObject.activeSelf != active)
+            {
+                fallbackGlyph.gameObject.SetActive(active);
+            }
+
+            Transform? glyph = parent.Find("Glyph");
+            if (glyph != null && !glyph.WasCollected &&
+                glyph.gameObject != null &&
+                glyph.gameObject.activeSelf != active)
+            {
+                glyph.gameObject.SetActive(active);
+            }
+        }
+        catch
+        {
+            // Safe degradation in headless/mock Unity test environments
+        }
     }
 
     private void ApplySpriteToTarget(Image targetImage, Sprite realSprite, string cacheKey)
@@ -553,6 +681,7 @@ public sealed class WorkshopThumbnailCache
         targetImage.type = Image.Type.Simple;
         targetImage.sprite = realSprite;
         targetImage.color = Color.white;
+        TrySetSiblingPlaceholderGlyphActive(targetImage, active: false);
 
         if (string.IsNullOrEmpty(cacheKey) ||
             !_lruMap.TryGetValue(cacheKey, out LinkedListNode<LruEntry>? node))
@@ -628,7 +757,8 @@ public sealed class WorkshopThumbnailCache
 
     /// <summary>
     /// Must be called every frame from ModManagerModalHost.Update() on the Unity main thread.
-    /// Decodes downloaded/disk-loaded PNG/JPEG byte buffers into Texture2D + Sprite and runs reference-aware LRU eviction.
+    /// Decodes downloaded/disk-loaded PNG/JPEG byte buffers into Texture2D + Sprite within a strict
+    /// frame time budget (&lt;= 3.0ms, &lt;= 2 uploads/frame, &lt;= 1 raw local large decode/frame).
     /// </summary>
     public void TickMainThreadQueue(int maxUploadsPerFrame = DefaultMaxUploadsPerFrame)
     {
@@ -638,17 +768,34 @@ public sealed class WorkshopThumbnailCache
             EvictUnreferencedEntriesOnMainThread();
         }
 
+        if (_decodeQueue.IsEmpty)
+        {
+            return;
+        }
+
         int limit = Math.Max(1, maxUploadsPerFrame);
         int processed = 0;
+        int rawLocalProcessed = 0;
+        var frameTimer = Stopwatch.StartNew();
 
         while (processed < limit && _decodeQueue.TryDequeue(out MainThreadDecodeJob job))
         {
             processed++;
+            if (job.IsLocalRawSource)
+            {
+                rawLocalProcessed++;
+            }
+
             Sprite? sprite = null;
 
             if (job.ImageBytes != null && job.ImageBytes.Length > 0)
             {
-                sprite = DecodeAndInsertLruOnMainThread(job.CacheKey, job.ImageBytes);
+                sprite = DecodeAndInsertLruOnMainThread(
+                    job.CacheKey,
+                    job.ImageBytes,
+                    job.MaxDecodeDimension > 0 ? job.MaxDecodeDimension : MaxThumbnailTextureDimension,
+                    job.LocalThumbsDir,
+                    job.LocalDownsampledDiskPath);
             }
 
             if (sprite == null)
@@ -679,6 +826,12 @@ public sealed class WorkshopThumbnailCache
                     }
                 }
             }
+
+            // Cap at 1 raw uncached local image per frame and <= 3.0ms total frame upload budget
+            if (rawLocalProcessed >= 1 || frameTimer.Elapsed.TotalMilliseconds >= FrameUploadBudgetMs)
+            {
+                break;
+            }
         }
     }
 
@@ -691,9 +844,49 @@ public sealed class WorkshopThumbnailCache
     public void SweepUnreferencedEvictionsOnMainThread()
     {
         EvictUnreferencedEntriesOnMainThread();
-        if (_lruList.Count > MaxCachedSprites)
+        if (_lruList.Count > MaxCachedSprites || _orphanedEntries.Count > 0)
         {
             _pendingDeferredSweep = true;
+        }
+    }
+
+    /// <summary>
+    /// Invalidates all local-file ("local:*") RAM LRU entries so hot-updated cover/portrait files
+    /// on disk are immediately reloaded upon Refresh without causing white squares on live Keep-Alive tabs.
+    /// Any currently-bound old sprite is retired safely and destroyed as soon as its Image rebinds or is destroyed.
+    /// </summary>
+    public void InvalidateLocalThumbnails()
+    {
+        foreach (string key in _failedKeys.Keys)
+        {
+            if (key.StartsWith("local:", StringComparison.Ordinal))
+            {
+                _failedKeys.TryRemove(key, out _);
+            }
+        }
+
+        LinkedListNode<LruEntry>? node = _lruList.First;
+        while (node != null)
+        {
+            LinkedListNode<LruEntry>? next = node.Next;
+            LruEntry entry = node.Value;
+            if (entry.CacheKey.StartsWith("local:", StringComparison.Ordinal))
+            {
+                _lruList.Remove(node);
+                _lruMap.Remove(entry.CacheKey);
+                _ramCachedKeys.TryRemove(entry.CacheKey, out _);
+
+                if (HasAnyLiveBoundImage(entry))
+                {
+                    _orphanedEntries.Add(entry);
+                    _pendingDeferredSweep = true;
+                }
+                else
+                {
+                    DestroyEntryOnMainThread(entry);
+                }
+            }
+            node = next;
         }
     }
 
@@ -705,6 +898,7 @@ public sealed class WorkshopThumbnailCache
     public void ClearAll()
     {
         _pendingDeferredSweep = false;
+        _maxDecodedTextureDimension = 0;
         _failedKeys.Clear();
         _ramCachedKeys.Clear();
         _boundKeyByImageId.Clear();
@@ -715,6 +909,12 @@ public sealed class WorkshopThumbnailCache
         }
         _lruList.Clear();
         _lruMap.Clear();
+
+        foreach (LruEntry orphan in _orphanedEntries)
+        {
+            DestroyEntryOnMainThread(orphan);
+        }
+        _orphanedEntries.Clear();
     }
 
     // ------------------------------------------------------------------
@@ -757,7 +957,10 @@ public sealed class WorkshopThumbnailCache
         return null;
     }
 
-    private async Task FetchOrLoadFromDiskWorkerAsync(string normalizedCdnUrl, string originalRawUrl)
+    private async Task FetchOrLoadFromDiskWorkerAsync(
+        string normalizedCdnUrl,
+        string originalRawUrl,
+        int maxDecodeDimension = MaxThumbnailTextureDimension)
     {
         byte[]? resolvedBytes = null;
         string? thumbsDir = ResolveDiskCacheDirectory();
@@ -775,6 +978,7 @@ public sealed class WorkshopThumbnailCache
                 {
                     CacheKey = normalizedCdnUrl,
                     ImageBytes = resolvedBytes,
+                    MaxDecodeDimension = maxDecodeDimension,
                 });
                 return;
             }
@@ -792,7 +996,7 @@ public sealed class WorkshopThumbnailCache
                     (panelUri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
                      panelUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)))
                 {
-                    string proxyUrl = $"{panelBase}/api/workshop/thumb?url={Uri.EscapeDataString(originalRawUrl)}";
+                    string proxyUrl = $"{panelBase}/api/workshop/thumb?url={Uri.EscapeDataString(normalizedCdnUrl)}";
                     resolvedBytes = await TryFetchBytesWithTimeoutAsync(proxyUrl, 1500).ConfigureAwait(false);
                 }
             }
@@ -821,6 +1025,7 @@ public sealed class WorkshopThumbnailCache
             {
                 CacheKey = normalizedCdnUrl,
                 ImageBytes = resolvedBytes,
+                MaxDecodeDimension = maxDecodeDimension,
             });
         }
     }
@@ -967,7 +1172,9 @@ public sealed class WorkshopThumbnailCache
                         continue;
                     }
 
-                    if (!fi.Name.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
+                    if (!fi.Name.EndsWith(".img", StringComparison.OrdinalIgnoreCase) &&
+                        !(fi.Name.StartsWith("local_", StringComparison.OrdinalIgnoreCase) &&
+                          fi.Name.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)))
                     {
                         continue;
                     }
@@ -1076,33 +1283,93 @@ public sealed class WorkshopThumbnailCache
         return true;
     }
 
-    private Sprite? DecodeAndInsertLruOnMainThread(string cacheKey, byte[] rawBytes)
+    private Sprite? DecodeAndInsertLruOnMainThread(
+        string cacheKey,
+        byte[] rawBytes,
+        int maxDecodeDimension = MaxThumbnailTextureDimension,
+        string? localThumbsDir = null,
+        string? localDownsampledDiskPath = null)
     {
         if (TryTouchLruOnMainThread(cacheKey, out Sprite? existing) && existing != null)
         {
             return existing;
         }
 
-        Texture2D? tex = null;
+        int effectiveMaxDim = Math.Clamp(
+            maxDecodeDimension <= 0 ? MaxThumbnailTextureDimension : maxDecodeDimension,
+            MinDynamicDecodeDimension,
+            MaxDynamicDecodeDimension);
+
+        Texture2D? srcTex = null;
+        Texture2D? finalTex = null;
         try
         {
             var il2cppBytes = new Il2CppStructArray<byte>(rawBytes);
-            tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false);
-            tex.hideFlags = HideFlags.HideAndDontSave;
-            tex.wrapMode = TextureWrapMode.Clamp;
-            tex.filterMode = FilterMode.Bilinear;
+            srcTex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false);
+            srcTex.hideFlags = HideFlags.HideAndDontSave;
+            srcTex.wrapMode = TextureWrapMode.Clamp;
+            srcTex.filterMode = FilterMode.Bilinear;
 
-            if (!ImageConversion.LoadImage(tex, il2cppBytes, markNonReadable: true) ||
-                tex.width <= 0 ||
-                tex.height <= 0)
+            if (!ImageConversion.LoadImage(srcTex, il2cppBytes, markNonReadable: true) ||
+                srcTex.width <= 0 ||
+                srcTex.height <= 0)
             {
-                UnityEngine.Object.Destroy(tex);
+                UnityEngine.Object.Destroy(srcTex);
                 return null;
             }
 
+            int maxDim = Math.Max(srcTex.width, srcTex.height);
+            if (maxDim > effectiveMaxDim)
+            {
+                finalTex = TryDownsampleTextureOnGpu(
+                    srcTex,
+                    effectiveMaxDim,
+                    encodeJpegForDisk: !string.IsNullOrEmpty(localDownsampledDiskPath),
+                    out byte[]? encodedJpg);
+
+                if (finalTex != null)
+                {
+                    UnityEngine.Object.Destroy(srcTex);
+                    srcTex = null;
+
+                    if (encodedJpg != null &&
+                        encodedJpg.Length > 0 &&
+                        !string.IsNullOrEmpty(localThumbsDir) &&
+                        !string.IsNullOrEmpty(localDownsampledDiskPath))
+                    {
+                        string tDir = localThumbsDir!;
+                        string dPath = localDownsampledDiskPath!;
+                        byte[] jpgBytes = encodedJpg;
+                        Task.Run(async () =>
+                        {
+                            if (await TryAtomicWriteDiskCacheFileAsync(tDir, dPath, jpgBytes).ConfigureAwait(false))
+                            {
+                                ScheduleThrottledDiskPrune(tDir);
+                            }
+                        });
+                    }
+                }
+                else
+                {
+                    finalTex = srcTex;
+                    srcTex = null;
+                }
+            }
+            else
+            {
+                finalTex = srcTex;
+                srcTex = null;
+            }
+
+            int admittedMaxDim = Math.Max(finalTex.width, finalTex.height);
+            if (admittedMaxDim > _maxDecodedTextureDimension)
+            {
+                _maxDecodedTextureDimension = admittedMaxDim;
+            }
+
             Sprite spr = Sprite.Create(
-                tex,
-                new Rect(0f, 0f, tex.width, tex.height),
+                finalTex,
+                new Rect(0f, 0f, finalTex.width, finalTex.height),
                 new Vector2(0.5f, 0.5f),
                 100f);
             spr.hideFlags = HideFlags.HideAndDontSave;
@@ -1110,7 +1377,7 @@ public sealed class WorkshopThumbnailCache
             var entry = new LruEntry
             {
                 CacheKey = cacheKey,
-                Texture = tex,
+                Texture = finalTex,
                 Sprite = spr,
             };
 
@@ -1124,11 +1391,112 @@ public sealed class WorkshopThumbnailCache
         }
         catch
         {
-            if (tex != null && !tex.WasCollected)
+            if (srcTex != null && !srcTex.WasCollected)
             {
-                UnityEngine.Object.Destroy(tex);
+                UnityEngine.Object.Destroy(srcTex);
+            }
+            if (finalTex != null && !finalTex.WasCollected)
+            {
+                UnityEngine.Object.Destroy(finalTex);
             }
             return null;
+        }
+    }
+
+    private static Texture2D? TryDownsampleTextureOnGpu(
+        Texture2D srcTex,
+        int maxDimension,
+        bool encodeJpegForDisk,
+        out byte[]? encodedJpgBytes)
+    {
+        encodedJpgBytes = null;
+        int srcW = srcTex.width;
+        int srcH = srcTex.height;
+        int maxSide = Math.Max(srcW, srcH);
+        if (maxSide <= maxDimension || maxSide <= 0)
+        {
+            return null;
+        }
+
+        double scale = (double)maxDimension / maxSide;
+        int newW = Math.Clamp((int)Math.Round(srcW * scale), 1, maxDimension);
+        int newH = Math.Clamp((int)Math.Round(srcH * scale), 1, maxDimension);
+
+        RenderTexture? rt = null;
+        RenderTexture? prevActive = null;
+        Texture2D? dstTex = null;
+        try
+        {
+            // CRITICAL: Capture RenderTexture.active BEFORE Graphics.Blit(srcTex, rt), because
+            // Graphics.Blit mutates RenderTexture.active to rt internally!
+            prevActive = RenderTexture.active;
+            rt = RenderTexture.GetTemporary(newW, newH, 0, RenderTextureFormat.ARGB32);
+            rt.filterMode = FilterMode.Bilinear;
+            Graphics.Blit(srcTex, rt);
+
+            RenderTexture.active = rt;
+
+            dstTex = new Texture2D(newW, newH, TextureFormat.RGBA32, mipChain: false);
+            dstTex.hideFlags = HideFlags.HideAndDontSave;
+            dstTex.wrapMode = TextureWrapMode.Clamp;
+            dstTex.filterMode = FilterMode.Bilinear;
+            dstTex.ReadPixels(new Rect(0f, 0f, newW, newH), 0, 0, recalculateMipMaps: false);
+
+            if (encodeJpegForDisk)
+            {
+                try
+                {
+                    Il2CppStructArray<byte>? jpgIl2cpp = ImageConversion.EncodeToJPG(dstTex, DownsampledJpegQuality);
+                    if (jpgIl2cpp != null && jpgIl2cpp.Length > 0)
+                    {
+                        byte[] managed = new byte[jpgIl2cpp.Length];
+                        for (int i = 0; i < managed.Length; i++)
+                        {
+                            managed[i] = jpgIl2cpp[i];
+                        }
+                        encodedJpgBytes = managed;
+                    }
+                }
+                catch
+                {
+                    encodedJpgBytes = null;
+                }
+            }
+
+            dstTex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+            return dstTex;
+        }
+        catch
+        {
+            if (dstTex != null && !dstTex.WasCollected)
+            {
+                UnityEngine.Object.Destroy(dstTex);
+            }
+            encodedJpgBytes = null;
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                RenderTexture.active = ReferenceEquals(prevActive, rt) ? null : prevActive;
+            }
+            catch
+            {
+                // Ignore RenderTexture restore error
+            }
+
+            if (rt != null)
+            {
+                try
+                {
+                    RenderTexture.ReleaseTemporary(rt);
+                }
+                catch
+                {
+                    // Ignore release error
+                }
+            }
         }
     }
 
@@ -1189,6 +1557,16 @@ public sealed class WorkshopThumbnailCache
 
     private void EvictUnreferencedEntriesOnMainThread(LinkedListNode<LruEntry>? protectedNode = null)
     {
+        for (int i = _orphanedEntries.Count - 1; i >= 0; i--)
+        {
+            LruEntry orphan = _orphanedEntries[i];
+            if (!HasAnyLiveBoundImage(orphan))
+            {
+                _orphanedEntries.RemoveAt(i);
+                DestroyEntryOnMainThread(orphan);
+            }
+        }
+
         LinkedListNode<LruEntry>? node = _lruList.Last;
         while (node != null && _lruList.Count > MaxCachedSprites)
         {

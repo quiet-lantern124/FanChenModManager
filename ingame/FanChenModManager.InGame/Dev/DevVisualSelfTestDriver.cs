@@ -44,8 +44,13 @@ internal sealed class DevVisualSelfTestDriver
         CaptureTab5AiChat = 20,
         OpenTab6SaveAndShare = 21,
         CaptureTab6SaveAndShare = 22,
-        FlushAndWriteReport = 23,
-        Completed = 24,
+        SwitchBackToTab0ForIdle = 23,
+        BeginOpenIdleSample = 24,
+        EndOpenIdleSampleAndClose = 25,
+        BeginClosedSample = 26,
+        EndClosedSampleAndWarmReopen = 27,
+        FlushAndWriteReport = 28,
+        Completed = 29,
     }
 
     private readonly string _outputDir;
@@ -90,6 +95,15 @@ internal sealed class DevVisualSelfTestDriver
     private int _harmonyCollisionCount;
     private bool _shareCodePrefixValid;
     private int _shareCodeLength;
+    private ModManagerModalHost.OpenModalBreakdownMetrics _firstOpenBreakdown;
+    private ModManagerModalHost.FirstOpenRefreshBreakdownMetrics _firstOpenRefreshBreakdown;
+    private double _secondOpenModalMs;
+    private ModManagerModalHost.UpdateBreakdownMetrics _openIdleBreakdown;
+    private ModManagerModalHost.UpdateBreakdownMetrics _closedBreakdown;
+    private int _subCanvasCount;
+    private int _cachedThumbMaxDim;
+    private bool _hasSelfUninstallButton;
+    private int _legacyInputExceptionCount;
 
     private readonly List<string> _capturedScreenshots = new();
     private readonly List<JsonObject> _pageTextAudits = new();
@@ -167,6 +181,8 @@ internal sealed class DevVisualSelfTestDriver
                 case Step.OpenModalTab0Top:
                 {
                     host.OpenModal(openedFromGameplay: false);
+                    _firstOpenBreakdown = host.DevLastOpenBreakdown;
+                    _firstOpenRefreshBreakdown = host.DevFirstOpenRefreshBreakdown;
                     host.DevSwitchSection(0);
                     Advance(Step.CaptureTab0Top, waitFrames: 30);
                     break;
@@ -179,6 +195,7 @@ internal sealed class DevVisualSelfTestDriver
                     {
                         return;
                     }
+                    _subCanvasCount = Math.Max(_subCanvasCount, host.DevCountSubCanvases());
                     if (host.DevTryReadScrollState("ModListScroll", out _, out float sens))
                     {
                         _scrollSensitivityActual = sens;
@@ -394,9 +411,55 @@ internal sealed class DevVisualSelfTestDriver
                 case Step.CaptureTab6SaveAndShare:
                 {
                     if ((Time.unscaledTime - _stepEnterTime) < 0.25f) return;
+                    _hasSelfUninstallButton = host.DevHasSelfUninstallButton();
+                    _subCanvasCount = Math.Max(_subCanvasCount, host.DevCountSubCanvases());
+                    _cachedThumbMaxDim = WorkshopThumbnailCache.Instance.MaxDecodedTextureDimension;
+                    _legacyInputExceptionCount = ModManagerModalHost.DevLegacyInputExceptionCount;
                     AuditVisibleTmpTexts(host, "09_tab_save_and_share");
                     CapturePng("09_tab_save_and_share.png");
-                    Advance(Step.FlushAndWriteReport, waitFrames: 18);
+                    // Wait 6 frames so Unity end-of-frame ScreenCapture finishes capturing Tab 6 before switching away
+                    Advance(Step.SwitchBackToTab0ForIdle, waitFrames: 6);
+                    break;
+                }
+
+                case Step.SwitchBackToTab0ForIdle:
+                {
+                    // Switch back to Tab 0 (warm cache) and wait 60 frames for animations & thumbs to settle before 30-frame idle profiling
+                    host.DevSwitchSection(0);
+                    Advance(Step.BeginOpenIdleSample, waitFrames: 60);
+                    break;
+                }
+
+                case Step.BeginOpenIdleSample:
+                {
+                    host.DevBeginUpdateBreakdownSampling();
+                    Advance(Step.EndOpenIdleSampleAndClose, waitFrames: 30);
+                    break;
+                }
+
+                case Step.EndOpenIdleSampleAndClose:
+                {
+                    _openIdleBreakdown = host.DevEndUpdateBreakdownSampling();
+                    host.CloseModal();
+                    // Wait 30 frames for close fade-out to settle before sampling closed-modal Update() cost
+                    Advance(Step.BeginClosedSample, waitFrames: 30);
+                    break;
+                }
+
+                case Step.BeginClosedSample:
+                {
+                    host.DevBeginUpdateBreakdownSampling();
+                    Advance(Step.EndClosedSampleAndWarmReopen, waitFrames: 30);
+                    break;
+                }
+
+                case Step.EndClosedSampleAndWarmReopen:
+                {
+                    _closedBreakdown = host.DevEndUpdateBreakdownSampling();
+                    host.OpenModal(openedFromGameplay: false);
+                    _secondOpenModalMs = host.DevLastOpenBreakdown.TotalMs;
+                    _legacyInputExceptionCount = ModManagerModalHost.DevLegacyInputExceptionCount;
+                    Advance(Step.FlushAndWriteReport, waitFrames: 10);
                     break;
                 }
 
@@ -684,6 +747,35 @@ internal sealed class DevVisualSelfTestDriver
                 ["harmony_collision_count"] = _harmonyCollisionCount,
                 ["share_code_prefix_valid"] = _shareCodePrefixValid,
                 ["share_code_length"] = _shareCodeLength,
+                ["open_modal_ms"] = Math.Round(_firstOpenBreakdown.TotalMs, 2),
+                ["open_ensure_canvas_ms"] = Math.Round(_firstOpenBreakdown.EnsureCanvasMs, 2),
+                ["open_warmup_ms"] = Math.Round(_firstOpenBreakdown.WarmupMs, 2),
+                ["open_banner_ms"] = Math.Round(_firstOpenBreakdown.BannerMs, 2),
+                ["open_refresh_view_ms"] = Math.Round(_firstOpenBreakdown.RefreshViewMs, 2),
+                ["first_open_refresh_chrome_ms"] = Math.Round(_firstOpenRefreshBreakdown.ChromeMs, 2),
+                ["first_open_refresh_dl_ms"] = Math.Round(_firstOpenRefreshBreakdown.DownloadIndMs, 2),
+                ["first_open_refresh_contracts_ms"] = Math.Round(_firstOpenRefreshBreakdown.ContractsMs, 2),
+                ["first_open_refresh_upd_ids_ms"] = Math.Round(_firstOpenRefreshBreakdown.UpdatableIdsMs, 2),
+                ["first_open_refresh_cards_ms"] = Math.Round(_firstOpenRefreshBreakdown.CardsMs, 2),
+                ["first_open_refresh_inspector_ms"] = Math.Round(_firstOpenRefreshBreakdown.InspectorMs, 2),
+                ["first_open_refresh_layout_ms"] = Math.Round(_firstOpenRefreshBreakdown.LayoutMs, 2),
+                ["open_reload_async_ms"] = Math.Round(_firstOpenBreakdown.ReloadAsyncMs, 2),
+                ["second_open_modal_ms"] = Math.Round(_secondOpenModalMs, 2),
+                ["sub_canvas_count"] = _subCanvasCount,
+                ["cached_thumb_max_dim"] = _cachedThumbMaxDim,
+                ["has_self_uninstall_button"] = _hasSelfUninstallButton,
+                ["legacy_input_exception_count"] = _legacyInputExceptionCount,
+                ["avg_open_idle_update_us"] = Math.Round(_openIdleBreakdown.AvgTotalUs, 1),
+                ["upd_max_single_frame_us"] = Math.Round(_openIdleBreakdown.MaxSingleFrameUs, 1),
+                ["upd_steam_tick_us"] = Math.Round(_openIdleBreakdown.AvgSteamTickUs, 1),
+                ["upd_thumb_tick_us"] = Math.Round(_openIdleBreakdown.AvgThumbTickUs, 1),
+                ["upd_ui_queue_us"] = Math.Round(_openIdleBreakdown.AvgUiQueueUs, 1),
+                ["upd_input_us"] = Math.Round(_openIdleBreakdown.AvgInputUs, 1),
+                ["upd_timers_us"] = Math.Round(_openIdleBreakdown.AvgTimersUs, 1),
+                ["upd_motion_us"] = Math.Round(_openIdleBreakdown.AvgMotionUs, 1),
+                ["upd_sync_canvas_us"] = Math.Round(_openIdleBreakdown.AvgSyncCanvasUs, 1),
+                ["avg_closed_update_us"] = Math.Round(_closedBreakdown.AvgTotalUs, 1),
+                ["closed_max_single_frame_us"] = Math.Round(_closedBreakdown.MaxSingleFrameUs, 1),
                 ["total_missing_fonts"] = totalMissingFonts,
                 ["total_forbidden_glyphs"] = totalForbiddenGlyphs,
                 ["screenshots"] = shotsArr,

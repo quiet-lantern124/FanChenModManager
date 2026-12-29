@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -108,10 +110,35 @@ public static class StandaloneModScanner
         AttributesToSkip = FileAttributes.ReparsePoint,
     };
 
+    private static readonly ConcurrentDictionary<string, (long Length, long LastWriteTicks, DllPeClassification Classification)> PeFileCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly ConcurrentDictionary<string, (long QuickStamp, string RulesVersion, StandaloneModRecord Template)> ModDirScanCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly ConcurrentDictionary<string, (long QuickStamp, long TotalBytes, int FileCount)> DirStatsCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ClearScanCaches()
+    {
+        PeFileCache.Clear();
+        ModDirScanCache.Clear();
+        DirStatsCache.Clear();
+    }
+
     public static List<StandaloneModRecord> ScanAllMods(
         StandalonePaths paths,
         JsonObject? stateObj = null,
         StandaloneNpcAndRulesDb? rules = null)
+    {
+        return ScanAllModsInternal(paths, stateObj, rules, computeOverlaps: true);
+    }
+
+    private static List<StandaloneModRecord> ScanAllModsInternal(
+        StandalonePaths paths,
+        JsonObject? stateObj,
+        StandaloneNpcAndRulesDb? rules,
+        bool computeOverlaps)
     {
         StandaloneJsonHelper.EnsureCodePagesRegistered();
         paths.FillFallbacks();
@@ -151,7 +178,7 @@ public static class StandaloneModScanner
                 {
                     continue;
                 }
-                StandaloneModRecord mod = ScanModDirectory(
+                StandaloneModRecord mod = ScanModDirectoryCached(
                     modDir,
                     resolvedRules,
                     modId: folderName,
@@ -190,7 +217,7 @@ public static class StandaloneModScanner
                 {
                     continue;
                 }
-                StandaloneModRecord mod = ScanModDirectory(
+                StandaloneModRecord mod = ScanModDirectoryCached(
                     ldir,
                     resolvedRules,
                     modId: $"local:{slug}",
@@ -228,7 +255,7 @@ public static class StandaloneModScanner
                     {
                         continue;
                     }
-                    StandaloneModRecord mod = ScanModDirectory(
+                    StandaloneModRecord mod = ScanModDirectoryCached(
                         adir,
                         resolvedRules,
                         modId: $"appdata:{folder}",
@@ -302,7 +329,10 @@ public static class StandaloneModScanner
 
         // 6. Enrich UGC NPC Chinese names, portraits, summaries, priority & winners
         EnrichUgcNpcsAndSummaries(mods, paths, resolvedRules);
-        ComputeUgcOverlaps(mods, resolvedState);
+        if (computeOverlaps)
+        {
+            ComputeUgcOverlaps(mods, resolvedState);
+        }
 
         // 7. Populate .cfg associations, cover files, & companion actions
         PopulateCfgCoverAndCompanions(mods, paths, resolvedRules);
@@ -342,7 +372,7 @@ public static class StandaloneModScanner
         StandaloneNpcAndRulesDb resolvedRules = rules ?? StandaloneNpcAndRulesDb.Load(paths);
         JsonObject resolvedState = stateObj ?? LoadStateOrDefault(paths);
 
-        List<StandaloneModRecord> mods = ScanAllMods(paths, resolvedState, resolvedRules);
+        List<StandaloneModRecord> mods = ScanAllModsInternal(paths, resolvedState, resolvedRules, computeOverlaps: false);
         StandaloneUgcOverlapsResult overlaps = ComputeUgcOverlaps(mods, resolvedState);
         List<StandaloneConflictRecord> conflicts = StandaloneConflictEngine.AnalyzeConflicts(mods, paths, resolvedRules);
         List<StandaloneProfileRecord> profiles = ReadProfilesFromState(resolvedState);
@@ -883,6 +913,131 @@ public static class StandaloneModScanner
             return c != 0 ? c : StringComparer.Ordinal.Compare(a.Name, b.Name);
         });
         return list;
+    }
+
+    private static long ComputeModDirQuickStamp(string modDir)
+    {
+        unchecked
+        {
+            long hash = 17L;
+            try
+            {
+                var rootInfo = new DirectoryInfo(modDir);
+                hash = hash * 31L + rootInfo.LastWriteTimeUtc.Ticks;
+                int childCount = 0;
+                foreach (FileSystemInfo fsi in rootInfo.EnumerateFileSystemInfos())
+                {
+                    childCount++;
+                    hash = hash * 31L + StringComparer.OrdinalIgnoreCase.GetHashCode(fsi.Name);
+                    hash = hash * 31L + fsi.LastWriteTimeUtc.Ticks;
+                    if (fsi is FileInfo fi)
+                    {
+                        hash = hash * 31L + fi.Length;
+                    }
+                    else if (fsi is DirectoryInfo subDi)
+                    {
+                        // Also fold 1-level child count + mtime for Payload/spaces/01-插件/BepInEx quick invalidation
+                        string sn = subDi.Name;
+                        if (sn.Equals("Payload", StringComparison.OrdinalIgnoreCase) ||
+                            sn.Equals("BepInEx", StringComparison.OrdinalIgnoreCase) ||
+                            sn.Equals("spaces", StringComparison.OrdinalIgnoreCase) ||
+                            sn.Equals("A1", StringComparison.OrdinalIgnoreCase) ||
+                            IsPreferredPluginSubdirName(sn))
+                        {
+                            try
+                            {
+                                int subCount = 0;
+                                foreach (FileSystemInfo gfsi in subDi.EnumerateFileSystemInfos())
+                                {
+                                    subCount++;
+                                    hash = hash * 31L + gfsi.LastWriteTimeUtc.Ticks;
+                                    if (gfsi is FileInfo gfi) hash = hash * 31L + gfi.Length;
+                                    if (subCount >= 64) break;
+                                }
+                                hash = hash * 31L + subCount;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                hash = hash * 31L + childCount;
+            }
+            catch
+            {
+                return DateTime.UtcNow.Ticks;
+            }
+            return hash;
+        }
+    }
+
+    private static StandaloneModRecord CloneScanTemplate(StandaloneModRecord s)
+    {
+        return new StandaloneModRecord
+        {
+            Id = s.Id,
+            Name = s.Name,
+            Source = s.Source,
+            WorkshopId = s.WorkshopId,
+            ModType = s.ModType,
+            CategoryLabel = s.CategoryLabel,
+            Version = s.Version,
+            Author = s.Author,
+            Priority = s.Priority,
+            SizeBytes = s.SizeBytes,
+            FileCount = s.FileCount,
+            SourcePath = s.SourcePath,
+            Enabled = s.Enabled,
+            Deployed = s.Deployed,
+            Dirty = false,
+            RequiresFullDeploy = false,
+            Component = s.Component,
+            Summary = s.Summary,
+            CoverUrl = s.CoverUrl,
+            CoverFile = s.CoverFile,
+            HasReadme = s.HasReadme,
+            HasBundledBepInEx = s.HasBundledBepInEx,
+            ZipPath = s.ZipPath,
+            ZipRootPrefix = s.ZipRootPrefix,
+            MirrorRoot = s.MirrorRoot,
+            IsDisabledOnDisk = s.IsDisabledOnDisk,
+            IsUgcDisabledOnDisk = s.IsUgcDisabledOnDisk,
+            NativeModId = s.NativeModId,
+            UgcSubtypes = new List<string>(s.UgcSubtypes),
+            AffectsSave = s.AffectsSave,
+            ArchivePasswordHint = s.ArchivePasswordHint,
+            UgcTargets = new List<string>(s.UgcTargets),
+            PluginDirs = new List<string>(s.PluginDirs),
+            Contracts = new List<string>(s.Contracts),
+            DllFiles = new List<string>(s.DllFiles),
+            CfgFiles = new List<string>(s.CfgFiles),
+        };
+    }
+
+    private static StandaloneModRecord ScanModDirectoryCached(
+        string modDir,
+        StandaloneNpcAndRulesDb rules,
+        string modId,
+        string source,
+        string? workshopId)
+    {
+        string cacheKey = $"{modId}|{source}|{Path.GetFullPath(modDir)}";
+        long stamp = ComputeModDirQuickStamp(modDir);
+        string rulesVer = rules.Version ?? "";
+
+        if (ModDirScanCache.TryGetValue(cacheKey, out var cached) &&
+            cached.QuickStamp == stamp &&
+            string.Equals(cached.RulesVersion, rulesVer, StringComparison.Ordinal))
+        {
+            return CloneScanTemplate(cached.Template);
+        }
+
+        StandaloneModRecord fresh = ScanModDirectory(modDir, rules, modId, source, workshopId);
+        if (ModDirScanCache.Count > 2048)
+        {
+            ModDirScanCache.Clear();
+        }
+        ModDirScanCache[cacheKey] = (stamp, rulesVer, CloneScanTemplate(fresh));
+        return fresh;
     }
 
     private static StandaloneModRecord ScanModDirectory(
@@ -1635,6 +1790,76 @@ public static class StandaloneModScanner
     private const int PeStreamChunkBytes = 256 * 1024;
     private const int PeStreamOverlapBytes = 64;
     private const long PeStreamMaxScanBytes = 32L * 1024 * 1024;
+    private const int PeHeaderProbeBytes = 4096;
+
+    /// <summary>
+    /// Fast 4KB PE CLR-header precheck: parses e_lfanew -> PE\0\0 -> Optional Header (PE32 0x10B / PE32+ 0x20B)
+    /// -> DataDirectory[14] (CLR Runtime Header).
+    /// Returns false ONLY when the file IS a valid Windows PE image whose CLR DataDirectory[14] is empty (0,0),
+    /// rejecting native C++/Python/CUDA DLLs in ~0.01ms without ever reading 32MB!
+    /// Returns true for managed .NET PE images (CLR RVA!=0 && Size!=0) OR synthetic non-PE test stubs.
+    /// </summary>
+    public static bool IsManagedOrSyntheticPeHeader(ReadOnlySpan<byte> head)
+    {
+        if (head.Length < 64 || head[0] != (byte)'M' || head[1] != (byte)'Z')
+        {
+            return false;
+        }
+
+        int eLfaNew = BitConverter.ToInt32(head.Slice(0x3C, 4));
+        if (eLfaNew < 0)
+        {
+            return false;
+        }
+        if (eLfaNew < 0x40 || (uint)eLfaNew > (uint)(head.Length - 26))
+        {
+            // Out-of-range or non-standard e_lfanew: reject extreme/corrupt PE offsets >= 0x40000000 safely,
+            // while keeping small synthetic test buffers (e_lfanew == 0) compatible.
+            return eLfaNew < 0x40;
+        }
+        if (head[eLfaNew] != (byte)'P' || head[eLfaNew + 1] != (byte)'E' ||
+            head[eLfaNew + 2] != 0 || head[eLfaNew + 3] != 0)
+        {
+            return true;
+        }
+
+        int optOffset = eLfaNew + 24;
+        ushort magic = BitConverter.ToUInt16(head.Slice(optOffset, 2));
+        int numDataDirsOffset;
+        int clrDirOffset;
+        if (magic == 0x010B) // PE32
+        {
+            numDataDirsOffset = optOffset + 92;
+            clrDirOffset = optOffset + 96 + (14 * 8); // optOffset + 208
+        }
+        else if (magic == 0x020B) // PE32+ (64-bit)
+        {
+            numDataDirsOffset = optOffset + 108;
+            clrDirOffset = optOffset + 112 + (14 * 8); // optOffset + 224
+        }
+        else
+        {
+            return false;
+        }
+
+        if (numDataDirsOffset < 0 || (uint)numDataDirsOffset > (uint)(head.Length - 4))
+        {
+            return true;
+        }
+        uint numDataDirs = BitConverter.ToUInt32(head.Slice(numDataDirsOffset, 4));
+        if (numDataDirs <= 14)
+        {
+            return false;
+        }
+        if (clrDirOffset < 0 || (uint)clrDirOffset > (uint)(head.Length - 8))
+        {
+            return true;
+        }
+
+        uint clrRva = BitConverter.ToUInt32(head.Slice(clrDirOffset, 4));
+        uint clrSize = BitConverter.ToUInt32(head.Slice(clrDirOffset + 4, 4));
+        return clrRva != 0 && clrSize != 0;
+    }
 
     private static DllPeClassification ClassifyDllPeStream(Stream stream, string? filename, long totalLen)
     {
@@ -1655,105 +1880,145 @@ public static class StandaloneModScanner
             return DllPeClassification.NonBepInExRuntime;
         }
 
-        byte[] buf = new byte[PeStreamChunkBytes + PeStreamOverlapBytes];
-        long totalRead = 0;
-        int overlap = 0;
-        bool verifiedMz = false;
-
-        bool hasMelonLoader = false;
-        bool hasMelonType = false;
-        bool hasBepInExIl2Cpp = false;
-        bool hasBepInEx = false;
-        bool hasBaseOrAttr = false;
-        bool hasHarmony = false;
-
-        while (totalRead < PeStreamMaxScanBytes)
+        // Step 1: Read first 4KB ONLY and run instant PE CLR-header rejection (0.01ms for native C++/Python/CUDA DLLs!)
+        byte[] headBuf = ArrayPool<byte>.Shared.Rent(PeHeaderProbeBytes);
+        int headRead = 0;
+        try
         {
-            int maxToRead = (int)Math.Min(PeStreamChunkBytes, PeStreamMaxScanBytes - totalRead);
-            int chunkRead = 0;
-            while (chunkRead < maxToRead)
+            while (headRead < PeHeaderProbeBytes)
             {
-                int r = stream.Read(buf, overlap + chunkRead, maxToRead - chunkRead);
-                if (r <= 0)
-                {
-                    break;
-                }
-                chunkRead += r;
+                int r = stream.Read(headBuf, headRead, PeHeaderProbeBytes - headRead);
+                if (r <= 0) break;
+                headRead += r;
             }
 
-            if (chunkRead == 0)
+            if (headRead < 2 || headBuf[0] != (byte)'M' || headBuf[1] != (byte)'Z')
             {
-                break;
+                return DllPeClassification.NonBepInExRuntime;
             }
 
-            if (!verifiedMz)
+            ReadOnlySpan<byte> headSpan = headBuf.AsSpan(0, headRead);
+            if (totalLen > 4096 && !IsManagedOrSyntheticPeHeader(headSpan))
             {
-                if (chunkRead < 2 || buf[0] != (byte)'M' || buf[1] != (byte)'Z')
-                {
-                    return DllPeClassification.NonBepInExRuntime;
-                }
-                verifiedMz = true;
+                return DllPeClassification.NonBepInExRuntime;
             }
 
-            totalRead += chunkRead;
-            int validLen = overlap + chunkRead;
-            ReadOnlySpan<byte> span = buf.AsSpan(0, validLen);
-
-            if (!hasMelonLoader && span.IndexOf(PeMarkerMelonLoader) >= 0)
-            {
-                hasMelonLoader = true;
-            }
-            if (!hasMelonType &&
-                (span.IndexOf(PeMarkerMelonMod) >= 0 ||
-                 span.IndexOf(PeMarkerMelonPlugin) >= 0 ||
-                 span.IndexOf(PeMarkerMelonInfo) >= 0))
-            {
-                hasMelonType = true;
-            }
+            bool hasMelonLoader = headSpan.IndexOf(PeMarkerMelonLoader) >= 0;
+            bool hasMelonType = headSpan.IndexOf(PeMarkerMelonMod) >= 0 ||
+                                headSpan.IndexOf(PeMarkerMelonPlugin) >= 0 ||
+                                headSpan.IndexOf(PeMarkerMelonInfo) >= 0;
             if (hasMelonLoader && hasMelonType)
             {
                 return DllPeClassification.MelonLoader;
             }
 
-            if (!hasBepInExIl2Cpp && span.IndexOf(PeMarkerBepInExIl2Cpp) >= 0)
-            {
-                hasBepInExIl2Cpp = true;
-            }
-            if (!hasBepInEx && span.IndexOf(PeMarkerBepInEx) >= 0)
-            {
-                hasBepInEx = true;
-            }
-            if (!hasBaseOrAttr &&
-                (span.IndexOf(PeMarkerBasePlugin) >= 0 ||
-                 span.IndexOf(PeMarkerBepInPlugin) >= 0))
-            {
-                hasBaseOrAttr = true;
-            }
-            if (!hasHarmony && span.IndexOf(PeMarkerHarmony) >= 0)
-            {
-                hasHarmony = true;
-            }
-
+            bool hasBepInExIl2Cpp = headSpan.IndexOf(PeMarkerBepInExIl2Cpp) >= 0;
+            bool hasBepInEx = headSpan.IndexOf(PeMarkerBepInEx) >= 0;
+            bool hasBaseOrAttr = headSpan.IndexOf(PeMarkerBasePlugin) >= 0 ||
+                                 headSpan.IndexOf(PeMarkerBepInPlugin) >= 0;
+            bool hasHarmony = headSpan.IndexOf(PeMarkerHarmony) >= 0;
             if (hasBepInExIl2Cpp || (hasBepInEx && hasBaseOrAttr) || hasHarmony)
             {
                 return DllPeClassification.BepInExIl2Cpp;
             }
 
-            if (chunkRead < maxToRead)
+            if (headRead < PeHeaderProbeBytes)
             {
-                break;
+                return totalLen <= 4096 ? DllPeClassification.SyntheticStub : DllPeClassification.NonBepInExRuntime;
             }
 
-            overlap = Math.Min(PeStreamOverlapBytes, validLen);
-            Buffer.BlockCopy(buf, validLen - overlap, buf, 0, overlap);
-        }
+            // Step 2: Managed .NET DLL (or large synthetic test DLL) — stream remaining bytes via ArrayPool (0 LOH alloc!)
+            byte[] buf = ArrayPool<byte>.Shared.Rent(PeStreamChunkBytes + PeStreamOverlapBytes);
+            try
+            {
+                int overlap = Math.Min(PeStreamOverlapBytes, headRead);
+                Buffer.BlockCopy(headBuf, headRead - overlap, buf, 0, overlap);
+                long totalRead = headRead;
 
-        if (verifiedMz && totalLen <= 4096)
+                while (totalRead < PeStreamMaxScanBytes)
+                {
+                    int maxToRead = (int)Math.Min(PeStreamChunkBytes, PeStreamMaxScanBytes - totalRead);
+                    int chunkRead = 0;
+                    while (chunkRead < maxToRead)
+                    {
+                        int r = stream.Read(buf, overlap + chunkRead, maxToRead - chunkRead);
+                        if (r <= 0) break;
+                        chunkRead += r;
+                    }
+
+                    if (chunkRead == 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += chunkRead;
+                    int validLen = overlap + chunkRead;
+                    ReadOnlySpan<byte> span = buf.AsSpan(0, validLen);
+
+                    if (!hasMelonLoader && span.IndexOf(PeMarkerMelonLoader) >= 0)
+                    {
+                        hasMelonLoader = true;
+                    }
+                    if (!hasMelonType &&
+                        (span.IndexOf(PeMarkerMelonMod) >= 0 ||
+                         span.IndexOf(PeMarkerMelonPlugin) >= 0 ||
+                         span.IndexOf(PeMarkerMelonInfo) >= 0))
+                    {
+                        hasMelonType = true;
+                    }
+                    if (hasMelonLoader && hasMelonType)
+                    {
+                        return DllPeClassification.MelonLoader;
+                    }
+
+                    if (!hasBepInExIl2Cpp && span.IndexOf(PeMarkerBepInExIl2Cpp) >= 0)
+                    {
+                        hasBepInExIl2Cpp = true;
+                    }
+                    if (!hasBepInEx && span.IndexOf(PeMarkerBepInEx) >= 0)
+                    {
+                        hasBepInEx = true;
+                    }
+                    if (!hasBaseOrAttr &&
+                        (span.IndexOf(PeMarkerBasePlugin) >= 0 ||
+                         span.IndexOf(PeMarkerBepInPlugin) >= 0))
+                    {
+                        hasBaseOrAttr = true;
+                    }
+                    if (!hasHarmony && span.IndexOf(PeMarkerHarmony) >= 0)
+                    {
+                        hasHarmony = true;
+                    }
+
+                    if (hasBepInExIl2Cpp || (hasBepInEx && hasBaseOrAttr) || hasHarmony)
+                    {
+                        return DllPeClassification.BepInExIl2Cpp;
+                    }
+
+                    if (chunkRead < maxToRead)
+                    {
+                        break;
+                    }
+
+                    overlap = Math.Min(PeStreamOverlapBytes, validLen);
+                    Buffer.BlockCopy(buf, validLen - overlap, buf, 0, overlap);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+
+            if (totalLen <= 4096)
+            {
+                return DllPeClassification.SyntheticStub;
+            }
+            return DllPeClassification.NonBepInExRuntime;
+        }
+        finally
         {
-            return DllPeClassification.SyntheticStub;
+            ArrayPool<byte>.Shared.Return(headBuf);
         }
-
-        return DllPeClassification.NonBepInExRuntime;
     }
 
     public static DllPeClassification ClassifyDllPeFile(string filePath)
@@ -1781,8 +2046,28 @@ public static class StandaloneModScanner
             {
                 return DllPeClassification.NonBepInExRuntime;
             }
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return ClassifyDllPeStream(fs, fname, totalLen);
+            long mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            string fullKey = fi.FullName;
+
+            if (PeFileCache.TryGetValue(fullKey, out var cached) &&
+                cached.Length == totalLen &&
+                cached.LastWriteTicks == mtimeTicks)
+            {
+                return cached.Classification;
+            }
+
+            DllPeClassification cls;
+            using (var fs = new FileStream(fullKey, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                cls = ClassifyDllPeStream(fs, fname, totalLen);
+            }
+
+            if (PeFileCache.Count > 4096)
+            {
+                PeFileCache.Clear();
+            }
+            PeFileCache[fullKey] = (totalLen, mtimeTicks, cls);
+            return cls;
         }
         catch
         {
@@ -4221,11 +4506,18 @@ public static class StandaloneModScanner
 
     private static (long TotalBytes, int FileCount) ComputeDirectoryStats(string rootDir)
     {
+        string fullRoot = Path.GetFullPath(rootDir);
+        long stamp = ComputeModDirQuickStamp(fullRoot);
+        if (DirStatsCache.TryGetValue(fullRoot, out var cached) && cached.QuickStamp == stamp)
+        {
+            return (cached.TotalBytes, cached.FileCount);
+        }
+
         long totalSize = 0;
         int count = 0;
         try
         {
-            var di = new DirectoryInfo(rootDir);
+            var di = new DirectoryInfo(fullRoot);
             foreach (FileInfo fi in di.EnumerateFiles("*", FastRecursiveOptions))
             {
                 count++;
@@ -4236,6 +4528,11 @@ public static class StandaloneModScanner
         {
             // Return partial stats safely
         }
+        if (DirStatsCache.Count > 2048)
+        {
+            DirStatsCache.Clear();
+        }
+        DirStatsCache[fullRoot] = (stamp, totalSize, count);
         return (totalSize, count);
     }
 
